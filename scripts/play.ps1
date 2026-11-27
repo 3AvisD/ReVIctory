@@ -21,9 +21,18 @@
 #               ~120 full GPU drains a frame instead of ~750; -More @{VICTORY_PRECISE_BARRIERS='0'}).
 #               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
 #               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
-# -Cbv          also port 5 (constant buffers read in place; needs port 1, so implies it). It changes
-#               every translated shader: run "victory shaders" and "victory warm --used" with
-#               VICTORY_PORT_CBV=1 set first, or the first run makes every pipeline again.
+# -Cbv          -Fast and port 5 as well (constant buffers read in place, and the tables that hold
+#               them bound at the title's own slots instead of made afresh for every draw; needs
+#               port 1, so implies -Fast). It changes every translated shader, so before the first
+#               run with it (and after every build that changes the translator), in this order:
+#                 scripts\play.ps1 -Cbv -Shaders      (translations with VICTORY_PORT_CBV=1)
+#                 scripts\play.ps1 -Cbv -Warm         (their pipelines into the driver's cache)
+#                 scripts\play.ps1 -Cbv -Log -Exe ... (the run)
+#               Without the first two the run makes every pipeline again and draws little.
+#               The log's "renderer port 5" line and the translating threads' line ("with constant
+#               buffers kept direct at the title's slots" against "tables made afresh") tell how
+#               many tables it keeps direct. -More @{VICTORY_PORT_CBV_TABLES='0'}: made afresh as
+#               before (same translations: no new -Shaders/-Warm needed for that).
 # -Log          also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
 # -StreamLog    also write the streaming log (every DirectStorage request with its times, and each
@@ -36,8 +45,11 @@
 # -WarmAll      as -Warm, for every pipeline the runs ever recorded (VICTORY_PIPELINE_BOOK=1), drawn
 #               with or not: what new areas will ask for. Long the first time (an hour or so); it
 #               goes on where it was stopped.
+# -Shaders      instead of playing, translate every shader into the cache ("victory shaders") with
+#               the very settings the same switches play with: needed before -Warm with -Cbv.
+#               -Exe is not needed with it.
 # -Jobs N       with -Warm/-WarmAll: N compile processes at once (default: two thirds of the
-#               logical cores). Run "victory shaders" first after a translator change, so the
+#               logical cores); with -Shaders: N translating threads (default: every core). Run "victory shaders" first after a translator change, so the
 #               processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -53,11 +65,12 @@ param(
     [switch]$StreamLog,
     [switch]$Warm,
     [switch]$WarmAll,
+    [switch]$Shaders,
     [int]$Jobs = 0,
     [hashtable]$More = @{}
 )
 if ($WarmAll) { $Warm = $true }
-if (-not $Warm -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm)."; exit 1 }
+if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm, -Shaders)."; exit 1 }
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
@@ -103,7 +116,7 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
-if (-not $Warm -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+if (-not $Warm -and -not $Shaders -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
@@ -118,7 +131,9 @@ if ($discarded) {
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
     $jobsArg = @(if ($Jobs -gt 0) { '--jobs', "$Jobs" })
-    if ($WarmAll) {
+    if ($Shaders) {
+        & $victory shaders @jobsArg
+    } elseif ($WarmAll) {
         & $victory warm @jobsArg
     } elseif ($Warm) {
         & $victory warm --used @jobsArg

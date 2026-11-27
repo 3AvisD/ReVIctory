@@ -474,9 +474,10 @@ pub(crate) struct State {
     held: crate::descriptor::host::Held,
     /// Its dynamic slots made so: made null before they are given back.
     nulled: Vec<(usize, u32, u32)>,
-    /// Tables made afresh in it, found made already, and made from a
-    /// template (`crate::descriptor::host::Template`).
-    table_counts: [u64; 3],
+    /// Tables made afresh in it, found made already, made from a template
+    /// (`crate::descriptor::host::Template`), and tables with constant
+    /// buffers that kept the title's slots (renderer port 5).
+    table_counts: [u64; 4],
     /// Tables made afresh with no template, by why ([`TEMPLATE_WHY`]).
     template_why: [u64; 6],
     /// The slots of the table being made afresh, for its template
@@ -548,9 +549,10 @@ impl State {
     }
 }
 
-/// Tables made afresh, found made already in their list, and made from a
-/// template, since the last line ([`State::let_go_held`], [`memo_line`]).
-static TABLE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Tables made afresh, found made already in their list, made from a
+/// template, and with constant buffers kept direct (renderer port 5), since
+/// the last line ([`State::let_go_held`], [`memo_line`]).
+static TABLE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Tables made afresh without a template since the last line, by why: no
 /// shape (no constant buffers, too long, or off), no template of the shape
@@ -3914,36 +3916,44 @@ impl State {
     /// the title slot's raw twin, made by `table_entry`'s mirror, shows the
     /// very bytes a fresh slot's would, and nothing is copied either way.
     /// Whatever else (another heap, a slot past the host's, a buffer copied as
-    /// before): afresh, as before.
-    fn constants_in_place(&self, group: &TableGroup, compute: bool) -> bool {
-        if !crate::port_cbv::tables_on() || !group.indexed.is_empty() {
-            return false;
+    /// before, a title slot made earlier from the same record with another
+    /// copy than the one found now): afresh, as before, and why.
+    fn constants_in_place(&self, group: &TableGroup, compute: bool) -> Result<(), crate::port_cbv::Afresh> {
+        use crate::port_cbv::Afresh;
+        if !group.indexed.is_empty() {
+            return Err(Afresh::Indexed);
         }
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
-            return false;
+            return Err(Afresh::Heap);
         };
         let Some(heap) = self.heap_of(table) else {
-            return false;
+            return Err(Afresh::Heap);
         };
         if heap.samplers() {
-            return false;
+            return Err(Afresh::Heap);
         }
         let Some(host) = heap.host() else {
-            return false;
+            return Err(Afresh::Heap);
         };
-        group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        for u in group.entries.iter().filter(|u| u.kind == ResourceType::Cbv) {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
-            if !heap.index(handle).is_some_and(|i| i < host.count() && host.has_twin(i)) {
-                return false;
-            }
-            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
-                return false;
+            let Some(index) = heap.index(handle).filter(|&i| i < host.count() && host.has_twin(i)) else {
+                return Err(Afresh::Slot);
             };
-            size > 0
-                && crate::shadow::find(address, u64::from(size))
-                    .filter(|s| s.in_place())
-                    .is_some_and(|s| crate::descriptor::host::constant_raw_fits(&s.buffer, s.gpu(address)))
-        })
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
+                return Err(Afresh::View);
+            };
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) else {
+                return Err(Afresh::NotInPlace);
+            };
+            if !crate::descriptor::host::constant_raw_fits(&shadow.buffer, shadow.gpu(address)) {
+                return Err(Afresh::Unaligned);
+            }
+            if !host.shows_or_unmade(index, handle, &shadow.buffer) {
+                return Err(Afresh::Stale);
+            }
+        }
+        Ok(())
     }
 
     /// [`readable`] for the table entry at `handle`, which held `words`
@@ -4071,21 +4081,31 @@ impl State {
         // Tables with constant buffers that keep the title's slots (port 5).
         let mut kept_mask = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let tables_on = crate::port_cbv::tables_on();
         for group in &plan.groups {
             let slot = group.slot;
-            let kept = group.has_cbv && self.constants_in_place(group, compute);
-            if kept {
-                crate::port_cbv::table_direct();
-                kept_mask[usize::from(slot / 64)] |= 1u64 << (slot % 64);
-            }
-            let needs_snapshot = (group.has_cbv && !kept)
-                || match self.roots_ref(compute).get(usize::from(slot)) {
+            let in_place = if group.has_cbv && tables_on { Some(self.constants_in_place(group, compute)) } else { None };
+            let kept = in_place == Some(Ok(()));
+            // (Afresh anyway: not looked at.)
+            let past_host = !(group.has_cbv && !kept)
+                && match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
                     }),
                     _ => false,
                 };
+            let needs_snapshot = (group.has_cbv && !kept) || past_host;
+            match in_place {
+                Some(Ok(())) if !past_host => {
+                    crate::port_cbv::table_direct();
+                    self.table_counts[3] += 1;
+                    kept_mask[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
+                Some(Ok(())) => crate::port_cbv::table_afresh(crate::port_cbv::Afresh::Span),
+                Some(Err(why)) => crate::port_cbv::table_afresh(why),
+                None => {}
+            }
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5308,12 +5328,14 @@ pub(crate) fn memo_line(frames: f64) -> String {
         .collect();
     let tables = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     format!(
-        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0} (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
+        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0}, with constant buffers kept direct at the title's slots {:.0} ({}) (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
         parts.join(", "),
         if memo_on() { "" } else { " (off: all done again)" },
         tables[0] as f64 / frames,
         tables[1] as f64 / frames,
         tables[2] as f64 / frames,
+        tables[3] as f64 / frames,
+        if crate::port_cbv::tables_on() { "renderer port 5" } else { "off: VICTORY_PORT_CBV=1 -Cbv" },
         TEMPLATE_WHY.iter().map(|w| format!("{:.0}", w.swap(0, Ordering::Relaxed) as f64 / frames)).collect::<Vec<_>>().join("/"),
         crate::descriptor::host::views_full(),
         if crate::descriptor::host::table_templates() { "on" } else { "off" },

@@ -3081,6 +3081,24 @@ impl HostHeap {
         index < self.twins.len() as u32
     }
 
+    /// Renderer port 5 (`crate::port_cbv::tables_on`): whether title slot
+    /// `index`, once [`HostHeap::mirror`] has seen the record at `handle`,
+    /// shows `buffer`: it is not made from that record yet (the mirror makes
+    /// it now, from the copy found now), or it was and holds `buffer`. A slot
+    /// made from the same record earlier keeps the copy found then (the mirror
+    /// does nothing for a record it made already): title memory let go and
+    /// opened again in place, or a host copy then and in place now, is not
+    /// the buffer a table kept in place must show.
+    pub(crate) fn shows_or_unmade(&self, index: u32, handle: u64, buffer: &ID3D12Resource) -> bool {
+        let key = record_key(handle);
+        if key == 0 || self.made.get(index) != Some(key) {
+            return true;
+        }
+        self.kept
+            .get(index as usize)
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == windows::core::Interface::as_raw(buffer))
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
