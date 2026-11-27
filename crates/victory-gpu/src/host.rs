@@ -640,9 +640,27 @@ fn sweep() {
     crate::pool::room(memory);
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    // On `victory-later` (`VICTORY_SWEEP_ASIDE`, on; `0`: here): over the
+    // policy's line every sweep went through every idle texture and its
+    // pool block, a tenth of the submitting thread's time in a profile
+    // while streaming. Each takes only what no list and no slot holds, as
+    // it did beside the recording threads. One at a time.
+    static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let go = || {
+        crate::shadow::let_go_idle();
+        crate::texture::let_go_idle();
+        crate::resource::let_go_idle();
+    };
+    if crate::toggled!("VICTORY_SWEEP_ASIDE") {
+        if !SWEEPING.swap(true, Ordering::AcqRel) {
+            later(move || {
+                go();
+                SWEEPING.store(false, Ordering::Release);
+            });
+        }
+    } else {
+        go();
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -675,7 +693,18 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    // (Counted in batches: slots let go of what they showed from every
+    // thread that makes slots, a few thousand a frame, on one line.)
+    thread_local! {
+        static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let n = LATER.get() + 1;
+    if n >= 64 {
+        RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+        LATER.set(0);
+    } else {
+        LATER.set(n);
+    }
     retired().push_back((started, Retired::Resource(object)));
 }
 
