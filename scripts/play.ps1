@@ -34,6 +34,9 @@
 # -WarmAll      as -Warm, for every pipeline the runs ever recorded (VICTORY_PIPELINE_BOOK=1), drawn
 #               with or not: what new areas will ask for. Long the first time (an hour or so); it
 #               goes on where it was stopped.
+# -Jobs N       with -Warm/-WarmAll: N compile processes at once (default: two thirds of the
+#               logical cores). Run "victory shaders" first after a translator change, so the
+#               processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -48,6 +51,7 @@ param(
     [switch]$StreamLog,
     [switch]$Warm,
     [switch]$WarmAll,
+    [int]$Jobs = 0,
     [hashtable]$More = @{}
 )
 if ($WarmAll) { $Warm = $true }
@@ -110,10 +114,11 @@ if ($discarded) {
 }
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
+    $jobsArg = @(if ($Jobs -gt 0) { '--jobs', "$Jobs" })
     if ($WarmAll) {
-        & $victory warm
+        & $victory warm @jobsArg
     } elseif ($Warm) {
-        & $victory warm --used
+        & $victory warm --used @jobsArg
     } else {
         $Exe = (Resolve-Path $Exe).Path
         & $victory run $Exe --execute
