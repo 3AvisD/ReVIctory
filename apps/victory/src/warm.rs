@@ -161,7 +161,26 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                bad(n, why);
+                                // The driver's compiler (RX 9070 XT, 32.0.32029) also crashes now
+                                // and then on pipelines it makes alone every time: of 58 listed, 55
+                                // made fine alone, and the next full warm listed others. One that
+                                // crashed is made again alone, in a process of its own, before it
+                                // is listed (`VICTORY_WARM_RETRIES`, 2; 0: listed at once).
+                                let mut why = why;
+                                let mut made_alone = false;
+                                for _ in 0..retries() {
+                                    match start(&[n]).and_then(|process| child(process, &each)) {
+                                        Ok(None) => {
+                                            made_alone = true;
+                                            break;
+                                        }
+                                        Ok(Some((_, again))) => why = again,
+                                        Err(_) => break,
+                                    }
+                                }
+                                if !made_alone {
+                                    bad(n, why);
+                                }
                                 rest = after;
                             }
                             Ok(None) => break,
@@ -176,6 +195,12 @@ fn run_batches(
         }
     });
     failure.into_inner().map_or(Ok(()), Err)
+}
+
+/// Times a pipeline that ended its worker is made again alone before it is
+/// listed as bad (`VICTORY_WARM_RETRIES`).
+fn retries() -> usize {
+    std::env::var("VICTORY_WARM_RETRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -332,6 +357,8 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                // Made again alone (twice), and it crashes each time.
+                [8] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -344,6 +371,25 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_that_crashed_once_and_makes_alone_is_not_listed() {
+        let done = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("echo made 8 4.0 0", Stdio::piped()),
+                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| panic!("listed {n}: {why}"),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, false), (9, 2.0, false)]);
     }
 
     #[test]
