@@ -191,6 +191,74 @@ fn hurry(recording: &Arc<Recording>) {
 
 /// Recordings moved ahead since the last line ([`hurry`]).
 static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// This thread translates lists (one of [`start`]'s).
+    static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a translating thread spends its time on besides translating, for the
+/// line ([`timed`]): making a texture's host copy, making a buffer's (or a
+/// window's), taking staging for an upload, waiting for new memory to be
+/// mapped (inside the others), waiting for the buffer maps' locks.
+#[derive(Clone, Copy)]
+pub(crate) enum Cost {
+    Texture,
+    Buffer,
+    Staging,
+    Mapped,
+    Lock,
+}
+
+/// Per [`Cost`]: since the last line, times and microseconds, and the
+/// longest.
+static COSTS: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+
+/// Times the scope it lives in, on a translating thread only.
+pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some((cost, since)) = self.0 {
+            let us = since.elapsed().as_micros() as u64;
+            let c = &COSTS[cost as usize];
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(us, Relaxed);
+            c[2].fetch_max(us, Relaxed);
+        }
+    }
+}
+
+/// [`Timed`] for `cost`.
+#[inline]
+pub(crate) fn timed(cost: Cost) -> Timed {
+    Timed(TRANSLATOR.get().then(|| (cost, std::time::Instant::now())))
+}
+
+/// Whether this thread translates lists.
+#[inline]
+pub(crate) fn translating() -> bool {
+    TRANSLATOR.get()
+}
+
+/// The costs' part of the line, per frame.
+fn costs_line(frames: f64) -> String {
+    const NAMES: [&str; 5] = ["textures made", "buffers made", "staging", "mapped waits (inside those)", "buffer-map lock waits"];
+    let mut out = String::new();
+    for (name, c) in NAMES.iter().zip(&COSTS) {
+        let (n, us, most) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed));
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&format!(
+            "{name} {:.1} in {:.2} ms (longest {:.1} ms)",
+            n as f64 / frames,
+            us as f64 / 1000.0 / frames,
+            most as f64 / 1000.0
+        ));
+    }
+    out
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -359,6 +427,7 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            TRANSLATOR.set(true);
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -417,7 +486,8 @@ pub(crate) fn line(frames: f64) {
     let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
-         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; per-draw work found done (VICTORY_DRAW_MEMO): {}",
+         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
+         on these threads (all of them, per frame): {}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -427,7 +497,8 @@ pub(crate) fn line(frames: f64) {
         late[1] as f64 / 1000.0 / frames,
         late[2] as f64 / 1000.0,
         HURRIED.swap(0, Relaxed) as f64 / frames,
-        crate::draw::memo_line(frames)
+        crate::draw::memo_line(frames),
+        costs_line(frames)
     );
 }
 

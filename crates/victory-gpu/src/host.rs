@@ -297,6 +297,7 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
     if !wait_resident() {
         return Ok(());
     }
+    let _wait = crate::list::thin::timed(crate::list::thin::Cost::Mapped);
     let started = std::time::Instant::now();
     let (fence, value) = {
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());

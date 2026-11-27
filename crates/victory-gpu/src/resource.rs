@@ -1620,6 +1620,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        let _made = crate::list::thin::timed(crate::list::thin::Cost::Texture);
         let clear = r
             .host
             .clear

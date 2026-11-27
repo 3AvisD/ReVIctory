@@ -5147,6 +5147,7 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -5220,6 +5221,12 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
 }
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    if crate::list::thin::translating()
+        && let Ok(map) = BUFFERS.try_read()
+    {
+        return map;
+    }
+    let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -5390,6 +5397,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -5677,13 +5685,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = match LOOSE.try_read() {
+            Ok(map) => map,
+            Err(_) => {
+                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
+                LOOSE.read().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         if let Some(shadow) = map.get(&named) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
+    let wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -5709,6 +5725,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
