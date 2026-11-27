@@ -12,15 +12,17 @@ the settings object and its hidden enums).
 - **No developer menus are left in the build.** RAGE's widget/bank system (`bkBank`, `bkWidget`,
   RAG), debug-menu text and console commands are compiled out: none of their strings exist, and
   the argument parser has only six named parameters left (below). Nothing to unlock.
-- **A hidden PC-style graphics page cannot be shown from the executable alone.** The menus are
-  data: Flash-style movies and UI metadata (`platform:/data/ui/loose/uiConditionStore.zmt`, label
-  hashes) inside the RPF9 archives, which are compressed/encrypted (nothing readable in
-  `common.rpf`). The executable only knows the settings menu by hashes. It does have a
-  **"Graphics" settings category** next to Display, Audio, Camera, Controls, Inputs, UI,
-  Gameplay, General and Account, but whether the console menu fills it, or with what, is in the
-  data. The console's `settings.xml` already holds PC-only fields (`adapterIndex`,
-  `outputIndex`, `tripleBuffered`, `vSync`, `graphicsQualityPreset`), so the settings system is
-  shared with the PC code; that does not mean a PC menu page was shipped.
+- **The Graphics settings page was not shipped on console** (section 5, from the game data).
+  The code knows a "Graphics" category, but the text of its title is in none of the title's
+  text databases (every language), nor are the texts of PC graphics options; the settings
+  screen takes its categories and items from code. Showing the category would give an untitled
+  page with unlabeled items at best. What the console does ship for graphics: a graphics-mode
+  slider (a quality, a performance and a 4K quality choice), sharpness, motion blur strength,
+  HDR and brightness. The console's `settings.xml` holds PC-only fields (`adapterIndex`,
+  `outputIndex`, `tripleBuffered`, `vSync`), so the settings code is shared with PC; the menu
+  data is not.
+- **The archives are readable**: the RPF9 table of contents is not plain, but every entry is
+  plain zlib. `victory rpf-scan` (section 5) inflates them and names text labels by hash.
 - **Settings can change while the game runs**, through the title's own "request settings" path
   (applied on the next update, render targets that depend on them rebuilt by listeners). This
   is the route an in-game switch would take; nothing was built on it (see "Not done").
@@ -90,13 +92,11 @@ string evaluated by `+0x27490f0` with `+0x2748f20` for each term):
   one calls `+0x5844fd0` (0x2f64eb8b).
 
 The UI's conditions are objects loaded from `platform:/data/ui/loose/uiConditionStore.zmt`
-(`+0x5844340`; `+0x5844450` registers each by hash when its vtable +0x28 says so). A hidden
-menu entry would most likely be gated there. Their classes are parser-polymorphic
-and their names hashed; no platform-name constant (`pc`, `xbsx`, `scarlett`, `ps5`, ... joaat)
-appears as an immediate anywhere in the executable, so there is no single "is PC" compare to
-flip. Enabling a hidden entry would mean finding its condition class at run time (logging which
-condition objects the settings screen evaluates) and forcing it; risky, since a PC page would
-drive PC code paths (adapters, resolution lists) that the console build may not have.
+(`+0x5844340`; `+0x5844450` registers each by hash when its vtable +0x28 says so). Their
+classes are parser-polymorphic and their names hashed; no platform-name constant (`pc`, `xbsx`,
+`scarlett`, `ps5`, ... joaat) appears as an immediate anywhere in the executable, so there is no
+single "is PC" compare to flip. (The settings menu's categories turned out not to be gated by
+these conditions but chosen in code, and the Graphics page's texts are missing: section 5.)
 
 ## 3. Changing settings while the game runs
 
@@ -145,16 +145,72 @@ apply would overwrite it.
   Display, Graphics, Inputs, UI, Gameplay) at +0xcc..+0xe8 of a UI object. Looks like settings
   telemetry/notification bookkeeping, not a menu definition.
 - **"Profile Settings"** (+0x28bbbb0) is the save-file display name fallback.
-- `common.rpf`, `data.rpf`: RPF9 (`9FPR`), entries not readable without the game's own
-  decryption/decompression; the layer does not parse them (the title reads them itself).
+- `common.rpf`, `data.rpf`: RPF9 (`9FPR`); see section 5 for reading them.
+
+## 5. The settings menu in the game data (second pass)
+
+**Reading the archives.** An RPF9 file starts with `9FPR`, then three u32 sizes (+4: the header
+region, +8: the table of contents part, +0xc), and a table of contents from +0x40 that is not
+plain (`+0x1fb2600` reads it, `+0xfc2540` opens the archive). The entries are plain: each is
+one or more zlib streams (header `78 xx`) at 16-byte aligned offsets, the same streams the title
+hands DirectStorage with its zlib option (`victory-hle` `dstorage.rs` inflates them). So the
+data can be read without the table, by offset:
+
+```
+victory rpf-scan F:\GTA\GTA6\data.rpf --out <folder of yours> --labels --find settings_menu
+```
+
+writes `index.txt` (every stream: offset, size, first bytes), the streams holding a `--find`
+term (text, or `0x`-prefixed u32 such as a label hash), and with `--labels` `labels.tsv`: every
+text database's labels as `stream offset, label hash, text` (`victory_game::rpf9`). data.rpf has
+28,509 streams; most are RAGE resources (`PRD0` at +0x10), PSO data (`PSIN`) or RBF files
+(`RBF0`), whose names are readable. Output stays in the user's folder (docs/asset-policy.md).
+
+**What the settings menu is made of** (RBF files in data.rpf, around stream +0x12061000):
+`settings_menu/flow/settings_flow` (the flow: apply, save, restore defaults, HDR and brightness
+calibration, safe zone, a memory-budget check before applying, language and control-scheme
+warnings), `settings_menu/screens/settings_main` (the screen) and the list item prefabs under
+`settings_menu/controls/list_items/`. The screen binds its tabs to
+`settings_menu.DataProvider.Categories` and its list to `settings_menu.DataProvider.ItemSource`,
+a data provider in the code. Item kinds are mapped to prefabs by name (stepper, slider, toggle,
+dropdown, button, info value, HUD element, **graphics preset** (`..._slider_graphics_present`),
+language select, radio toggle), with layouts for the default, controls and account
+categories. So **which categories and items appear is decided in the code**, not by a
+visibility flag in the data; there is nothing in the menu files to flip.
+
+**The Graphics category has no text.** `+0x324a400` maps a settings section's title label hash
+to its telemetry category. Named with `labels.tsv` (English text database at data.rpf stream
++0x1b83010): Display, Audio, Account, UI, units, accessibility, the controls/control scheme
+sections, mouse and keyboard, look, movement, vibration... all have their text. The one hash it
+maps to "GraphicsSetting", 0x9a46cdb1, is in **no text database at all** (every language in
+data.rpf, and story000.rpf). The texts of PC graphics options (texture, shadow, reflection...
+quality, adapters, windowed modes) are absent too; the one PC leftover is the "video memory
+exceeded" warning of the memory-budget check. The struct-type side agrees with the code:
+`+0x324a580` puts the settings structures `graphics` (type 0x299f3ebe), `advancedGraphics`
+(0x66dc3753) and `video` (0xea88dc46) under "Graphics" (a PSO in data.rpf at stream +0x1c29e000
+holds the schemas of the settings structures with these type hashes).
+
+**What the console menu does have for graphics**: the graphics-preset slider item kind, with
+three choices in the settings text (a quality mode, a performance mode and a 4K quality mode),
+sharpness, motion blur strength, HDR and brightness. The settings' `graphicsQualityPreset`
+(graphics, float, 0 in the user's `settings.xml`) is likely what the slider sets (not traced).
+If the user's menu shows it, it is the title's own in-game way to trade quality for frame
+rate; whether Series X shows it under the layer, and what the performance choice changes, is
+for one look in the menu (and the settings probe's log line after changing it).
 
 ## Not done, and why
 
-- No load-time patch: nothing in the executable cleanly enables a menu (no menu flag byte, no
-  platform compare, no argument that opens one).
+- No load-time patch (`VICTORY_TITLE_MENUS`): nothing in the executable cleanly enables a
+  menu (no menu flag byte, no platform compare, no argument that opens one), and the Graphics
+  page's texts are not in the data, so letting the category through would show an untitled,
+  unlabeled page.
+- No settings-menu probe (`VICTORY_TITLE_MENU_PROBE`): the data provider that builds the
+  categories was not located. Its binding names (`settings_menu`, `Categories`, item kinds) are
+  not joaat hashes anywhere in the executable, so it cannot be found by them; and since the
+  data settles the question, a probe would only confirm it.
 - No hotkey to switch settings live: the user asked not to lower settings for frame rate now.
   If it is wanted later, section 3 is the mechanism (call `+0x2244bf0` on the title's thread with
   a modified copy; byte-verify the function's entry before using it).
-- Next step if a hidden graphics page is pursued: log, at run time, the UI condition objects
-  the settings screen evaluates (vtable +0x28 calls from the store at `+0x5844450`'s owner) and
-  their results, to see whether a Graphics page exists in the data and what gates it.
+- If in-game graphics control is wanted later, the realistic routes are the console's own
+  graphics-mode slider (section 5) and, beyond it, a layer-side switch built on the request
+  function (section 3) with the levels `VICTORY_TITLE_QUALITY` already knows.
