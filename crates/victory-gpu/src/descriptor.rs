@@ -344,6 +344,31 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 }
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// The round it waits for when dropped; `None` if it was done at once.
+    pub(crate) fn round(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// Waits until round `mark` of the heaps' records is done (0: none);
+/// whether it had to wait.
+#[cfg(windows)]
+pub(crate) fn wait_round(mark: u64) -> bool {
+    if mark == 0 {
+        return false;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if rounds.1 >= mark {
+        return false;
+    }
+    while rounds.1 < mark {
+        rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+    }
+    true
+}
+
+#[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let Some(mine) = self.0 else {
@@ -1410,7 +1435,20 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    make_waiting_of(take_made_late());
+}
+
+/// The textures made since the last call, for [`make_waiting_of`]: taken
+/// when a submission is prepared (`VICTORY_SEND_STAGE`), their slots made
+/// once its round of the heaps' records is done, before it runs.
+#[cfg(windows)]
+pub(crate) fn take_made_late() -> Vec<usize> {
+    std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// [`make_waiting`] for the textures `made`.
+#[cfg(windows)]
+pub(crate) fn make_waiting_of(made: Vec<usize>) {
     for resource in made {
         let handles = WAITING
             .lock()
