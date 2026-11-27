@@ -174,6 +174,13 @@ pub(crate) struct HostHeap {
     /// threads that translate lists each have their own, [`lane`]; every
     /// other thread the first), and which are taken (by lists not yet reset).
     next: Mutex<([u32; LANES], Vec<bool>)>,
+    /// Per chunk of [`CHUNK`] dynamic slots a translating thread took whole
+    /// ([`HostHeap::dynamic_chunked`]): the slots it handed out and not got
+    /// back, plus one while the thread still takes from it; 0: the chunk is
+    /// nobody's (its slots are taken one range at a time, as before).
+    chunk_out: Box<[std::sync::atomic::AtomicU32]>,
+    /// Per lane ([`lane`]): the chunk it takes from and its next free slot.
+    lane_chunks: Box<[LaneChunk]>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1752,6 +1759,8 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new(([u32::MAX; LANES], vec![false; extra as usize])),
+            chunk_out: (0..extra.div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+            lane_chunks: (0..LANES).map(|_| LaneChunk(Mutex::new((u32::MAX, 0)))).collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1876,7 +1885,94 @@ fn lane() -> usize {
     crate::list::thin::lane().min(LANES - 1)
 }
 
+/// Dynamic slots a translating thread takes at a time ([`HostHeap::dynamic_chunked`]).
+const CHUNK: u32 = 1024;
+
+/// A lane's chunk and its next free slot, on a line of its own.
+#[repr(align(64))]
+struct LaneChunk(Mutex<(u32, u32)>);
+
+/// Whether translating threads take dynamic slots a chunk at a time
+/// (`VICTORY_DYNAMIC_CHUNKS`, on; `0`: every table searches under the one
+/// lock). Each table made afresh took that lock: in a profile while moving,
+/// the threads waited for it 5 % of their time, and searched under it 3 %.
+fn chunks_on() -> bool {
+    crate::toggled!("VICTORY_DYNAMIC_CHUNKS")
+}
+
 impl HostHeap {
+    /// `n` slots from this lane's chunk, taking a new chunk when it has no
+    /// room (the old one is given back once all its ranges are). `None`: no
+    /// whole chunk is free; the caller searches as before.
+    fn dynamic_chunked(&self, lane: usize, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::AcqRel;
+        let lane_chunk = self.lane_chunks.get(lane)?;
+        let mut chunk = lane_chunk.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (c, k) = *chunk;
+        if c != u32::MAX {
+            if k + n <= CHUNK {
+                self.chunk_out[c as usize].fetch_add(n, AcqRel);
+                chunk.1 = k + n;
+                return Some(self.count + c * CHUNK + k);
+            }
+            // (The lane's own count of it.)
+            *chunk = (u32::MAX, 0);
+            self.chunk_let_go(c, 1);
+        }
+        let c = self.take_chunk(lane)?;
+        self.chunk_out[c as usize].store(1 + n, std::sync::atomic::Ordering::Release);
+        *chunk = (c, n);
+        Some(self.count + c * CHUNK)
+    }
+
+    /// A chunk whose slots are all free, taken whole for `lane`, if one of
+    /// the first few looked at is.
+    fn take_chunk(&self, lane: usize) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let whole = self.dynamic / CHUNK;
+        if whole == 0 || self.free.load(Relaxed) < CHUNK * 4 {
+            return None;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (cursors, taken) = &mut *guard;
+        if cursors[lane] == u32::MAX {
+            cursors[lane] = (u64::from(self.dynamic) * lane as u64 / LANES as u64) as u32;
+        }
+        let start = cursors[lane] / CHUNK;
+        for step in 0..whole.min(64) {
+            let c = (start + step) % whole;
+            let range = (c * CHUNK) as usize..((c + 1) * CHUNK) as usize;
+            if taken[range.clone()].iter().any(|t| *t) {
+                continue;
+            }
+            taken[range].fill(true);
+            self.free.fetch_sub(CHUNK, Relaxed);
+            cursors[lane] = ((c + 1) % whole) * CHUNK;
+            return Some(c);
+        }
+        None
+    }
+
+    /// `n` slots of chunk `c` (or its lane's own count) given back: the
+    /// chunk is nobody's once none are out.
+    fn chunk_let_go(&self, c: u32, n: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let Some(out) = self.chunk_out.get(c as usize) else {
+            return;
+        };
+        if out.fetch_sub(n, AcqRel) != n {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let range = (c * CHUNK) as usize..((c + 1) * CHUNK) as usize;
+        if let Some(slots) = guard.1.get_mut(range) {
+            let given = slots.iter().filter(|t| **t).count() as u32;
+            slots.fill(false);
+            self.free.fetch_add(given, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
+        }
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -1888,6 +1984,15 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let lane = lane();
+        if lane > 0
+            && n <= CHUNK / 4
+            && chunks_on()
+            && let Some(first) = self.dynamic_chunked(lane, n)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            return Some(first);
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (cursors, taken) = &mut *guard;
         // A lane starts its own part of the slots (the first at 0).
@@ -2807,6 +2912,12 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        if let Some(out) = self.chunk_out.get((at / CHUNK) as usize)
+            && out.load(std::sync::atomic::Ordering::Acquire) > 0
+        {
+            self.chunk_let_go(at / CHUNK, n);
+            return;
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
@@ -6202,6 +6313,35 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn a_lane_takes_slots_from_its_chunk_and_gives_the_chunk_back_whole() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let free = |h: &HostHeap| h.free.load(std::sync::atomic::Ordering::Relaxed);
+        let all = free(&heap);
+        // Two ranges side by side in one chunk, taken whole.
+        let a = heap.dynamic_chunked(1, 10).unwrap();
+        let b = heap.dynamic_chunked(1, 20).unwrap();
+        assert_eq!(b, a + 10);
+        assert_eq!(free(&heap), all - CHUNK);
+        // Another lane takes another chunk.
+        let c = heap.dynamic_chunked(2, 5).unwrap();
+        assert!(c.abs_diff(a) >= CHUNK);
+        // A range that does not fit moves the lane on; the old chunk comes
+        // back once its ranges do.
+        let d = heap.dynamic_chunked(1, CHUNK - 10).unwrap();
+        assert!(d.abs_diff(a) >= CHUNK);
+        heap.release(a, 10);
+        assert_eq!(free(&heap), all - 3 * CHUNK);
+        heap.release(b, 20);
+        assert_eq!(free(&heap), all - 2 * CHUNK);
+        // Its slots are anyone's again.
+        heap.release(c, 5);
+        heap.release(d, CHUNK - 10);
+        assert_eq!(free(&heap), all - 2 * CHUNK, "the lanes still take from theirs");
     }
 
     #[test]
