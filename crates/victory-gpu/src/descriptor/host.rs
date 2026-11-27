@@ -550,6 +550,20 @@ fn neutral_kinds() -> bool {
     crate::toggled!("VICTORY_NEUTRAL_KINDS")
 }
 
+/// Whether a texture slot that would show nothing while its texture waits
+/// shows the gray stand-in instead (`VICTORY_WAIT_STANDIN=1`; off: a null
+/// view, read as zeros, as before): a slot written with a placed texture's
+/// view is null until the texture pass makes it, for as long as the
+/// texture's memory is not mapped, and a made slot whose memory stays away
+/// is made null again (`HostHeap::texture_slot_gone`). Black with alpha 0
+/// against gray with alpha 0.5: which one the title's draws mind less is
+/// what the switch is for (the line "what their waiting slots show now"
+/// says how many slots it concerns).
+pub(crate) fn wait_standin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_STANDIN").is_some_and(|v| v == "1"))
+}
+
 /// Whether DXGI `format` (the host's numbering) is read as integers.
 fn integer_format(format: u32) -> bool {
     matches!(
@@ -1221,6 +1235,14 @@ struct Waiting {
     away: u64,
 }
 
+/// Whether a slot of the queue waited for its memory: a look found it away
+/// (or no more of it than before), or it was uploaded in part. Not a slot
+/// uploaded whole that waits for a look again (`TextureQueue::recheck`),
+/// whose `looks` is 1 too.
+fn waited(w: &Waiting) -> bool {
+    w.waited || (w.looks > 0 && w.checked.2 == 0) || w.mapped > 0
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1304,10 +1326,16 @@ impl TextureQueue {
 
     /// What a slot written again keeps of its wait.
     fn kept(&self, index: u32) -> (u64, bool, u64) {
-        self.slots.get(&index).map_or_else(
-            || (crate::host::now_ms(), false, 0),
-            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away),
-        )
+        match self.slots.get(&index) {
+            // A slot uploaded whole that waits for a look again (`recheck`)
+            // was up to date: a write now starts a wait of its own. (It kept
+            // the first write's time, and counted as one that waited for its
+            // memory, `looks` being 1: a texture the title wrote again with
+            // more levels some seconds after its first upload made the
+            // line's "after waiting for memory" 16 s at the half.)
+            Some(w) if w.checked.2 == 0 => (w.since, waited(w), w.away),
+            _ => (crate::host::now_ms(), false, 0),
+        }
     }
 
     /// When slot `index` began to wait, whether it waited for its memory,
@@ -1316,8 +1344,12 @@ impl TextureQueue {
     /// asked for (a write, [`TextureQueue::changed`]; both start the looks
     /// again from 0) or a look again after an upload.
     fn since(&self, index: u32) -> Option<(u64, bool, u64, bool)> {
+        // (A slot uploaded whole and found changed by a look again was
+        // written long before: not timed, `crate::texlate::note` passes over
+        // a time of 0.)
         self.slots.get(&index).map(|w| {
-            (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.looks > 0 && w.checked.2 == 0)
+            let since = if w.checked.2 != 0 { 0 } else { w.since };
+            (since, waited(w), w.away, w.looks > 0 && w.checked.2 == 0)
         })
     }
 
@@ -1480,7 +1512,10 @@ impl TextureQueue {
         for w in self.slots.values() {
             if w.mapped > 0 {
                 c[3] += 1;
-            } else if w.looks > 0 {
+            } else if w.looks > 0 && w.checked.2 == 0 {
+                // (Not a slot uploaded whole that waits for a look again,
+                // `recheck`: its `looks` is 1 too, and those were counted
+                // here as waiting for their memory.)
                 c[2] += 1;
             }
             if w.due <= frame {
@@ -2681,7 +2716,20 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        // (`VICTORY_WAIT_STANDIN=1`: the gray stand-in rather than nothing;
+        // it holds no host copy either.)
+        match view_at(key as u32, (key >> 32) as u32).filter(|view| wait_standin() && is_texture_view(view)) {
+            Some(view) => {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                let stand = neutral_for(&view, self.at(index));
+                self.put(index);
+                self.clear_twin(index);
+                self.neutral_given(index, stand.is_some(), true);
+                self.keep(index, stand);
+            }
+            None => self.unmake(index),
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -2938,6 +2986,46 @@ impl HostHeap {
             still
         });
         (count, had, longest)
+    }
+
+    /// What the slots of the queue of textures picked by index show while
+    /// they wait, now: for the slots waiting for their memory (a look found
+    /// it away) and for those not looked at yet, how many show nothing (a
+    /// null view: zeros, black with alpha 0), how many the gray stand-in, and
+    /// how many something made (an older view or texture they keep, or this
+    /// one's); and how many slots uploaded whole wait for a look again. A
+    /// shader that reads one of the first kind reads black: if the title
+    /// draws with such textures, these are the black surfaces of an area
+    /// still loading.
+    pub(crate) fn queue_shown(&self) -> [u64; 7] {
+        use windows::core::Interface;
+        let stands: Vec<*mut std::ffi::c_void> =
+            NEUTRALS.iter().filter_map(|n| n.get().and_then(Option::as_ref)).map(Interface::as_raw).collect();
+        let slots: Vec<(u32, bool, bool)> = {
+            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            textures
+                .slots
+                .iter()
+                .map(|(&index, w)| (index, w.checked.2 != 0, w.looks > 0 && w.checked.2 == 0 && w.mapped == 0))
+                .collect()
+        };
+        // [rechecks, away: null, gray, made, fresh: null, gray, made]
+        let mut c = [0u64; 7];
+        for (index, recheck, away) in slots {
+            if recheck {
+                c[0] += 1;
+                continue;
+            }
+            let base = if away { 1 } else { 4 };
+            let raw = self.kept.get(index as usize).map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+            let shown = match self.made.get(index) {
+                Some(0) | None if raw.is_null() || !stands.contains(&raw) => 0,
+                Some(0) | None => 1,
+                Some(_) => 2,
+            };
+            c[base + shown] += 1;
+        }
+        c
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -3906,15 +3994,26 @@ impl HostHeap {
                     KeepIt::Owned(kept) => self.keep(index, kept),
                     KeepIt::Lent(kept) => self.keep_ref(index, kept),
                 });
+            // (`VICTORY_WAIT_STANDIN=1`: a texture slot left to wait shows
+            // the gray stand-in rather than nothing.)
+            let standin = !made && later && !self.sampler && wait_standin() && is_texture_view(&view);
+            let mut stand = None;
             if !made && !self.sampler {
-                null_for(&view, self.at(index));
+                if standin {
+                    stand = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             if made || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, made && twinned(&view));
             if !made {
-                self.keep(index, None);
+                if standin {
+                    self.neutral_given(index, stand.is_some(), shown != 0);
+                }
+                self.keep(index, stand);
             }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -6554,6 +6653,30 @@ mod tests {
         q.changed(7, 2, 3);
         let (_, waited, _, looked) = q.since(7).unwrap();
         assert!(waited && !looked);
+    }
+
+    /// A slot uploaded whole that waits for a look again is neither a slot
+    /// waiting for its memory (in the census or for `crate::texlate`) nor
+    /// one whose wait a new write goes on with: that write's wait is its
+    /// own. Its look, if it finds the texture changed, is not timed.
+    #[test]
+    fn a_slot_looked_at_again_after_its_upload_did_not_wait_for_its_memory() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let write = q.due(1, 8)[0].1;
+        q.recheck(7, write, 5, (0x1000, 0x100), 0xabcd, 0, 1);
+        assert_eq!(q.census(9)[2], 0, "not waiting for its memory");
+        let (since, waited, _, looked) = q.since(7).unwrap();
+        assert!(since == 0 && !waited && !looked);
+        // Written again: a wait of its own, never waited for memory.
+        q.written(7, 6, 6, false);
+        let (_, waited, _, _) = q.since(7).unwrap();
+        assert!(!waited);
+        // A slot that waited for its memory still says so.
+        q.written(8, 1, 1, false);
+        let write = q.due(1, 8).iter().find(|d| d.0 == 8).unwrap().1;
+        q.later(8, write, 1, 16);
+        assert_eq!(q.census(9)[2], 1);
     }
 
     /// Textures of which only the smallest levels are held, packed into

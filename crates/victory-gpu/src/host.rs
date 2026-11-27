@@ -10204,6 +10204,27 @@ impl Meter {
                         crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                     );
+                    if let Some([rechecks, an, ag, am, fnull, fg, fm]) =
+                        crate::descriptor::with_view_heap(crate::descriptor::host::HostHeap::queue_shown)
+                    {
+                        tracing::info!(
+                            "textures picked by index, what their waiting slots show now: of those waiting for their memory {an} \
+                             nothing (null: black, alpha 0), {ag} the gray stand-in, {am} something made (an older view or texture \
+                             they keep); of those not looked at yet {fnull} nothing, {fg} the gray stand-in, {fm} something made; \
+                             {rechecks} slots uploaded whole wait for a look again (VICTORY_WAIT_STANDIN={}: the gray stand-in for \
+                             slots that would show nothing)",
+                            u8::from(crate::descriptor::host::wait_standin())
+                        );
+                    }
+                    let [unsteady, past, past_changed] =
+                        [0, 1, 2].map(|i| crate::draw::UNSTEADY_LOOKS[i].load(Ordering::Relaxed));
+                    let [same, changed] = [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures picked by index looked at again after their upload, since the start: {same} found as they were, \
+                         {changed} changed with nothing to tell of it (uploaded again); {unsteady} slots found changed kept on being \
+                         looked at (VICTORY_RECHECK_ALWAYS); {past} looks at the schedule's last step or past it, {past_changed} of \
+                         them found the texture changed"
+                    );
                 }
                 tracing::info!(
                     "slots of textures made while lists sent before them ran, shown once those had run (VICTORY_SHOW_NEW_LATER={}), since the start: {}",

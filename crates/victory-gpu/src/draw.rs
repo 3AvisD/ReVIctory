@@ -858,6 +858,30 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Slots picked by index whose texture a look again found changed at least
+/// once (by heap and slot), at most [`UNSTEADY_MOST`]: past the last of
+/// [`RECHECK_FRAMES`] they go on being looked at every
+/// `RECHECK_FRAMES[4]` frames (`VICTORY_RECHECK_ALWAYS`, on; `0`: done
+/// after the last, as before). Of the 200 such findings of a run of eleven
+/// minutes (play-20261127-125754), the textures were found changed 4 to
+/// 600 frames after their upload: one the title fills again later than the
+/// schedule looks showed what its memory held at the last look for good.
+static UNSTEADY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, u32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The most slots kept in [`UNSTEADY`]: each look reads 48 KiB, so at
+/// most some 0.5 MB a frame.
+const UNSTEADY_MOST: usize = 4096;
+
+/// Since the start: slots kept in [`UNSTEADY`], looks past the schedule,
+/// and those of them that found the texture changed.
+pub(crate) static UNSTEADY_LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn recheck_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_ALWAYS").is_none_or(|v| v != "0"))
+}
+
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
@@ -2887,15 +2911,38 @@ impl State {
             if handed_slot.is_none()
                 && let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index)
             {
+                let key = (std::ptr::from_ref(host) as usize, index);
+                let unsteady = || {
+                    recheck_always() && UNSTEADY.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+                };
+                let past = usize::from(looks) + 1 >= RECHECK_FRAMES.len();
+                if past {
+                    UNSTEADY_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+                }
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
+                        // One found changed before: looked at again at the
+                        // last step, for as long as it stays in the queue.
+                        None if unsteady() => {
+                            let wait = RECHECK_FRAMES[RECHECK_FRAMES.len() - 1];
+                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
+                        }
                         None => host.texture_slot_done(index, write, None),
                     }
                     continue;
+                }
+                if past {
+                    UNSTEADY_LOOKS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                if recheck_always() {
+                    let mut set = UNSTEADY.lock().unwrap_or_else(|e| e.into_inner());
+                    if set.len() < UNSTEADY_MOST && set.insert(key) {
+                        UNSTEADY_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 if recheck_soon() {
                     again_in = 1;
