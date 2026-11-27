@@ -282,6 +282,9 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // What ends the process when nothing can be allocated (the commit limit
+    // reached), a stack overflow, or the console closed: to both logs.
+    victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

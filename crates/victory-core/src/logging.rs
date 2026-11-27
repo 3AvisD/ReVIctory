@@ -53,7 +53,11 @@ fn log_file() -> Option<std::fs::File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(dir);
     }
+    // Emptied, then written at its end: `last_words` appends to it through a
+    // handle of its own, and a handle that writes at its own position would
+    // write over those lines.
     std::fs::File::create(&path)
+        .and_then(|_| std::fs::OpenOptions::new().append(true).open(&path))
         .map_err(|e| eprintln!("VIctory: VICTORY_LOG_FILE {}: {e}", path.display()))
         .ok()
 }

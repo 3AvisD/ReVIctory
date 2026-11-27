@@ -448,7 +448,11 @@ struct Counting;
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let mut at = unsafe { std::alloc::System.alloc(layout) };
+        if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
+            // SAFETY: as above; once, after the reserve was given back.
+            at = unsafe { std::alloc::System.alloc(layout) };
+        }
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -458,7 +462,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let mut at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
+            // SAFETY: as above; once, after the reserve was given back.
+            at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        }
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -475,7 +483,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let mut moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        if moved.is_null() && victory_core::last_words::out_of_memory(size) {
+            // SAFETY: as above (a failed realloc leaves the block as it was).
+            moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        }
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -936,6 +948,17 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    // The run of 2026-11-27 10:38 had 0.3-2 GB left to commit for its last
+    // 75 s and ended without a word (`victory_core::last_words`).
+    if left < 2 << 30 {
+        tracing::warn!(
+            "the PC's memory is nearly all committed: {:.0} MB left to commit, ours {:.0} MB private; when none \
+             is left allocations fail and the process ends (close other programs, or give Windows' page file \
+             room to grow)",
+            mb(left),
+            mb(private),
+        );
+    }
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

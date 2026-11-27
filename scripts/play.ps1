@@ -158,6 +158,29 @@ try {
     } else {
         $Exe = (Resolve-Path $Exe).Path
         & $victory run $Exe --execute
+        # How the process ended, in the log too: an abort or failed allocation (0xC0000409), a stack
+        # overflow (0xC00000FD), an access violation (0xC0000005), Ctrl+C or the console closed
+        # (0xC000013A), the device lost (0x887A0005), ended from outside, e.g. Task Manager (1).
+        $code = $LASTEXITCODE
+        if ($null -ne $code) {
+            $hex = '0x{0:X8}' -f $code
+            $how = switch ($hex) {
+                '0x00000000' { 'ended normally' }
+                '0xC0000409' { 'a fast fail: an abort (Rust: a failed allocation or a panic while panicking), or the C runtime''s' }
+                '0xC00000FD' { 'a stack overflow' }
+                '0xC0000005' { 'an access violation' }
+                '0xC000013A' { 'Ctrl+C or the console window closed' }
+                '0x887A0005' { 'the host GPU device was lost' }
+                '0x00000001' { 'ended from outside (Task Manager and the like) or an error' }
+                default { 'see the log''s last lines' }
+            }
+            $line = "victory.exe exited with $hex ($how)"
+            Write-Host $line
+            if ($Log) {
+                $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'")
+                Add-Content -Path $settings.VICTORY_LOG_FILE -Value "$stamp  INFO play.ps1: $line" -Encoding utf8
+            }
+        }
     }
 } finally {
     Pop-Location
