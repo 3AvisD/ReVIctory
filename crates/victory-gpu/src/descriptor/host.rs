@@ -2877,6 +2877,12 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Whether slot `index` has a raw twin ([`HostHeap::twin`]), asked
+    /// without making anything.
+    pub(crate) fn has_twin(&self, index: u32) -> bool {
+        index < self.twins.len() as u32
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -4240,6 +4246,16 @@ fn twin_uav(
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
+}
+
+/// Whether [`constant_twinned`] makes a raw view of the constant buffer at
+/// `gpu` of `buffer`: it lies in the buffer, on 16 bytes, with room for at
+/// least one dword.
+pub(crate) fn constant_raw_fits(buffer: &ID3D12Resource, gpu: u64) -> bool {
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+    gpu.checked_sub(base)
+        .is_some_and(|offset| offset < width && crate::port_cbv::raw_ok(offset) && (width - offset) >= 4)
 }
 
 /// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size` bytes

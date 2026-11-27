@@ -3379,7 +3379,11 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// `kept`: the entry's table keeps the title's slots though it holds
+    /// constant buffers ([`State::constants_in_place`]): its constant buffers
+    /// are in title memory in place, the card's to read where they are, with
+    /// nothing to refresh (as for a fresh table's, `constant_raw_at`).
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool, kept: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3391,6 +3395,14 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            if kept && u.kind == ResourceType::Cbv {
+                crate::port_cbv::in_place(match view {
+                    View::Constant(_, size) => size,
+                    _ => 0,
+                });
+                host.slot_tabled(index);
+                return;
+            }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -3399,6 +3411,46 @@ impl State {
                 host.slot_tabled(index);
             }
         }
+    }
+
+    /// Whether a table holding constant buffers can keep the title's own
+    /// slots, as tables without them do (renderer port 5,
+    /// [`crate::port_cbv::tables_on`]): every constant buffer it names is in
+    /// title memory in place, on 16 bytes, in a slot of the host's range that
+    /// has a raw twin; and the shader picks none of its slots by index. Then
+    /// the title slot's raw twin, made by `table_entry`'s mirror, shows the
+    /// very bytes a fresh slot's would, and nothing is copied either way.
+    /// Whatever else (another heap, a slot past the host's, a buffer copied as
+    /// before): afresh, as before.
+    fn constants_in_place(&self, group: &TableGroup, compute: bool) -> bool {
+        if !crate::port_cbv::tables_on() || !group.indexed.is_empty() {
+            return false;
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return false;
+        };
+        let Some(heap) = self.heap_of(table) else {
+            return false;
+        };
+        if heap.samplers() {
+            return false;
+        }
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            if !heap.index(handle).is_some_and(|i| i < host.count() && host.has_twin(i)) {
+                return false;
+            }
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                return false;
+            };
+            size > 0
+                && crate::shadow::find(address, u64::from(size))
+                    .filter(|s| s.in_place())
+                    .is_some_and(|s| crate::descriptor::host::constant_raw_fits(&s.buffer, s.gpu(address)))
+        })
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -3419,10 +3471,17 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
+        // Tables with constant buffers that keep the title's slots (port 5).
+        let mut kept_mask = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let kept = group.has_cbv && self.constants_in_place(group, compute);
+            if kept {
+                crate::port_cbv::table_direct();
+                kept_mask[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+            let needs_snapshot = (group.has_cbv && !kept)
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -3437,7 +3496,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], compute, selected_slot(&kept_mask, group.slot));
             }
         }
         let mut made = Few::default();

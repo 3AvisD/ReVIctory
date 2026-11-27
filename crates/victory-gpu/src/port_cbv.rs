@@ -46,10 +46,31 @@ pub(crate) fn in_place_on() -> bool {
     on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
+/// Whether a draw's table whose constant buffers are all in title memory in
+/// place, on 16 bytes, keeps the title's own slots instead of being made
+/// afresh in dynamic slots (on with [`in_place_on`];
+/// `VICTORY_PORT_CBV_TABLES=0`: made afresh as before; A/B-able with
+/// `VICTORY_AB=<s>,VICTORY_PORT_CBV_TABLES`). Fresh tables were for the copy
+/// at submission and the host's 256-byte constant buffers; with the port
+/// neither is there: the title slot's raw twin shows the same bytes the fresh
+/// slot's would (`crate::descriptor::host` `constant_twinned`). A fresh table
+/// costs a draw slots from the heap-wide dynamic range, a hash of every
+/// record, and a constant buffer view, a raw view and two descriptor copies
+/// per constant buffer: ~28,000 tables a frame of the city.
+pub(crate) fn tables_on() -> bool {
+    in_place_on() && crate::toggled!("VICTORY_PORT_CBV_TABLES")
+}
+
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// slots' constant buffers whose twin is a raw view; tables with constant
+/// buffers that kept the title's slots ([`tables_on`]).
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A draw's table with constant buffers kept the title's own slots.
+pub(crate) fn table_direct() {
+    STATS[5].fetch_add(1, Relaxed);
+}
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -82,12 +103,14 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin; \
+         {:.0} draws' tables with constant buffers kept the title's slots (VICTORY_PORT_CBV_TABLES)",
         s[0],
         s[1] / 1024.0,
         s[2],
         s[3],
         s[4],
+        s[5],
     );
 }
 
