@@ -434,14 +434,14 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
+    /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
@@ -1330,7 +1330,7 @@ impl State {
         let mut entries = std::mem::take(&mut self.entries_ready);
         *self = State::default();
         // (The map holds as much as it did until this reset anyway.)
-        if crate::toggled!("VICTORY_MEMO_ROOM") && entries.0.capacity() <= 2 * EntriesReady::MOST {
+        if crate::toggled!("VICTORY_MEMO_ROOM") && entries.0.capacity() <= EntriesReady::ROOM {
             entries.clear();
             self.entries_ready = entries;
         }
@@ -5328,7 +5328,7 @@ fn ready_once() -> bool {
 
 /// Whether per-draw work a list did already, with nothing changed since that
 /// it depends on, is left as it is (`VICTORY_DRAW_MEMO=0`: all of it done
-/// at every draw, as before). The translating threads spent 5 to 6 µs a
+/// at every draw, as before). The translating threads spent 5 to 6 Âµs a
 /// call in busy scenes, 265 to 336 ms a frame between them, and most draws
 /// of a list bind what the draw before bound:
 /// - the table entries a shader reads, made readable ([`State::entry_readable`]);
@@ -5384,7 +5384,20 @@ struct EntriesReady(std::collections::HashMap<EntryKey, (MemoStamp, bool, bool),
 
 impl EntriesReady {
     /// Entries kept; past that, all are let go and kept anew.
-    const MOST: usize = 16_384;
+    ///
+    /// Under half of [`EntriesReady::ROOM`]: the map then never grows past
+    /// that room. Entries are taken out as well as put in, and a map whose
+    /// free room the taken-out ones used up grows only if it is more than half
+    /// full (else it is put in order where it is). With 16,384 it grew to
+    /// 65,536 places (3.7 MB), was let go at the list's next reset as too big,
+    /// and grew again from nothing: those growths' blocks, made under the
+    /// process heap's lock, held it 2.2 s of 65 s of the threads' time in the
+    /// profile of play-20261127-160853, while every allocation of every thread
+    /// waited (`crate::bigalloc`).
+    const MOST: usize = 14_000;
+    /// The room of a map of 32,768 places, which holds [`EntriesReady::MOST`]
+    /// entries: a map with no more room keeps it from list to list.
+    const ROOM: usize = 28_672;
 
     fn key((handle, [a, b, c], kind, stores, tested): (u64, [u32; 3], ResourceType, bool, usize)) -> EntryKey {
         (handle, u64::from(a) << 32 | u64::from(b), c, kind, stores, tested)
@@ -6255,6 +6268,26 @@ mod memo_tests {
         ready.note(key, (stamp, false, true));
         assert_eq!(ready.0.len(), 1);
         assert_eq!(ready.get(&key), Some(&(stamp, false, true)));
+    }
+
+    /// Entries put in and taken out over and over never grow the map past
+    /// the room it keeps from list to list.
+    #[test]
+    fn table_entries_coming_and_going_keep_the_room() {
+        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
+        let mut ready = EntriesReady::default();
+        let key = |n: u64| (n * 64, [1, 2, 3], ResourceType::Srv, false, 0);
+        // Nearly full, then a new entry in and an old one out, over and
+        // over: what is taken out leaves its place unusable until the map is
+        // put in order.
+        let full = EntriesReady::MOST as u64 - 1;
+        for n in 0..400_000u64 {
+            ready.note(key(n), (stamp, false, false));
+            if n >= full {
+                ready.remove(&key(n - full));
+            }
+            assert!(ready.0.capacity() <= EntriesReady::ROOM, "{} at {n}", ready.0.capacity());
+        }
     }
 
     /// A thread's counts reach the frame line once there are enough of them.
