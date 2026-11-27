@@ -87,7 +87,38 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    #[cfg(test)]
+    record_test_ops(parts);
     lower_counted(parts, counted_in_threads(parts))
+}
+
+/// With `VICTORY_TEST_OPS` set to a file: appends a line for each opcode
+/// signature ([`crate::gfx10::signature`]) of the program a test lowers,
+/// after the test's name, so that a census of a title's programs
+/// (`victory shader-info --ops`) can be checked for uses no test runs.
+#[cfg(test)]
+fn record_test_ops(parts: &Parts) {
+    use std::io::Write as _;
+    static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(path) = std::env::var_os("VICTORY_TEST_OPS") else {
+        return;
+    };
+    let Ok(insts) = crate::gfx10::decode(&parts.native.code) else {
+        return;
+    };
+    let test = std::thread::current().name().unwrap_or("?").to_owned();
+    let mut seen = HashSet::new();
+    let mut text = String::new();
+    for i in &insts {
+        let sig = crate::gfx10::signature::signature(i, parts.native.wave64);
+        if seen.insert(sig.clone()) {
+            text.push_str(&format!("{test}\t{sig}\n"));
+        }
+    }
+    let _one = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
+    }
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -6856,9 +6887,17 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC: the 64-bit sum (a << n) + b overflows 32 bits (RDNA2
+                // ISA), not "the result is not zero" (`isa_tests`).
+                let (back, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
+                let out = self.s.m.bin(c, Bin::LShr, a, back);
+                let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
+                let wrapped = self.s.m.cmp(c, pred::IULT, r, t);
+                (r, Some(self.s.m.bin(c, Bin::Or, shifted_out, wrapped)))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6869,7 +6908,9 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC: whether src0 was picked (RDNA2 ISA), not "the
+                // result is not zero" (`isa_tests`).
+                (self.s.m.select(c, t, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -9527,11 +9568,14 @@ impl<'a> Lower<'a> {
                 // it with what follows (the title's culling programs turn
                 // `ceil(log2(x))` back into a float and take a minimum, for
                 // the level of a depth pyramid they read; a negative level
-                // there is a wrong read).
-                let (low, high) = if name == "v_cvt_u32_f32" {
-                    (0.0f32, 4_294_967_040.0f32)
+                // there is a wrong read). The bound converted is the
+                // largest float below the integer range, so a number past
+                // it saturates to the range's top afterwards (+inf and
+                // 2^31 give 0x7fffffff, not 0x7fffff80; `isa_tests`).
+                let (low, high, top) = if name == "v_cvt_u32_f32" {
+                    (0.0f32, 4_294_967_040.0f32, u32::MAX)
                 } else {
-                    (-2_147_483_648.0f32, 2_147_483_520.0f32)
+                    (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
                 };
                 let nan = self.is_nan_f32(a);
                 let low = self.s.m.f32(low.to_bits());
@@ -9540,6 +9584,7 @@ impl<'a> Lower<'a> {
                 let t = self.binary(36, t, high);
                 let zero = self.s.m.f32(0);
                 let c = self.cur;
+                let over = self.s.m.cmp(c, pred::OGT, a, high);
                 a = self.s.m.select(c, nan, zero, t);
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
@@ -9547,6 +9592,8 @@ impl<'a> Lower<'a> {
                     Cast::FpToSi
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let top = self.s.m.i32(top);
+                let r = self.s.m.select(c, over, top, r);
                 int(self, r)
             }
             "v_cvt_f32_f64" => {
