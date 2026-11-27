@@ -195,6 +195,15 @@ static HURRIED: AtomicU64 = AtomicU64::new(0);
 std::thread_local! {
     /// This thread translates lists (one of [`start`]'s).
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Its number from 1 among them ([`lane`]); 0 on every other thread.
+    static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's number among those that translate lists, from 1; 0 for any
+/// other thread.
+#[inline]
+pub(crate) fn lane() -> usize {
+    LANE.get()
 }
 
 /// What a translating thread spends its time on besides translating, for the
@@ -428,6 +437,7 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             TRANSLATOR.set(true);
+            LANE.set(i + 1);
             loop {
                 let recording = {
                     let mut ready = held(&READY);

@@ -170,9 +170,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Where the search for free dynamic slots starts, per lane (the
+    /// threads that translate lists each have their own, [`lane`]; every
+    /// other thread the first), and which are taken (by lists not yet reset).
+    next: Mutex<([u32; LANES], Vec<bool>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1750,7 +1751,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new(([u32::MAX; LANES], vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1856,6 +1857,25 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// Cursors of the dynamic slots ([`HostHeap::dynamic`]): one for each thread
+/// that translates lists and one for all other threads.
+const LANES: usize = 33;
+
+/// This thread's cursor of the dynamic slots: its own for a thread that
+/// translates lists, so that the slots each takes lie together, away from
+/// those of the others (`VICTORY_DYNAMIC_LANES`, on; `0`: one cursor for
+/// all). Taken in turns from one cursor, neighbouring slots went to
+/// different threads, and the lines of memory the slots' records, kept
+/// resources and twin bits share went back and forth between them: in a
+/// profile while moving, a tenth of the threads' time was the lock of a
+/// kept resource's slot (`keep`).
+fn lane() -> usize {
+    if !crate::toggled!("VICTORY_DYNAMIC_LANES") {
+        return 0;
+    }
+    crate::list::thin::lane().min(LANES - 1)
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1867,8 +1887,14 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let lane = lane();
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let (cursors, taken) = &mut *guard;
+        // A lane starts its own part of the slots (the first at 0).
+        if cursors[lane] == u32::MAX {
+            cursors[lane] = (u64::from(self.dynamic) * lane as u64 / LANES as u64) as u32;
+        }
+        let next = &mut cursors[lane];
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
@@ -2848,7 +2874,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -2926,6 +2952,27 @@ impl HostHeap {
         };
         // A running submission may still read the old resource through
         // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// [`HostHeap::keep`] of a resource the caller holds: a new reference
+    /// to it is taken only if the slot held another. (Taking one and letting
+    /// it go again touched the resource's count from every translating
+    /// thread at once.)
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
