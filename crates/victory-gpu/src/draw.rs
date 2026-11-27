@@ -477,6 +477,8 @@ pub(crate) struct State {
     /// Tables made afresh in it, found made already, and made from a
     /// template (`crate::descriptor::host::Template`).
     table_counts: [u64; 3],
+    /// Tables made afresh with no template, by why ([`TEMPLATE_WHY`]).
+    template_why: [u64; 6],
     /// The slots of the table being made afresh, for its template
     /// ([`State::tables`]; kept for its room).
     template_places: Vec<crate::descriptor::host::Place>,
@@ -509,6 +511,11 @@ impl State {
             LET_GO_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let counts = std::mem::take(&mut self.table_counts);
+        for (total, n) in TEMPLATE_WHY.iter().zip(std::mem::take(&mut self.template_why)) {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
         for (total, c) in TABLE_COUNTS.iter().zip(counts).filter(|&(_, c)| c > 0) {
             total.fetch_add(c, Ordering::Relaxed);
         }
@@ -518,6 +525,13 @@ impl State {
 /// Tables made afresh, found made already in their list, and made from a
 /// template, since the last line ([`State::let_go_held`], [`memo_line`]).
 static TABLE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Tables made afresh without a template since the last line, by why: no
+/// shape (no constant buffers, too long, or off), no template of the shape
+/// in the list yet, one that did not fit, made but not every slot could be
+/// in one, made but the records changed or a constant-buffer slot was not
+/// one, and refused by the views (shape new, area full, a view missing).
+static TEMPLATE_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Microseconds spent making lists' slots null and letting go of what they
 /// held, since the last line ([`State::let_go_held`]).
@@ -3819,8 +3833,9 @@ impl State {
             // as afresh; the shape leaves out the records of those the
             // shader reads as constant buffers).
             let mut constants = Few::<(u32, u64, u32), 4>::default();
-            let template = shape
-                .and_then(|shape| host.template(recording, shape))
+            let found = shape.and_then(|shape| host.template(recording, shape));
+            let had = found.is_some();
+            let template = found
                 .filter(|t| t.cbvs[..] == group.cbvs[..] && t.places.len() == n as usize)
                 .filter(|t| {
                     (0..n).zip(t.places.iter()).filter(|(_, p)| **p == Place::Constant).all(|(k, _)| {
@@ -3833,6 +3848,12 @@ impl State {
                         }
                     })
                 });
+            match (shape.is_some(), had, template.is_some()) {
+                (false, ..) => self.template_why[0] += 1,
+                (true, false, _) => self.template_why[1] += 1,
+                (true, true, false) => self.template_why[2] += 1,
+                _ => {}
+            }
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -3962,6 +3983,9 @@ impl State {
             // still those the table was keyed and made by (the title
             // rewrites records whenever it likes: a template of a record
             // rewritten meanwhile might show another view than its words).
+            if shape.is_some() && !whole {
+                self.template_why[3] += 1;
+            }
             if whole
                 && let Some(shape) = shape
                 && places.len() == n as usize
@@ -3972,7 +3996,11 @@ impl State {
                     Place::Constant | Place::Null => true,
                 })
             {
-                host.template_make(recording, shape, &group.cbvs, &places);
+                if !host.template_make(recording, shape, &group.cbvs, &places) {
+                    self.template_why[5] += 1;
+                }
+            } else if whole && shape.is_some() {
+                self.template_why[4] += 1;
             }
             self.template_places = places;
             made.push((slot, first * 32));
@@ -4892,12 +4920,14 @@ pub(crate) fn memo_line(frames: f64) -> String {
         .collect();
     let tables = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     format!(
-        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0} (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
+        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0} (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
         parts.join(", "),
         if memo_on() { "" } else { " (off: all done again)" },
         tables[0] as f64 / frames,
         tables[1] as f64 / frames,
         tables[2] as f64 / frames,
+        TEMPLATE_WHY.iter().map(|w| format!("{:.0}", w.swap(0, Ordering::Relaxed) as f64 / frames)).collect::<Vec<_>>().join("/"),
+        crate::descriptor::host::views_full(),
         if crate::descriptor::host::table_templates() { "on" } else { "off" },
         if crate::descriptor::host::list_holds() { "on" } else { "off" },
         LET_GO_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames

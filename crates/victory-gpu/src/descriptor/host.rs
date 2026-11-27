@@ -2965,7 +2965,11 @@ impl HostHeap {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if matches!(view, View::Constant(..)) {
+                    return None;
+                }
+                if at >= ListViews::SLOTS {
+                    VIEWS_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return None;
                 }
                 let twin = twinned(&view);
@@ -6928,6 +6932,15 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
             made.listed = listed;
         }
     });
+}
+
+/// Views a recording's [`ListViews`] had no room left for since the last
+/// line (made slot by slot instead, and its tables get no template).
+static VIEWS_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`VIEWS_FULL`], taken.
+pub(crate) fn views_full() -> u64 {
+    VIEWS_FULL.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
