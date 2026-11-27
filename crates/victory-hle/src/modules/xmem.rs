@@ -1488,15 +1488,25 @@ fn make_way_for_title() {
 }
 
 /// Pages the copier changes per hold of [`PHYSICAL`] (`VICTORY_ALIAS_GROUP`,
-/// 1 to [`GROUP`]; [`GROUP`] unless set): a title thread that wants the lock
-/// meanwhile waits for at most one such group, which takes some 0.3 ms a page
-/// while the world streams in.
+/// 1 to [`GROUP`]; [`ALIAS_GROUP`] unless set; 64: the groups of before): a
+/// title thread that wants the lock meanwhile waits for at most one such
+/// group.
+///
+/// With 64 a group of system calls took 30-58 ms while the world streamed
+/// in, and the render thread waited for the page lock 36-50 ms of every
+/// second, the longest 30-58 ms, standing aside between groups or not (run
+/// play-20261127-160407: median 27.9 fps, the latest list 79 ms late). With
+/// 8 (play-20261127-160853, the same build): 5-10 ms a second, the longest
+/// 12-32 ms, the latest list 16.8 ms late, median 35.2 fps.
 fn alias_group() -> usize {
     static N: LazyLock<usize> = LazyLock::new(|| {
-        std::env::var("VICTORY_ALIAS_GROUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(GROUP).clamp(1, GROUP)
+        std::env::var("VICTORY_ALIAS_GROUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(ALIAS_GROUP).clamp(1, GROUP)
     });
     *N
 }
+
+/// [`alias_group`] unless set.
+const ALIAS_GROUP: usize = 8;
 
 /// Says what [`TITLE_WAITS`] counted, every five seconds or so (called by the
 /// copier after each copy).
