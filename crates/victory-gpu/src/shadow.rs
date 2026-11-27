@@ -1599,12 +1599,25 @@ fn spin(there: impl Fn() -> bool) {
     if most == 0 {
         return;
     }
+    // At most a few spin at once (`VICTORY_WIDE_SPINNERS`, 2): they take the
+    // next job at once and the others are woken behind them. All six spun
+    // up to `most` after every round, some 95 times a frame: a profile while
+    // driving had the helpers at a third of the translating threads' CPU,
+    // on the fast cores the submitting thread runs on.
+    static SPINNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SPINNERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let spinners = *SPINNERS.get_or_init(|| std::env::var("VICTORY_WIDE_SPINNERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2));
+    if SPINNING.fetch_add(1, Ordering::AcqRel) >= spinners {
+        SPINNING.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
     let began = std::time::Instant::now();
     while !there() && (began.elapsed().as_micros() as u64) < most {
-        for _ in 0..16 {
+        for _ in 0..64 {
             std::hint::spin_loop();
         }
     }
+    SPINNING.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// How many threads are kept for [`wide`].
