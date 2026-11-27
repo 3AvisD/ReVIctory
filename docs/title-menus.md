@@ -123,8 +123,9 @@ wrapper (0x6f8 bytes each, the `rage__fwSystemSettingsCollection` at +0x450 in e
   `+0x22437a0`.
 - **Deferred** (`+0x22429d0`, slot +0x118): +0x248b -> apply +0x1638, clear flags.
 - `SetSystemSettingsAndApply` copies the settings, tells the listeners at +0x2450 (old, new), and
-  calls the apply function `+0x22434a0`. Listeners rebuild what depends on the settings (the sun
-  shadow map: `+0xcc38a0` again from `+0x3292f80` / `+0x57060b0`, per the settings pass).
+  calls the apply function `+0x22434a0`. Listeners rebuild what depends on the settings (~50,
+  registered by `+0x21b7a40`: render size, sun shadow map, GI...; `docs/title-patch-candidates.md`,
+  second pass, D).
 
 So a live switch is: copy the current wrapper, change members, call the request function with
 it (or write +0xf40 and set +0x2488 from the game's own thread). The game's own menu most
