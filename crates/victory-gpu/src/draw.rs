@@ -3871,15 +3871,19 @@ impl State {
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // From the template: its descriptors copied whole, its constant
             // buffers made, and what the draw reads brought up to date as for
-            // a table made afresh. (Its title slots were noted a table's, and
-            // its textures' slots tabled, when the template's table was made
-            // in this list, as for a table found made.)
+            // a table made afresh; its title slots noted a table's (the
+            // template's table lay elsewhere in the title's heap).
             if let (Some(template), Some(shape)) = (&template, shape)
                 && host.template_copy(recording, shape, template, first)
             {
                 self.table_counts[2] += 1;
                 for &(k, address, size) in constants.iter() {
                     fresh_constant(list, heap, host, first + k, address, size);
+                }
+                if let Some(title) = title_first {
+                    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
                 }
                 for (k, place) in (0..n).zip(template.places.iter()) {
                     let Place::Listed(words) = *place else { continue };
@@ -4972,7 +4976,10 @@ fn table_keys(table: u64, n: u32, cbvs: Option<&[u32]>, read: impl Fn(u64) -> [u
             }
         }
     }
-    ((table, n, whole.0), cbvs.map(|_| (table, n, shape.0)))
+    // (The shape leaves the address out: the title writes the table of
+    // each dispatch afresh at another place of its heap, so every shape was
+    // new and no template was ever made.)
+    ((table, n, whole.0), cbvs.map(|_| (0, n, shape.0)))
 }
 
 /// Makes dynamic slot `index` of `host` (behind the title's `heap`) the
@@ -5462,7 +5469,12 @@ mod tests {
         let keys = |changed| table_keys(table, 6, Some(&cbvs), records(changed));
         let (key, shape) = keys(None);
         assert_eq!(table_keys(table, 6, None, records(None)), (key, None));
-        assert_eq!(shape.map(|s| (s.0, s.1)), Some((table, 6)));
+        // The address is not part of a shape: the same table written at
+        // another place of the heap is the same shape.
+        assert_eq!(shape.map(|s| (s.0, s.1)), Some((0, 6)));
+        let moved = 0x8000u64;
+        let at_moved = move |at: u64| [crate::descriptor::VIEW_TAG, 100 + ((at - moved) / 32) as u32, 1];
+        assert_eq!(table_keys(moved, 6, Some(&cbvs), at_moved).1, shape);
         for cbv in [2, 5] {
             let (other, same) = keys(Some((cbv, 7)));
             assert_ne!(other, key);
