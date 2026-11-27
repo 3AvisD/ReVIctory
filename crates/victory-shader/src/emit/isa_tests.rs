@@ -599,7 +599,14 @@ fn f2h(x: f64, rtz: bool) -> u16 {
     if a == 0.0 {
         return sign;
     }
-    let e = (a.log2().floor() as i32).max(-14);
+    let mut e = (a.log2().floor() as i32).max(-14);
+    // (`log2` of a value just below a power of two may round up to it.)
+    while e > -14 && a / 2f64.powi(e - 10) < 1024.0 {
+        e -= 1;
+    }
+    while a / 2f64.powi(e - 10) >= 2048.0 {
+        e += 1;
+    }
     // Units of the result's last place (exact: a power-of-two scale).
     let q = a / 2f64.powi(e - 10);
     let q = if rtz { q.trunc() } else { q.round_ties_even() };
