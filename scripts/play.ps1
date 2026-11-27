@@ -18,7 +18,9 @@
 #               VICTORY_PORT_CBV=1 set first, or the first run makes every pipeline again.
 # -Log          also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
-# -Warm         instead of playing, make ahead the host pipelines earlier runs drew with
+# -StreamLog    also write the streaming log (every DirectStorage request with its times, and each
+#               second what the title's page-mapping calls cost) to the same folder, stream-<time>.log
+# -Warm        instead of playing, make ahead the host pipelines earlier runs drew with
 #               ("victory warm --used"), with the very settings the same switches play with, so the
 #               driver's cache holds what the run will ask for. After every build, and before the
 #               first run with -Cbv (run "victory shaders" with VICTORY_PORT_CBV=1 before that).
@@ -34,6 +36,7 @@ param(
     [switch]$Fast,
     [switch]$Cbv,
     [switch]$Log,
+    [switch]$StreamLog,
     [switch]$Warm,
     [hashtable]$More = @{}
 )
@@ -66,6 +69,12 @@ if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "victory-belobug\logs\$name"
     Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
+}
+if ($StreamLog) {
+    $dir = Join-Path $env:LOCALAPPDATA 'victory-belobug\logs'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $settings.VICTORY_DSTORAGE_LOG = Join-Path $dir ('stream-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+    Write-Host "Streaming log: $($settings.VICTORY_DSTORAGE_LOG)"
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
