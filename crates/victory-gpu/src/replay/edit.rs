@@ -180,13 +180,40 @@ pub struct Clamp {
 }
 
 /// The clamp passes of a list (`psos`: the clamp's pipelines), given places
-/// in the results from `next` on.
-pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Clamp> {
+/// in the results from `next` on. A batched clamp (`crate::indirect::batch`,
+/// as the host layer makes them now: its table of jobs at root parameter
+/// `SOURCES`, the scratch buffer it
+/// writes as the unordered-access view after it) is taken with all of its
+/// scratch buffer, of `size` bytes.
+pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64, size: &dyn Fn(u32) -> u64) -> Vec<Clamp> {
     let (mut bound, mut constants, mut to) = (NONE, [0u32; 6], None);
+    let mut batched: Option<u32> = None;
     let mut found = Vec::new();
     for (at, c) in cmds.iter().enumerate() {
         match c {
-            Cmd::Pipeline { pso } => bound = *pso,
+            Cmd::Pipeline { pso } => {
+                bound = *pso;
+                batched = None;
+            }
+            Cmd::RootView {
+                graphics: false,
+                kind: slot::UAV,
+                param,
+                va: Va::At { res, offset: 0 },
+            } if *param as usize == crate::indirect::batch::SOURCES + 1 && psos.contains(&bound) => {
+                batched = Some(*res);
+            }
+            Cmd::Dispatch { .. } if psos.contains(&bound) && batched.is_some() => {
+                let scratch = batched.unwrap_or(NONE);
+                let bytes = size(scratch);
+                found.push(Clamp {
+                    at,
+                    scratch,
+                    bytes,
+                    result: *next,
+                });
+                *next += bytes.next_multiple_of(256);
+            }
             Cmd::Constants {
                 graphics: false,
                 param: 0,
@@ -380,9 +407,23 @@ pub fn batch_clamps(
     use crate::indirect::batch::{JOBS, SLOT, SOURCES, TIMES, job};
     const DISPATCH: u32 = 2;
     let mut done = Batched::default();
+    // Clamps the host layer batched already (it does by default) are left
+    // as they are: made of them, batches clamped nothing (capture-2: a
+    // picture of 19.7 dB, 7 ms "saved" by draws of nothing).
+    let mut bound = NONE;
+    let batched = cmds.iter().any(|c| {
+        if let Cmd::Pipeline { pso } = c {
+            bound = *pso;
+        }
+        psos.contains(&bound)
+            && matches!(c, Cmd::RootView { graphics: false, kind: slot::UAV, param, .. } if *param as usize == SOURCES + 1)
+    });
+    if batched {
+        return (cmds, done);
+    }
     let scratches: HashSet<u32> = {
         let mut next = 0;
-        let found = find_clamps(&cmds, psos, &mut next);
+        let found = find_clamps(&cmds, psos, &mut next, &|_| 0);
         found.iter().map(|c| c.scratch).collect()
     };
     if scratches.is_empty() {
@@ -767,6 +808,37 @@ mod tests {
         assert_eq!(keep_clamped(list, &[clamp]).unwrap(), expected);
     }
 
+    /// The host layer's batched clamps (as in capture-2): the scratch
+    /// buffer is the view after the table of jobs, taken whole; the replay
+    /// does not batch them again.
+    #[test]
+    fn batched_clamps_are_found() {
+        let view = |kind, param, res| Cmd::RootView {
+            graphics: false,
+            kind,
+            param,
+            va: Va::At { res, offset: 0 },
+        };
+        let list = vec![
+            Cmd::Pipeline { pso: 9 },
+            view(slot::SRV, 0, 3),
+            view(slot::SRV, 4, 4),
+            view(slot::UAV, 5, 7),
+            view(slot::UAV, 6, 8),
+            Cmd::Dispatch { groups: [4, 1, 1] },
+            Cmd::Pipeline { pso: 1 },
+            view(slot::UAV, 5, 2),
+            Cmd::Dispatch { groups: [1, 1, 1] },
+        ];
+        let mut next = 0;
+        let size = |id: u32| u64::from(id) * 1000;
+        let found = find_clamps(&list, &HashSet::from([9]), &mut next, &size);
+        assert_eq!(found, [Clamp { at: 5, scratch: 7, bytes: 7000, result: 0 }]);
+        assert_eq!(next, 7168);
+        let (same, done) = batch_clamps(list.clone(), &HashSet::from([9]), &HashSet::new(), 99, false, &mut Vec::new());
+        assert_eq!((same, done), (list, Batched::default()));
+    }
+
     #[test]
     fn clamps_are_found_kept_and_skipped() {
         let clamp = |scratch, stride, records| {
@@ -805,7 +877,7 @@ mod tests {
         list.extend(clamp(5, 12, 100));
         list.extend([pso(1), run(5, 24), barriers(&[moved(5, 0x200, 0)])]);
         let mut next = 0;
-        let found = find_clamps(&list, &HashSet::from([9]), &mut next);
+        let found = find_clamps(&list, &HashSet::from([9]), &mut next, &|_| 0);
         assert_eq!(
             found
                 .iter()

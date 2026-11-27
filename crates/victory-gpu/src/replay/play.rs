@@ -2378,7 +2378,8 @@ impl Player {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let cmds = self.commands[l as usize].clone();
-                let found = edit::find_clamps(&cmds, &psos, &mut next);
+                let size = |id: u32| self.objects.get(&id).map_or(0, |o| self.frame.resources[o.index].desc.width);
+                let found = edit::find_clamps(&cmds, &psos, &mut next, &size);
                 lists.push(edit::keep_clamped(cmds, &found)?);
                 clamps.push(found);
             }
