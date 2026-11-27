@@ -728,6 +728,7 @@ fn drained() {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipelines all made"
         );
+        tracing::info!("{}", super::library::paths_line());
     }
     super::library::save(false);
 }

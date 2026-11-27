@@ -79,6 +79,66 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// Where host pipelines came from, told apart by how long they took: the
+/// library on AMD's driver (RX 9070 XT, 32.0.32029) holds no compiled code,
+/// only what names it in the driver's own disk cache (964 bytes for a
+/// pipeline whose compile took 790 ms; `GetCachedBlob` gives the same 954
+/// bytes). A load from it is quick when the driver's cache still has the
+/// code, and when it has not the driver compiles the pipeline again inside
+/// the load, which then succeeds (790 ms, measured with a library made by
+/// an executable of another name, whose cache the driver keeps apart).
+/// So a load or a creation under [`cached_ms`] came from the driver's
+/// cache, a longer one was compiled.
+pub(crate) const FROM_LIBRARY: usize = 0;
+pub(crate) const LIBRARY_COMPILED: usize = 1;
+pub(crate) const DRIVER_CACHE: usize = 2;
+pub(crate) const FRESH: usize = 3;
+/// For each of the above: pipelines, microseconds in all, the longest.
+pub(crate) static PATHS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+/// The time under which a load or a creation is taken for one that found
+/// the compiled code in the driver's cache (`VICTORY_PIPELINE_CACHED_MS`,
+/// 100). Pipelines found there took 0.5 to 15 ms (a few up to 140), those
+/// compiled 200 ms to 19 s; the first pipeline of a process takes some
+/// 400 ms either way (the driver opening its cache).
+fn cached_ms() -> f64 {
+    static MS: OnceLock<f64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_CACHED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100.0)
+    })
+}
+
+/// A pipeline came by `path` (if quick) or `slow_path` in `took`.
+fn note_path(path: usize, slow_path: usize, took: std::time::Duration) {
+    let path = if took.as_secs_f64() * 1e3 >= cached_ms() { slow_path } else { path };
+    let us = took.as_micros() as u64;
+    PATHS[path][0].fetch_add(1, Ordering::Relaxed);
+    PATHS[path][1].fetch_add(us, Ordering::Relaxed);
+    PATHS[path][2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// The counts of [`PATHS`] in words, for the log.
+pub(crate) fn paths_line() -> String {
+    let get = |path: usize| PATHS[path].each_ref().map(|v| v.load(Ordering::Relaxed));
+    let part = |path: usize, what: &str| {
+        let [n, us, max] = get(path);
+        format!(
+            "{n} {what} ({:.1} ms each, {:.1} s in all, the longest {:.0} ms)",
+            us as f64 / 1e3 / n.max(1) as f64,
+            us as f64 / 1e6,
+            max as f64 / 1e3
+        )
+    };
+    format!(
+        "host pipelines since the start, by where their code came from (told apart by time, VICTORY_PIPELINE_CACHED_MS={}): {}; {}; {}; {}",
+        cached_ms(),
+        part(FROM_LIBRARY, "loaded from our library with the driver's cache holding their code"),
+        part(LIBRARY_COMPILED, "loaded from our library but compiled again by the driver (its cache had lost them)"),
+        part(DRIVER_CACHE, "created from the driver's cache (not in our library)"),
+        part(FRESH, "compiled fresh"),
+    )
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -455,6 +515,19 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| {
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            if DIR.get().is_some() {
+                // (See `known::DRIVER_CACHE_PARTS`.)
+                let others = super::known::others_of_this_executable();
+                if others >= super::known::DRIVER_CACHE_PARTS {
+                    tracing::warn!(
+                        others,
+                        "other processes of this executable hold every part of AMD's driver cache: the pipelines this run \
+                         compiles are not kept for the next, and those earlier runs and warms kept are not found (all are compiled)"
+                    );
+                } else {
+                    tracing::info!(others, "other processes of this executable running (AMD's driver keeps the cache of 10)");
+                }
+            }
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -529,7 +602,12 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
-        create()
+        let began = std::time::Instant::now();
+        let made = create();
+        if made.is_ok() {
+            note_path(DRIVER_CACHE, FRESH, began.elapsed());
+        }
+        made
     };
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
@@ -543,7 +621,12 @@ pub(crate) fn pipeline(
         let _one = same_name(name);
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        let loading = std::time::Instant::now();
+        let loaded = load(&library.library, PCWSTR(wide.as_ptr()));
+        if loaded.is_ok() {
+            note_path(FROM_LIBRARY, LIBRARY_COMPILED, loading.elapsed());
+        }
+        loaded
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -666,6 +749,7 @@ pub(crate) fn save(now: bool) {
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
+    tracing::info!("{}", paths_line());
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
