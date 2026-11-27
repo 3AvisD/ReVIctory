@@ -5633,9 +5633,71 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// The null views [`null_view`] (0) and [`null_buffer_view`] (1) make, made
+/// once in a heap the card does not see and copied from there
+/// (`VICTORY_NULL_COPY`, on; `0`: made each time). 11,000 slots a frame went
+/// null on the heap-view threads alone (play-1127-1010), each a view made
+/// through the driver (`make_null`, a seventh of `HostHeap::mirror` there).
+fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct Nulls {
+        _heap: ID3D12DescriptorHeap,
+        at: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
+    }
+    // SAFETY: descriptor heaps are free-threaded; the slots are written once,
+    // before any copy from them.
+    unsafe impl Send for Nulls {}
+    // SAFETY: as above.
+    unsafe impl Sync for Nulls {}
+    static NULLS: std::sync::OnceLock<Option<Nulls>> = std::sync::OnceLock::new();
+    NULLS
+        .get_or_init(|| {
+            if !crate::toggled!("VICTORY_NULL_COPY") {
+                return None;
+            }
+            let host = host()?;
+            // SAFETY: plain heap creation and queries.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let at = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step }];
+                null_view_made(at[0]);
+                null_buffer_view_made(at[1]);
+                Some(Nulls { _heap: heap, at })
+            }
+        })
+        .as_ref()
+        .map(|nulls| nulls.at[which])
+}
+
+/// Copies the null view `which` of [`null_made`] to `at`; false if there is
+/// none to copy.
+fn null_copied(which: usize, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let (Some(from), Some(host)) = (null_made(which), host()) else {
+        return false;
+    };
+    // SAFETY: a slot of a heap the card does not see, and one of ours.
+    unsafe { host.device.CopyDescriptorsSimple(1, at, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    true
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(1, at) {
+        null_buffer_view_made(at);
+    }
+}
+
+/// [`null_buffer_view`], made through the driver.
+fn null_buffer_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5688,6 +5750,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(0, at) {
+        null_view_made(at);
+    }
+}
+
+/// [`null_view`], made through the driver.
+fn null_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -7471,10 +7540,21 @@ struct MirrorCache {
     step: usize,
     /// Record → (place, whether a twin was made, the stamp, what it keeps).
     made: std::collections::HashMap<u64, (u32, bool, (u64, u64), Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The frame it was last begun anew in.
+    begun: u64,
 }
 
 impl MirrorCache {
-    const SLOTS: u32 = 8192;
+    /// Room for 32,768 views a thread. With 4,096 (8,192 slots), each of the
+    /// twelve translating threads made 4,500 buffer views a frame and began
+    /// its cache anew about once a frame: 9,510 views a frame found in it of
+    /// 64,000 (play-1127-1010), the rest made again (`make_twinned`, a
+    /// seventh of the translating threads' time).
+    const SLOTS: u32 = 65536;
+    /// Frames after which a cache is begun anew whether full or not, so the
+    /// host copies its views keep are not held long after the title let
+    /// them go.
+    const FRAMES: u64 = 240;
 
     fn new() -> Option<Self> {
         let host = host()?;
@@ -7490,7 +7570,7 @@ impl MirrorCache {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(MirrorCache { heap, start, step, made: Default::default() })
+            Some(MirrorCache { heap, start, step, made: Default::default(), begun: crate::frame::current() })
         }
     }
 
@@ -7547,9 +7627,15 @@ fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Optio
             MIRROR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(kept.clone());
         }
-        // Full: begun anew (what it kept goes with it).
-        if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS {
-            cache.made.clear();
+        // Full, or old: begun anew (what it kept goes with it, let go on the
+        // thread of things let go later).
+        let frame = crate::frame::current();
+        if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || frame >= cache.begun + MirrorCache::FRAMES {
+            let old = std::mem::take(&mut cache.made);
+            cache.begun = frame;
+            if !old.is_empty() {
+                crate::host::later(move || drop(old));
+            }
         }
         let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
         let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
