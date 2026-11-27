@@ -11939,3 +11939,13 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 fn coming_at_submit() -> bool {
     crate::toggled!("VICTORY_COMING_AT_SUBMIT")
 }
+
+/// The submission this thread makes next is of a title queue of `kind`
+/// (the card's stamps, `VICTORY_CARD_SPANS`; nothing without diagnostics).
+#[inline]
+pub(crate) fn title_queue_kind(kind: u32) {
+    #[cfg(feature = "diagnostics")]
+    spans::title_queue_kind(kind);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = kind;
+}

@@ -632,7 +632,10 @@ impl Work for Job {
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
+            Job::Run(queue, lists, order) => {
+                JOIN_MIXED.set(false);
+                (queue, lists, order, Vec::new(), Vec::new())
+            }
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
             other => {
                 *self = other;
@@ -641,7 +644,10 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
+            Job::Run(other, more, then) => {
+                if other != queue {
+                    JOIN_MIXED.set(true);
+                }
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -674,7 +680,7 @@ impl Work for Job {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
             Job::Run(queue, lists, order) => {
-                let _ = queue;
+                crate::host::title_queue_kind(super::queue(queue as This).kind);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
@@ -684,7 +690,7 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
-                let _ = queue;
+                crate::host::title_queue_kind(if JOIN_MIXED.take() { 1 } else { super::queue(queue as This).kind });
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
@@ -727,6 +733,12 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+thread_local! {
+    /// Whether the parts joined into the submission being made came from more
+    /// than one of the title's queues (the card's stamps, `VICTORY_CARD_SPANS`).
+    static JOIN_MIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
