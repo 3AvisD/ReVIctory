@@ -134,7 +134,7 @@ impl Made {
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits);
-        self.locks[lock * self.spread].lock().unwrap_or_else(|e| e.into_inner())
+        crate::list::thin::locked(&self.locks[lock * self.spread], crate::list::thin::Cost::Slot)
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -246,7 +246,7 @@ pub(crate) struct HostHeap {
     /// are due: such a texture is uploaded when a draw reads it through a
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
-    textures: Mutex<TextureQueue>,
+    textures: TextureShards,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -1249,7 +1249,9 @@ fn waited(w: &Waiting) -> bool {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
-    writes: u64,
+    /// Writes counted over the run, shared by the shards of a heap's queue
+    /// ([`TextureShards`]): each write's number is the run's order.
+    writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
@@ -1296,6 +1298,11 @@ impl Queued {
 type Due = [Vec<(u64, u32, u64)>; 2];
 
 impl TextureQueue {
+    /// The number of a new write ([`TextureQueue::writes`]).
+    fn next_write(&self) -> u64 {
+        self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
     fn insert(&mut self, index: u32, waiting: Waiting) {
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
@@ -1318,8 +1325,7 @@ impl TextureQueue {
         if seen && self.slots.contains_key(&index) {
             return;
         }
-        self.writes += 1;
-        let write = self.writes;
+        let write = self.next_write();
         let (since, waited, away) = self.kept(index);
         self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
     }
@@ -1491,8 +1497,7 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
-        self.writes += 1;
-        let write = self.writes;
+        let write = self.next_write();
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
         self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
@@ -1524,6 +1529,59 @@ impl TextureQueue {
             }
         }
         c
+    }
+}
+
+/// A heap's queue of textures picked by index, in shards by slot, each
+/// under a lock of its own (`VICTORY_TEXTURE_SHARDS`, on; `0`: one, as
+/// before).
+///
+/// With one lock, every texture view a translating thread wrote or made
+/// waited there behind the others and behind the texture pass, which holds
+/// it while it goes through the whole queue (some 8,000 slots) for what is
+/// due: `queue_texture` and `texture_slot_tabled` waiting for it were 3.6 %
+/// of the translating threads' wall time in steady driving and the largest
+/// lock wait they had (profile of play-20261127-152416, 12 threads). Slot by
+/// slot, nothing of the queue looks at two slots together but the passes
+/// over all of them, which now take the shards one after another; the
+/// writes' numbers stay one count over the run ([`TextureQueue::writes`]).
+pub(crate) struct TextureShards {
+    shards: Box<[Mutex<TextureQueue>]>,
+    writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// log2 of the shards.
+    bits: u32,
+}
+
+impl TextureShards {
+    /// Shards when sharded: lines of their own, 16 of them.
+    const BITS: u32 = 4;
+
+    fn new(queued: &std::sync::Arc<Queued>) -> TextureShards {
+        let bits = if crate::toggled!("VICTORY_TEXTURE_SHARDS") { Self::BITS } else { 0 };
+        let writes = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
+        let shards = (0..1usize << bits)
+            .map(|_| Mutex::new(TextureQueue { queued: queued.clone(), writes: writes.clone(), ..Default::default() }))
+            .collect();
+        TextureShards { shards, writes, bits }
+    }
+
+    /// The shard of slot `index`, locked. Slots side by side (a table's) lie
+    /// in different shards.
+    fn of(&self, index: u32) -> std::sync::MutexGuard<'_, TextureQueue> {
+        let shard = if self.bits == 0 { 0 } else { index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits) };
+        crate::list::thin::locked(&self.shards[shard], crate::list::thin::Cost::TextureQueue)
+    }
+
+    /// Every shard in turn, each locked while `f` looks at it.
+    fn each(&self, mut f: impl FnMut(&mut TextureQueue)) {
+        for shard in self.shards.iter() {
+            f(&mut shard.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    /// Writes counted so far.
+    fn writes(&self) -> u64 {
+        self.writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -2043,7 +2101,7 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
+            textures: TextureShards::new(&queued),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2345,17 +2403,27 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
-        };
+        let mut due = Due::default();
+        let mut census = [0u64; 5];
+        self.textures.each(|textures| {
+            if max != 0 {
+                let [again, fresh] = textures.all_due(frame);
+                due[0].extend(again);
+                due[1].extend(fresh);
+            }
+            let c = textures.census(frame);
+            for (sum, n) in census.iter_mut().zip(c).take(4) {
+                *sum += n;
+            }
+            census[4] = census[4].max(c[4]);
+        });
         (TextureQueue::in_order(due, max), census)
     }
 
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
+        let writes = self.textures.writes();
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
     }
@@ -2365,13 +2433,14 @@ impl HostHeap {
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures
-            .slots
-            .iter()
-            .filter(|(_, w)| w.due <= frame)
-            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
-            .collect()
+        let mut all = Vec::new();
+        self.textures.each(|textures| {
+            all.extend(
+                textures.slots.iter().filter(|(_, w)| w.due <= frame).map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0)),
+            );
+        });
+        all.sort_unstable_by_key(|s| s.0);
+        all
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
@@ -2379,13 +2448,13 @@ impl HostHeap {
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
     pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64, bool)> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).since(index)
+        self.textures.of(index).since(index)
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
     /// was brought up to date: see [`HostHeap::texture_slot_done`].
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.textures.of(index);
         match again {
             Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
             None => textures.done(index, write),
@@ -2404,43 +2473,45 @@ impl HostHeap {
         looks: u8,
         uploaded: u64,
     ) {
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.textures.of(index);
         textures.recheck(index, write, due, at, print, looks, uploaded);
     }
 
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+        self.textures.of(index).checked(index)
     }
 
     /// Whether title slot `index` is in the queue as `write` and due at
     /// `frame`: nothing has served it since it was handed out so.
     pub(crate) fn texture_slot_due_as(&self, index: u32, write: u64, frame: u64) -> bool {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).due_as(index, write, frame)
+        self.textures.of(index).due_as(index, write, frame)
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
     /// mapped, or no more of it than before): looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.textures.of(index);
         textures.later(index, write, frame, most);
     }
 
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+        self.textures.of(index).hold(index, write, due);
     }
 
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
+        let mut back = 0;
+        self.textures.each(|textures| back += textures.room(frame));
+        back
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
     /// last uploaded in part (0: not uploaded, or whole).
     pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).mapped(index)
+        self.textures.of(index).mapped(index)
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
@@ -2468,9 +2539,8 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            self.textures.of(slot).changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -2493,9 +2563,8 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            self.textures.of(slot).changed(slot, frame, frame + 1);
         }
         slots.len()
     }
@@ -2533,17 +2602,21 @@ impl HostHeap {
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let held = slots.len();
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         // Uploaded before: out of the queue, or in it after an upload (in
-        // part, or whole and being looked at again).
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+        // part, or whole and being looked at again). Each looked at and made
+        // due under its shard's lock.
+        slots.retain(|&slot| {
+            let mut textures = self.textures.of(slot);
+            let before = textures.slots.get(&slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0);
+            if before && due {
+                textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+            }
+            before
+        });
         PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
         PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
         if !due {
             return [held, slots.len(), 0];
-        }
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
         }
         [held, slots.len(), slots.len()]
     }
@@ -2623,9 +2696,8 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            self.textures.of(slot).changed(slot, frame, frame + 1);
         }
         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
         slots.len()
@@ -3001,14 +3073,15 @@ impl HostHeap {
         use windows::core::Interface;
         let stands: Vec<*mut std::ffi::c_void> =
             NEUTRALS.iter().filter_map(|n| n.get().and_then(Option::as_ref)).map(Interface::as_raw).collect();
-        let slots: Vec<(u32, bool, bool)> = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            textures
-                .slots
-                .iter()
-                .map(|(&index, w)| (index, w.checked.2 != 0, w.looks > 0 && w.checked.2 == 0 && w.mapped == 0))
-                .collect()
-        };
+        let mut slots: Vec<(u32, bool, bool)> = Vec::new();
+        self.textures.each(|textures| {
+            slots.extend(
+                textures
+                    .slots
+                    .iter()
+                    .map(|(&index, w)| (index, w.checked.2 != 0, w.looks > 0 && w.checked.2 == 0 && w.mapped == 0)),
+            );
+        });
         // [rechecks, away: null, gray, made, fresh: null, gray, made]
         let mut c = [0u64; 7];
         for (index, recheck, away) in slots {
@@ -3099,7 +3172,7 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() && self.queued.may(index) {
-                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                let mut textures = self.textures.of(index);
                 if textures.take_out(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
@@ -3139,7 +3212,7 @@ impl HostHeap {
         if !(texture && !read_now) && !self.queued.may(index) {
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.textures.of(index);
         if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3260,9 +3333,8 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &(slot, _) in &stale {
-                textures.remove(slot);
+                self.textures.of(slot).remove(slot);
             }
         }
         let stride = view.and_then(view_stride);
@@ -4067,7 +4139,7 @@ impl HostHeap {
     /// `index` at `frame`, in a few words (diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let textures = self.textures.of(index);
         match textures.slots.get(&index) {
             None => "not queued".into(),
             Some(w) => format!(
