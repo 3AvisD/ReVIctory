@@ -125,7 +125,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -133,7 +133,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -441,6 +441,21 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The table entries [`readable`] went through in this list
+    /// ([`State::entry_readable`], [`memo_on`]).
+    entries_ready: EntriesReady,
+    /// The vertex buffers the host list was given last: the input slots the
+    /// pipeline read, the title's views in them, and when.
+    host_vertex: Option<(u32, [VertexView; 32], MemoStamp)>,
+    /// The index buffer the host list was given last, and when.
+    host_index: Option<(IndexView, MemoStamp)>,
+    /// Root views [`root_view`] brought up to date in this list: title
+    /// address, whether a shader resource view, when, the host address and
+    /// the bytes.
+    root_views: Vec<(u64, bool, MemoStamp, u64, u64)>,
+    /// What the host list holds in each root parameter of our root
+    /// signatures, graphics and compute ([`HostArgs`]).
+    host_args: [HostArgs; 2],
 }
 
 impl Drop for State {
@@ -474,6 +489,8 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.entries_ready.clear();
+        self.root_views.clear();
         self.tables_gone = true;
     }
 }
@@ -816,7 +833,9 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+/// With the host address, the bytes brought up to date in the buffer's
+/// copy, or 0 for a copy in upload memory.
+fn root_view(list: &HostList, address: u64, srv: bool) -> Option<(u64, u64)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -833,9 +852,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
-        return Some(gpu);
+        return Some((gpu, len));
     }
-    list.fill_scratch(address as *const u8, len)
+    list.fill_scratch(address as *const u8, len).map(|gpu| (gpu, 0))
 }
 
 macro_rules! once {
@@ -1050,6 +1069,9 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
+        // (Forgotten with the root signatures anyway, when `bind` sets ours
+        // again: said here too, for whoever reads this first.)
+        self.host_args = Default::default();
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1242,8 +1264,9 @@ impl State {
     /// list has nothing set, so what the title set so far is set again.
     /// The pipeline, the root signatures and the heaps are set by the next
     /// draw or dispatch (`bind`, which is told here that the host list has
-    /// none); root arguments, vertex and index buffers are set by every
-    /// draw anyway. The dynamic descriptor slots and the tables made in
+    /// none); root arguments, vertex and index buffers by the next draw that
+    /// reads them, as what the host list was given is forgotten here
+    /// ([`memo_on`]). The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
     /// shortcut: the render target views are made again from the handles'
@@ -1254,6 +1277,13 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        // A new host list has no buffers and no root arguments, and nothing
+        // brought up to date in it (its epoch is another anyway).
+        self.host_vertex = None;
+        self.host_index = None;
+        self.host_args = Default::default();
+        self.entries_ready.clear();
+        self.root_views.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1462,46 +1492,65 @@ impl State {
             return false;
         }
         let l = &list.list;
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        // Vertex buffers the input layout reads: unless the host list was
+        // given these same ones last, with nothing changed since that the
+        // copies found and brought up to date for them depend on
+        // ([`memo_on`]).
+        let now = MemoStamp::now(list);
+        let same = |(slots, vertex, stamp): &(u32, [VertexView; 32], MemoStamp)| {
+            *slots == p.slots && *stamp == now && (0..32).all(|s| p.slots & 1 << s == 0 || vertex[s] == self.vertex[s])
+        };
+        if memo_on() && self.host_vertex.as_ref().is_some_and(same) {
+            memo_count(Memo::Vertex, true);
+        } else {
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut count = 0;
+            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+                if p.slots & 1 << slot == 0 {
+                    continue;
+                }
+                count = slot + 1;
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                if count > 0 {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                }
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
-        }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
+            self.host_vertex = Some((p.slots, self.vertex, MemoStamp { epoch: list.epoch(), ..now }));
+            memo_count(Memo::Vertex, false);
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                Format: DXGI_FORMAT(v.format as i32),
-            };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if memo_on() && self.host_index == Some((v, now)) {
+                memo_count(Memo::Index, true);
+            } else {
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                let view = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    Format: DXGI_FORMAT(v.format as i32),
+                };
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_index = Some((v, MemoStamp { epoch: list.epoch(), ..now }));
+                memo_count(Memo::Index, false);
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
@@ -1617,6 +1666,8 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            // A root signature set leaves no root argument set.
+            self.host_args[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1694,12 +1745,15 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // (Unless the host list holds these values there already.)
+                if !self.host_args[usize::from(compute)].holds(param, HostArg::Constants(values)) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -1707,16 +1761,10 @@ impl State {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
+                        // (It lives as long as the process and the list
+                        // holds it.)
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
+                            self.set_root_view(list, compute, param, RootKind::Srv, m.directory);
                         }
                         continue;
                     }
@@ -1724,15 +1772,9 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            // (The table lives as long as the heap the list
+                            // holds.)
+                            Some(gpu) => self.set_root_view(list, compute, param, RootKind::Srv, gpu),
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -1759,7 +1801,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = self.root_view_ready(list, address, srv) else {
                         continue;
                     };
                     if biased {
@@ -1771,30 +1813,17 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
-                    }
+                    // (The address is in live memory.)
+                    self.set_root_view(list, compute, param, if srv { RootKind::Srv } else { RootKind::Cbv }, gpu);
                 }
             }
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
+                    // (The buffer lives as long as the process and the list
+                    // holds it.)
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
+                        self.set_root_view(list, compute, param, RootKind::Uav, m.faults);
                     }
                     continue;
                 }
@@ -1872,14 +1901,8 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
-                }
-            }
+            // (The address is in a live buffer.)
+            self.set_root_view(list, compute, param, RootKind::Uav, gpu);
             return true;
         }
         let heap = match self.heaps[0] {
@@ -1923,14 +1946,8 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        // (The slot is in the bound view heap.)
+        self.set_root_view(list, compute, param, RootKind::Table, handle.ptr);
         true
     }
 
@@ -2006,14 +2023,8 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        // (The slot is in the bound view heap.)
+        self.set_root_view(list, compute, param, RootKind::Table, handle.ptr);
         true
     }
 
@@ -2867,6 +2878,8 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // The parameter no longer holds what `bind` gave it.
+                self.host_args[1].forget(param);
             }
         }
         // SAFETY: an open list with everything set.
@@ -3377,8 +3390,8 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3388,13 +3401,121 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // The host slot is made every time (other threads make and unmake
+        // slots too); only what `readable` does is remembered.
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            self.entry_readable(list, u.kind, handle, words, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
+            }
+        }
+    }
+
+    /// [`readable`] for the table entry at `handle`, which held `words`
+    /// before its host slot was made from it, unless this list went through
+    /// the same record for the same reader with nothing changed since
+    /// ([`memo_on`]). A draw of the world names a dozen such entries, and
+    /// the next draw the same ones: each a texture's host copy, its upload,
+    /// its twin and its state looked up again, or a buffer's copy found and
+    /// its range noted again, to find all of it as the last draw left it.
+    ///
+    /// What it went through is kept by the record words (another view
+    /// written into the slot is another record), the kind the shader reads
+    /// it as, whether the shader stores, and the depth target the draw only
+    /// tests, which is all `readable` goes by besides the view; and with
+    /// when ([`MemoStamp`]): the list's epoch after it (what it changed
+    /// itself it need not do again; anything else that changes the list
+    /// moves the epoch), the tables of copies and the moment before.
+    fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
+        let tested = TESTED_DEPTH.get();
+        let key = (handle, words, kind, STORES.get(), tested.0);
+        let now = MemoStamp::now(list);
+        if memo_on()
+            && let Some(&(stamp, depth)) = self.entries_ready.get(&key)
+            && stamp == now
+        {
+            if depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            memo_count(Memo::Entry, true);
+            return;
+        }
+        TESTED_DEPTH.set((tested.0, false));
+        readable(list, kind, view);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+        // SAFETY: as in `table_entry`.
+        let after = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // A record the title rewrote meanwhile may not be the one the view
+        // came from: not kept.
+        if after == words {
+            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth));
+        } else {
+            self.entries_ready.remove(&key);
+        }
+        memo_count(Memo::Entry, false);
+    }
+
+    /// [`root_view`], unless this list brought the same root view up to date
+    /// with nothing changed since ([`memo_on`]): the copy found is the one
+    /// found before, and its range is noted already. A copy in upload
+    /// memory is made every time.
+    fn root_view_ready(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        let now = MemoStamp::now(list);
+        let known = self.root_views.iter().position(|r| (r.0, r.1) == (address, srv));
+        if memo_on()
+            && let Some(&(_, _, stamp, gpu, _len)) = known.map(|at| &self.root_views[at])
+            && stamp == now
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu, _len);
+            memo_count(Memo::RootView, true);
+            return Some(gpu);
+        }
+        let found = root_view(list, address, srv);
+        memo_count(Memo::RootView, false);
+        let kept = found.filter(|&(_, len)| len != 0).map(|(gpu, len)| (address, srv, MemoStamp { epoch: list.epoch(), ..now }, gpu, len));
+        match (known, kept) {
+            (Some(at), Some(kept)) => self.root_views[at] = kept,
+            (Some(at), None) => {
+                self.root_views.swap_remove(at);
+            }
+            (None, Some(kept)) => {
+                // (A few a draw: the oldest go first.)
+                if self.root_views.len() >= ROOT_VIEWS_KEPT {
+                    self.root_views.remove(0);
+                }
+                self.root_views.push(kept);
+            }
+            (None, None) => {}
+        }
+        found.map(|(gpu, _)| gpu)
+    }
+
+    /// Sets root parameter `param` to the view or one-view table at `gpu`
+    /// on the host list, unless it holds that already ([`HostArgs`]).
+    fn set_root_view(&mut self, list: &HostList, compute: bool, param: u32, kind: RootKind, gpu: u64) {
+        if self.host_args[usize::from(compute)].holds(param, HostArg::View(kind, gpu)) {
+            return;
+        }
+        let l = &list.list;
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
+        // SAFETY: an open list; the callers say what lives at `gpu`.
+        unsafe {
+            match (compute, kind) {
+                (false, RootKind::Cbv) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                (false, RootKind::Srv) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                (false, RootKind::Uav) => l.SetGraphicsRootUnorderedAccessView(param, gpu),
+                (false, RootKind::Table) => l.SetGraphicsRootDescriptorTable(param, table),
+                (true, RootKind::Cbv) => l.SetComputeRootConstantBufferView(param, gpu),
+                (true, RootKind::Srv) => l.SetComputeRootShaderResourceView(param, gpu),
+                (true, RootKind::Uav) => l.SetComputeRootUnorderedAccessView(param, gpu),
+                (true, RootKind::Table) => l.SetComputeRootDescriptorTable(param, table),
             }
         }
     }
@@ -3790,7 +3911,10 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
+        // The host list's vertex buffers are these from here on, not the
+        // ones `prepare_for` gave it.
+        self.host_vertex = None;
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -4367,6 +4491,225 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether per-draw work a list did already, with nothing changed since that
+/// it depends on, is left as it is (`VICTORY_DRAW_MEMO=0`: all of it done
+/// at every draw, as before). The translating threads spent 5 to 6 µs a
+/// call in busy scenes, 265 to 336 ms a frame between them, and most draws
+/// of a list bind what the draw before bound:
+/// - the table entries a shader reads, made readable ([`State::entry_readable`]);
+/// - the vertex and index buffers: their copies found and their ranges
+///   noted, and the host list given them ([`State::prepare_for`]);
+/// - root views: their copies found and their ranges noted
+///   ([`State::root_view_ready`]);
+/// - root arguments set on the host list ([`HostArgs`]).
+///
+/// What a memo keeps is what the host list was given, or what the work
+/// found, with what it went by; it is used only while all of that is the
+/// same and, for work on copies and states, while the [`MemoStamp`] is.
+/// What is remembered is noted with the switch off too, so that it can be
+/// turned on while the title runs (`VICTORY_AB`).
+fn memo_on() -> bool {
+    crate::toggled!("VICTORY_DRAW_MEMO")
+}
+
+/// When a memo of [`memo_on`] was made: the list's epoch after the work
+/// ([`HostList::epoch`]: anything that changes what bringing a draw's
+/// textures and buffers up to date depends on moves it, the list's reset
+/// and title memory it writes among them, and each list starts with an
+/// epoch no other had), and before it, the count of changes to the tables
+/// copies are found in ([`crate::shadow::copies_changed`]) and the moment
+/// ([`crate::host::moment`], which the copies of memory outside buffers note
+/// when they are asked for).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemoStamp {
+    epoch: u64,
+    copies: u64,
+    moment: u64,
+}
+
+impl MemoStamp {
+    fn now(list: &HostList) -> Self {
+        MemoStamp { epoch: list.epoch(), copies: crate::shadow::copies_changed(), moment: crate::host::moment() }
+    }
+}
+
+/// Root views kept by a list ([`State::root_view_ready`]).
+const ROOT_VIEWS_KEPT: usize = 16;
+
+/// A table entry as [`readable`] goes by it: its handle, its record words
+/// (the first two as one), the kind the shader reads it as, whether the
+/// shader stores, the depth target the draw only tests.
+type EntryKey = (u64, u64, u32, ResourceType, bool, usize);
+
+/// The table entries [`readable`] went through in a list
+/// ([`State::entry_readable`]): when, and whether that read the tested depth
+/// target.
+#[derive(Default)]
+struct EntriesReady(std::collections::HashMap<EntryKey, (MemoStamp, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
+
+impl EntriesReady {
+    /// Entries kept; past that, all are let go and kept anew.
+    const MOST: usize = 16_384;
+
+    fn key((handle, [a, b, c], kind, stores, tested): (u64, [u32; 3], ResourceType, bool, usize)) -> EntryKey {
+        (handle, u64::from(a) << 32 | u64::from(b), c, kind, stores, tested)
+    }
+
+    fn get(&self, key: &(u64, [u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool)> {
+        self.0.get(&Self::key(*key))
+    }
+
+    fn note(&mut self, key: (u64, [u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool)) {
+        let key = Self::key(key);
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&key) {
+            self.0.clear();
+        }
+        self.0.insert(key, done);
+    }
+
+    fn remove(&mut self, key: &(u64, [u32; 3], ResourceType, bool, usize)) {
+        self.0.remove(&Self::key(*key));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// What a root parameter is set to with a GPU address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootKind {
+    Cbv,
+    Srv,
+    Uav,
+    /// A descriptor table (a one-view one: `root_uav`, `root_srv_table`).
+    Table,
+}
+
+/// A root argument to be set on the host list.
+#[derive(Clone, Copy, Debug)]
+enum HostArg<'a> {
+    Constants(&'a [u32]),
+    View(RootKind, u64),
+}
+
+/// What the host list holds in a root parameter, as far as it is known.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Held {
+    #[default]
+    Unknown,
+    Constants(Vec<u32>),
+    View(RootKind, u64),
+}
+
+/// What the host list holds in each root parameter of one of our root
+/// signatures (graphics or compute), as [`State::bind`] set them: a draw
+/// sets them all, and the next draw mostly the same values again (in
+/// D3D12 a root argument stays set until the list sets that parameter or
+/// another root signature). Forgotten whenever `bind` sets the root
+/// signature: every other user of the list that sets one of its own, or
+/// heaps, says so by forgetting the root signature the list has
+/// (`host_roots`), and `bind` sets ours again; and by a parameter set
+/// beside `bind` ([`State::dispatch`]'s count of threads), a new host list
+/// ([`State::replay`]) and the title's reset of its list (a new `State`).
+#[derive(Default)]
+struct HostArgs(Vec<Held>);
+
+impl HostArgs {
+    /// Whether `param` holds `arg` already and the memos are on: then it
+    /// need not be set. Else it is taken to hold `arg` from here on (the
+    /// caller sets it).
+    fn holds(&mut self, param: u32, arg: HostArg) -> bool {
+        let at = param as usize;
+        if self.0.len() <= at {
+            self.0.resize_with(at + 1, Held::default);
+        }
+        let held = &mut self.0[at];
+        let same = match (&*held, arg) {
+            (Held::Constants(c), HostArg::Constants(v)) => c[..] == *v,
+            (Held::View(kind, gpu), HostArg::View(k, g)) => (*kind, *gpu) == (k, g),
+            _ => false,
+        };
+        if same && memo_on() {
+            memo_count(Memo::RootArg, true);
+            return true;
+        }
+        match (held, arg) {
+            (Held::Constants(c), HostArg::Constants(v)) => {
+                c.clear();
+                c.extend_from_slice(v);
+            }
+            (held, HostArg::Constants(v)) => *held = Held::Constants(v.to_vec()),
+            (held, HostArg::View(kind, gpu)) => *held = Held::View(kind, gpu),
+        }
+        memo_count(Memo::RootArg, false);
+        false
+    }
+
+    /// `param` was set beside [`HostArgs::holds`].
+    fn forget(&mut self, param: u32) {
+        if let Some(held) = self.0.get_mut(param as usize) {
+            *held = Held::Unknown;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// The memos of [`memo_on`], for their counts.
+#[derive(Clone, Copy)]
+enum Memo {
+    Entry,
+    Vertex,
+    Index,
+    RootView,
+    RootArg,
+}
+
+const MEMOS: usize = 5;
+
+/// Per memo, since the last frame line: work found done already, and work
+/// done.
+static MEMO_COUNTS: [[AtomicU64; 2]; MEMOS] = [const { [const { AtomicU64::new(0) }; 2] }; MEMOS];
+
+thread_local! {
+    /// [`MEMO_COUNTS`] of this thread not added yet, and their sum: added
+    /// now and then, not by every draw of twelve threads at once.
+    static MEMO_HERE: std::cell::Cell<[u32; 2 * MEMOS + 1]> = const { std::cell::Cell::new([0; 2 * MEMOS + 1]) };
+}
+
+fn memo_count(memo: Memo, hit: bool) {
+    MEMO_HERE.with(|here| {
+        let mut counts = here.get();
+        counts[memo as usize * 2 + usize::from(!hit)] += 1;
+        counts[2 * MEMOS] += 1;
+        if counts[2 * MEMOS] >= 4096 {
+            for (i, &n) in counts[..2 * MEMOS].iter().enumerate() {
+                MEMO_COUNTS[i / 2][i % 2].fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+            counts = [0; 2 * MEMOS + 1];
+        }
+        here.set(counts);
+    });
+}
+
+/// For the frame line of the translating threads (`crate::list::thin`): per
+/// frame, of each memo, the work found done already and all asked for.
+pub(crate) fn memo_line(frames: f64) -> String {
+    let names = ["table entries", "vertex buffers", "index buffers", "root views", "root arguments"];
+    let parts: Vec<String> = names
+        .iter()
+        .zip(&MEMO_COUNTS)
+        .map(|(name, [hits, misses])| {
+            let (hits, misses) = (hits.swap(0, Ordering::Relaxed) as f64, misses.swap(0, Ordering::Relaxed) as f64);
+            format!("{name} {:.0} of {:.0}", hits / frames, (hits + misses) / frames)
+        })
+        .collect();
+    format!("{}{}", parts.join(", "), if memo_on() { "" } else { " (off: all done again)" })
+}
+
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
 #[derive(Default)]
@@ -4765,5 +5108,85 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::{EntriesReady, HostArg, HostArgs, MEMO_COUNTS, Memo, MemoStamp, RootKind, memo_count, memo_on};
+    use victory_shader::ResourceType;
+
+    /// A root argument is set again only when it is another, or once what
+    /// the host list holds there is no longer known.
+    #[test]
+    fn a_root_argument_is_set_again_only_when_it_changed() {
+        // (`VICTORY_DRAW_MEMO=0` sets every one.)
+        let on = memo_on();
+        let mut args = HostArgs::default();
+        assert!(!args.holds(3, HostArg::Constants(&[1, 2, 3])), "nothing known at first");
+        assert_eq!(args.holds(3, HostArg::Constants(&[1, 2, 3])), on);
+        assert!(!args.holds(3, HostArg::Constants(&[1, 2, 4])), "another value");
+        assert!(!args.holds(3, HostArg::Constants(&[1, 2])), "fewer values");
+        assert_eq!(args.holds(3, HostArg::Constants(&[1, 2])), on);
+        // Parameters apart, and views by kind and address.
+        assert!(!args.holds(0, HostArg::View(RootKind::Srv, 0x1000)));
+        assert_eq!(args.holds(0, HostArg::View(RootKind::Srv, 0x1000)), on);
+        assert!(!args.holds(0, HostArg::View(RootKind::Cbv, 0x1000)), "another kind");
+        assert!(!args.holds(0, HostArg::View(RootKind::Cbv, 0x1100)), "another address");
+        assert!(!args.holds(0, HostArg::Constants(&[0x1100])), "constants where a view was");
+        assert_eq!(args.holds(3, HostArg::Constants(&[1, 2])), on, "left as it was");
+        // Set beside it; a root signature set.
+        args.forget(3);
+        assert!(!args.holds(3, HostArg::Constants(&[1, 2])));
+        args.forget(40);
+        args.clear();
+        assert!(!args.holds(0, HostArg::Constants(&[0x1100])));
+        assert!(!args.holds(3, HostArg::Constants(&[1, 2])));
+    }
+
+    /// Table entries are told apart by every word of their record, the kind
+    /// they are read as, whether the shader stores and the tested depth
+    /// target; and kept no further than a bound.
+    #[test]
+    fn table_entries_are_kept_by_all_they_are_read_by() {
+        let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1 };
+        let mut ready = EntriesReady::default();
+        let key = (0x4000_0000u64, [5u32, 6, 7], ResourceType::Srv, true, 0usize);
+        ready.note(key, (stamp, true));
+        assert_eq!(ready.get(&key), Some(&(stamp, true)));
+        for other in [
+            (0x4000_0020, [5, 6, 7], ResourceType::Srv, true, 0),
+            (0x4000_0000, [6, 5, 7], ResourceType::Srv, true, 0),
+            (0x4000_0000, [5, 6, 8], ResourceType::Srv, true, 0),
+            (0x4000_0000, [5, 6, 7], ResourceType::Uav, true, 0),
+            (0x4000_0000, [5, 6, 7], ResourceType::Srv, false, 0),
+            (0x4000_0000, [5, 6, 7], ResourceType::Srv, true, 9),
+        ] {
+            assert_eq!(ready.get(&other), None, "{other:?}");
+        }
+        ready.remove(&key);
+        assert_eq!(ready.get(&key), None);
+        for handle in 0..EntriesReady::MOST as u64 {
+            ready.note((handle * 32, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, false));
+        }
+        assert_eq!(ready.0.len(), EntriesReady::MOST);
+        // One known is noted again in place; a new one past the bound lets
+        // the others go.
+        ready.note((0, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, true));
+        assert_eq!(ready.0.len(), EntriesReady::MOST);
+        ready.note(key, (stamp, false));
+        assert_eq!(ready.0.len(), 1);
+        assert_eq!(ready.get(&key), Some(&(stamp, false)));
+    }
+
+    /// A thread's counts reach the frame line once there are enough of them.
+    #[test]
+    fn counts_are_added_now_and_then() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = MEMO_COUNTS[Memo::Index as usize][1].load(Relaxed);
+        std::thread::spawn(|| (0..4096).for_each(|_| memo_count(Memo::Index, false))).join().expect("counted");
+        // (Other tests count too, and the frame line takes them.)
+        let after = MEMO_COUNTS[Memo::Index as usize][1].load(Relaxed);
+        assert!(after >= before + 4096, "{before} {after}");
     }
 }
