@@ -9043,9 +9043,9 @@ fn wide_textures() -> bool {
 /// (`VICTORY_LONGEST_FIRST=0`: in the lists' order, as before).
 ///
 /// The threads take the next refresh when free, and the flush ends with the
-/// last: a long copy taken last (the 90 MB heap's, refreshed four times a
-/// frame) ran alone while the others waited, 2-3 ms a frame of the
-/// submitting thread waiting in the flushes (run 102650's profile). The
+/// last: the submitting thread waited 2-3 ms a frame at the ends of the
+/// flushes (run 102650's profile), and a long copy taken last (the 90 MB
+/// heap's is refreshed four times a frame) runs alone at the end. The
 /// refreshes of a flush are of different copies and run side by side in any
 /// order already: only which thread takes which, and when, changes.
 fn longest_first_on() -> bool {
