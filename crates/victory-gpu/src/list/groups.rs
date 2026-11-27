@@ -50,6 +50,26 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRECISE_BARRIERS").is_some_and(|v| v == "1"))
 }
 
+/// Whether a texture written as a render target or resolve destination
+/// before a barrier group goes into the group's global barrier (its target
+/// access and sync before) instead of a full drain
+/// (`VICTORY_TARGET_BARRIERS=1`, with enhanced barriers on the host; off by
+/// default; A/B-able). Every group drained in run 2026-11-27 10:38 was one
+/// of those (231 a frame, 105 full drains). The drain is a null unordered
+/// access barrier: by the specification it orders shader writes, not a
+/// target's; the global barrier asks for the target writes to be done and
+/// made visible, and only the stages after it that read to wait. Depth
+/// writes before stay a drain: the runtime refuses them in a global barrier
+/// (measured).
+pub(crate) fn targets() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = crate::ab::pick("VICTORY_TARGET_BARRIERS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_BARRIERS").is_some_and(|v| v == "1"))
+}
+
 pub(crate) const GLOBAL: u32 = 0;
 pub(crate) const TEXTURE: u32 = 1;
 pub(crate) const BUFFER: u32 = 2;
@@ -575,6 +595,9 @@ enum Side {
     No,
     Every,
     Some(u32),
+    /// A texture's target writes (render target, resolve destination) and
+    /// whatever buffer accesses came with them ([`targets`]).
+    Targets(u32),
 }
 
 fn side(sync: u32, access: u32) -> Side {
@@ -595,7 +618,7 @@ fn side(sync: u32, access: u32) -> Side {
 
 /// What one barrier asks of the host beyond what it orders already: its
 /// host scopes, `None` for nothing.
-fn needs(s: &Scopes, texture: bool) -> Result<Option<(Side, Side)>, Why> {
+fn needs(s: &Scopes, texture: bool, targets: bool) -> Result<Option<(Side, Side)>, Why> {
     if (s.sync_before | s.sync_after) & sync::SPLIT != 0 {
         return Err(Why::Split);
     }
@@ -609,11 +632,17 @@ fn needs(s: &Scopes, texture: bool) -> Result<Option<(Side, Side)>, Why> {
         && s.access_before & access::NO_ACCESS == 0
         && s.access_before & access::TARGET_WRITES != 0
     {
-        return Err(Why::Target);
+        if !targets || s.access_before & access::DEPTH_STENCIL_WRITE != 0 {
+            return Err(Why::Target);
+        }
+        // Nothing after (a discard): nothing to order.
+        let written = s.access_before & (access::BUFFER | access::RENDER_TARGET | access::RESOLVE_DEST);
+        return Ok((after != Side::No).then_some((Side::Targets(written), after)));
     }
     let hazard = match (before, after) {
         (Side::No, _) | (_, Side::No) => false,
         (Side::Every, _) | (_, Side::Every) => true,
+        (Side::Targets(_), _) | (_, Side::Targets(_)) => true,
         // A texture: a shader or copy write before, whoever reads after (a
         // shader may read it through a heap the host does not look at), or
         // a shader write after. The rest the host's state changes cover.
@@ -641,6 +670,14 @@ impl Joined {
                 self.sync |= widen(title_sync);
                 self.access |= widen_access(a);
             }
+            Side::Targets(a) => {
+                // The target writes' own sync (a resolve may be a host
+                // shader's: `widen` adds that), the title's other bits.
+                let own = if a & access::RENDER_TARGET != 0 { sync::RENDER_TARGET } else { 0 }
+                    | if a & access::RESOLVE_DEST != 0 { sync::RESOLVE } else { 0 };
+                self.sync |= widen(title_sync | own);
+                self.access |= widen_access(a);
+            }
             Side::No => {}
         }
     }
@@ -654,6 +691,12 @@ impl Joined {
 /// What the barriers of a call become: with enhanced barriers on the host,
 /// or else with `texture` telling what a title texture is.
 pub(crate) fn plan(items: &[Item], enhanced: bool, texture: impl Fn(This) -> Texture) -> Plan {
+    plan_with(items, enhanced, false, texture)
+}
+
+/// [`plan`], and with `targets` ([`targets`]; enhanced barriers only) a
+/// texture's target writes before go into the global barrier.
+pub(crate) fn plan_with(items: &[Item], enhanced: bool, targets: bool, texture: impl Fn(This) -> Texture) -> Plan {
     let (mut before, mut after, mut any) = (Joined::default(), Joined::default(), false);
     let mut uav: Vec<This> = Vec::new();
     for item in items {
@@ -662,7 +705,7 @@ pub(crate) fn plan(items: &[Item], enhanced: bool, texture: impl Fn(This) -> Tex
             Item::Texture(t) => (&t.scopes, true),
             Item::Buffer(b) => (&b.scopes, false),
         };
-        let need = match needs(scopes, is_texture) {
+        let need = match needs(scopes, is_texture, targets && enhanced) {
             Ok(Some(need)) => need,
             Ok(None) => continue,
             Err(why) => return Plan::Drain(why),
@@ -715,6 +758,8 @@ pub(crate) struct Stats {
     pub(crate) uav: AtomicU64,
     pub(crate) drained: [AtomicU64; Why::ALL.len()],
     pub(crate) drains: AtomicU64,
+    /// Of `global`, groups with target writes before ([`targets`]).
+    pub(crate) targets: AtomicU64,
 }
 
 pub(crate) static STATS: Stats = Stats {
@@ -723,7 +768,14 @@ pub(crate) static STATS: Stats = Stats {
     uav: AtomicU64::new(0),
     drained: [const { AtomicU64::new(0) }; Why::ALL.len()],
     drains: AtomicU64::new(0),
+    targets: AtomicU64::new(0),
 };
+
+/// `groups` groups with target writes before became a global barrier
+/// ([`targets`]) instead of a drain.
+pub(crate) fn targets_made_global(groups: u32) {
+    STATS.targets.fetch_add(u64::from(groups), Relaxed);
+}
 
 /// `groups` groups became `plan` (for [`line`]).
 pub(crate) fn count(groups: u32, plan: &Plan) {
@@ -750,6 +802,7 @@ pub(crate) fn line(frames: f64) {
     let (nothing, global, uav) = (take(&STATS.nothing), take(&STATS.global), take(&STATS.uav));
     let drained: Vec<(Why, f64)> = Why::ALL.iter().zip(&STATS.drained).map(|(w, a)| (*w, take(a))).collect();
     let drains = take(&STATS.drains);
+    let targets_global = take(&STATS.targets);
     let fell: f64 = drained.iter().map(|d| d.1).sum();
     if nothing + global + uav + fell + drains <= 0.0 {
         return;
@@ -761,9 +814,10 @@ pub(crate) fn line(frames: f64) {
         .collect::<Vec<_>>()
         .join(", ");
     tracing::info!(
-        "barrier groups per frame (VICTORY_PRECISE_BARRIERS={}): {:.0} precise ({nothing:.0} needing no barrier, {global:.0} in global barriers, {uav:.0} in unordered access barriers), {fell:.0} drained ({reasons}); {drains:.0} full drains made",
+        "barrier groups per frame (VICTORY_PRECISE_BARRIERS={}): {:.0} precise ({nothing:.0} needing no barrier, {global:.0} in global barriers, {uav:.0} in unordered access barriers; {targets_global:.0} of them with target writes before, VICTORY_TARGET_BARRIERS={}), {fell:.0} drained ({reasons}); {drains:.0} full drains made",
         u8::from(on()),
         nothing + global + uav,
+        u8::from(targets()),
     );
 }
 
@@ -985,6 +1039,55 @@ mod tests {
         ))];
         assert_eq!(plan(&items, true, |_| Texture::Plain), Plan::Drain(Why::Target));
         assert_eq!(plan(&items, false, |_| Texture::Plain), Plan::Drain(Why::Target));
+        // Without enhanced barriers the switch changes nothing.
+        assert_eq!(plan_with(&items, false, true, |_| Texture::Plain), Plan::Drain(Why::Target));
+    }
+
+    #[test]
+    fn target_writes_before_go_into_the_global_barrier_with_the_switch() {
+        let rt = Item::Texture(texture(
+            scopes(sync::RENDER_TARGET, access::RENDER_TARGET, sync::PIXEL_SHADING, SRV),
+            (2, 6),
+            1,
+        ));
+        let Plan::Global(s) = plan_with(&[rt], true, true, |_| Texture::Plain) else {
+            panic!("not a global barrier");
+        };
+        assert_eq!((s.sync_before, s.access_before), (sync::RENDER_TARGET, access::RENDER_TARGET));
+        assert_eq!(s.access_after, SRV);
+        assert!(s.sync_after & sync::PIXEL_SHADING != 0);
+        assert!(scopes_valid(&s));
+        // Joined with a buffer's compute writes in the same call.
+        let compute = Item::Buffer(buffer(scopes(sync::COMPUTE_SHADING, UAV, sync::COMPUTE_SHADING, SRV), 2));
+        let Plan::Global(s) = plan_with(&[rt, compute], true, true, |_| Texture::Plain) else {
+            panic!("not a global barrier");
+        };
+        assert_eq!(s.access_before, access::RENDER_TARGET | UAV);
+        assert!(s.sync_before & sync::RENDER_TARGET != 0 && s.sync_before & sync::COMPUTE_SHADING != 0);
+        // A resolve destination, then read.
+        let resolved = Item::Texture(texture(
+            scopes(sync::RESOLVE, access::RESOLVE_DEST, sync::PIXEL_SHADING, SRV),
+            (0x21, 6),
+            3,
+        ));
+        let Plan::Global(s) = plan_with(&[resolved], true, true, |_| Texture::Plain) else {
+            panic!("not a global barrier");
+        };
+        assert!(s.access_before & access::RESOLVE_DEST != 0 && s.sync_before & sync::RESOLVE != 0);
+        // Depth writes before: the runtime refuses them, still a drain.
+        let depth = Item::Texture(texture(
+            scopes(sync::DEPTH_STENCIL, access::DEPTH_STENCIL_WRITE, sync::PIXEL_SHADING, SRV),
+            (0xf, 6),
+            4,
+        ));
+        assert_eq!(plan_with(&[depth], true, true, |_| Texture::Plain), Plan::Drain(Why::Target));
+        // Written as a target, then discarded: nothing to order.
+        let discarded = Item::Texture(texture(
+            scopes(sync::RENDER_TARGET, access::RENDER_TARGET, sync::NONE, access::NO_ACCESS),
+            (2, 0xffff_ffff),
+            5,
+        ));
+        assert_eq!(plan_with(&[discarded], true, true, |_| Texture::Plain), Plan::Nothing);
     }
 
     #[test]
@@ -1555,6 +1658,10 @@ mod title {
             if add(&mut made, plan(std::slice::from_ref(item), true, |_| Texture::Plain)) {
                 useful.push(*item);
             }
+            // With target writes before in the barrier (VICTORY_TARGET_BARRIERS).
+            if add(&mut made, plan_with(std::slice::from_ref(item), true, true, |_| Texture::Plain)) {
+                useful.push(*item);
+            }
         }
         let globals: Vec<Scopes> = items
             .iter()
@@ -1574,6 +1681,7 @@ mod title {
         for (i, a) in useful.iter().enumerate().step_by(3) {
             for b in useful.iter().skip(i).step_by(11) {
                 add(&mut made, plan(&[*a, *b], true, |_| Texture::Plain));
+                add(&mut made, plan_with(&[*a, *b], true, true, |_| Texture::Plain));
             }
         }
         made

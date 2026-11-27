@@ -2220,7 +2220,15 @@ fn precise(list: &crate::host::HostList, count: u32, groups: *const groups::Grou
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: the title's groups for this call, or ones carried
     // (`thin::rebuild`), or null.
+    let mut target_writes = false;
     let plan = match unsafe { groups::items(count, groups) } {
+        Some(items) if groups::targets() && enhanced() => {
+            let plan = groups::plan_with(&items, true, true, texture_kind);
+            // (Counted: what would have been a drain for a target.)
+            target_writes = matches!(plan, groups::Plan::Global(_))
+                && groups::plan(&items, true, texture_kind) == groups::Plan::Drain(groups::Why::Target);
+            plan
+        }
         Some(items) => groups::plan(&items, enhanced(), texture_kind),
         None => groups::Plan::Drain(groups::Why::Uncarried),
     };
@@ -2272,6 +2280,9 @@ fn precise(list: &crate::host::HostList, count: u32, groups: *const groups::Grou
         plan => plan,
     };
     groups::count(count, &plan);
+    if target_writes && matches!(plan, groups::Plan::Global(_)) {
+        groups::targets_made_global(count);
+    }
     !matches!(plan, groups::Plan::Drain(_))
 }
 
