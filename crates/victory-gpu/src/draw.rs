@@ -557,7 +557,14 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
-        self.fresh_tables.clear();
+        // (Freed on `victory-later`: a frame's tables freed one by one were a
+        // tenth of the landing thread's time.)
+        let room = self.fresh_tables.len();
+        let tables = std::mem::replace(
+            &mut self.fresh_tables,
+            std::collections::HashMap::with_capacity_and_hasher(room, Default::default()),
+        );
+        crate::host::later(move || drop(tables));
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
