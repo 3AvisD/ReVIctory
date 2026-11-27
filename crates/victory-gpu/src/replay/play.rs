@@ -443,8 +443,18 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
         } else {
             let d = &r.desc;
             line(&format!(
-                "texture {} {}x{}x{} mips {} f{}: {}",
-                r.id, d.width, d.height, d.depth, d.mips, d.format, r.name
+                "texture {} {}x{}x{} mips {} f{} flags {:#x} layout {}, {:?}{}: {}",
+                r.id,
+                d.width,
+                d.height,
+                d.depth,
+                d.mips,
+                d.format,
+                d.flags,
+                d.layout,
+                r.place,
+                if r.idle { ", idle" } else { "" },
+                r.name
             ));
         }
     }
@@ -646,21 +656,29 @@ impl Player {
         };
         player.check()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
-        let mut step = |what: &'static str, at: &mut Instant| {
+        // Each stage is waited for: a card lost names the stage it was lost
+        // in, with what the system knows of it (`Player::lost`).
+        let mut stage = |player: &mut Player,
+                         what: &'static str,
+                         run: &mut dyn FnMut(&mut Player) -> Result<()>|
+         -> Result<()> {
+            tracing::info!("replay: {what}");
+            let at = Instant::now();
+            run(player)
+                .and_then(|()| Ok(player.worker.idle()?))
+                .map_err(|e| e.context(format!("loading the capture: {what}{}", player.lost())))?;
             steps.push((what, at.elapsed()));
-            *at = Instant::now();
+            Ok(())
         };
-        let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
-        step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
-        step("pipelines", &mut at);
-        player.make_descriptors()?;
-        step("descriptors", &mut at);
-        player.load_contents()?;
-        step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
-        step("copies to restore from", &mut at);
+        stage(&mut player, "resources", &mut |p| {
+            p.make_resources(options.buffers, &options.only_buffers)
+        })?;
+        stage(&mut player, "pipelines", &mut |p| p.make_pipelines(options.shaders.as_deref()))?;
+        stage(&mut player, "descriptors", &mut |p| p.make_descriptors())?;
+        stage(&mut player, "contents", &mut |p| p.load_contents())?;
+        stage(&mut player, "copies to restore from", &mut |p| {
+            p.make_masters(options.buffers, options.restore)
+        })?;
         let steps: Vec<String> = steps
             .iter()
             .map(|(w, d)| format!("{w} {:.1} s", d.as_secs_f64()))
@@ -681,6 +699,25 @@ impl Player {
             steps.join(", ")
         ));
         Ok(player)
+    }
+
+    /// With the card lost: why, the debug layer's errors, and what the
+    /// system's device-removed data says (the fault's address and the
+    /// allocations there, the lists that did not finish and where they
+    /// stopped). Empty while the card is there.
+    fn lost(&self) -> String {
+        // SAFETY: plain queries.
+        let Err(why) = (unsafe { self.device.GetDeviceRemovedReason() }) else {
+            return String::new();
+        };
+        let mut text = format!("; the card was lost: {why}");
+        if let Some(q) = &self.info {
+            for m in debug_messages(q) {
+                let _ = write!(text, "; {m}");
+            }
+        }
+        text.push_str(&gpu::removal_data(&self.device));
+        text
     }
 
     fn note(&mut self, n: String) {
@@ -767,8 +804,6 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -790,7 +825,7 @@ impl Player {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: heap_flags(h.flags),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
@@ -809,7 +844,7 @@ impl Player {
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let mut desc = gpu::to_desc(&r.desc);
-            // Heaps are made without sharing across adapters (DROP), so a
+            // Heaps are made without sharing across adapters (`heap_flags`), so a
             // resource cannot ask for it: buffers placed in a heap the host
             // opened from title memory (renderer port 1) have the flag, and
             // were refused ("parameter incorrect"), and the frame's work on
@@ -844,7 +879,7 @@ impl Player {
                         };
                         self.device.CreateCommittedResource(
                             &p,
-                            D3D12_HEAP_FLAGS(flags & !DROP),
+                            heap_flags(*flags),
                             &desc,
                             state,
                             clear,
@@ -875,6 +910,10 @@ impl Player {
                     } else {
                         0
                     };
+                    // By its number in device-removed data (`lost`).
+                    let named = windows::core::HSTRING::from(format!("{} {}", r.id, r.name));
+                    // SAFETY: a live resource; the name is copied.
+                    let _ = unsafe { res.SetName(&named) };
                     self.objects.insert(
                         r.id,
                         Object {
@@ -3089,9 +3128,9 @@ impl Player {
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            return Err(anyhow!(e).context(format!("the card was lost running the frame{}", self.lost())));
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
