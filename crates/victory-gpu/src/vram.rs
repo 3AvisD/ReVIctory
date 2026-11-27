@@ -326,7 +326,8 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let blocks = u.bytes();
     let outside = filled.saturating_sub(u.live) + crate::tiles::given_total();
     let [buffers, bvh] = crate::shadow::vram_breakdown();
-    let known = targets + blocks + outside + buffers + bvh;
+    // (Saturating: counts that tests' threads move at once can wrap.)
+    let known = [targets, blocks, outside, buffers, bvh].into_iter().fold(0u64, u64::saturating_add);
     let percent = |part: u64| (part * 100).checked_div(budget).unwrap_or(0);
     tracing::info!(
         "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB; the rest (driver, pipelines, descriptor heaps, swap chain...) {} MB; in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
@@ -366,9 +367,9 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     // them, and every object by what made it, `crate::ledger`.)
     if crate::ledger::on() {
         let c = crate::resource::BLOCK_CENSUS.each_ref().map(|c| c.load(Relaxed));
-        let [local, _] = crate::ledger::totals();
+        let [local, shared_noted] = crate::ledger::totals();
         tracing::info!(
-            "blocks of textures under half full (VICTORY_VRAM_LEDGER): {} of {} MiB, their textures {} MB held by a slot or a list or copied into (the sweep never lets those go), {} MB used within a second, {} MB idle; {} of those blocks hold nothing held ({} MB of holes the sweep could give back by letting their textures go), the census walked {} ms; emptied under the line (VICTORY_POOL_EVACUATE=1, {}): {} textures {} MB since the start; of the card's memory in use, {} MB is not noted by the ledger (the driver, pipelines, descriptor heaps, swap chain, what the layer makes elsewhere)",
+            "blocks of textures under half full (VICTORY_VRAM_LEDGER): {} of {} MiB, their textures {} MB held by a slot or a list or copied into (the sweep never lets those go), {} MB used within a second, {} MB idle; {} of those blocks hold nothing held ({} MB of holes the sweep could give back by letting their textures go), the census walked {} ms; emptied under the line (VICTORY_POOL_EVACUATE=1, {}): {} textures {} MB since the start; of the card's memory in use, {} MB is not noted by the ledger (the driver, pipelines, descriptor heaps, swap chain, what the layer makes elsewhere), and of the PC's memory shared with the card {} MB (the command allocators of the host lists among it: what each list's longest recording took, kept while the list lives)",
             c[0],
             u.block >> 20,
             mb(c[1]),
@@ -381,6 +382,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
             EVACUATED[0].load(Relaxed),
             mb(EVACUATED[1].load(Relaxed)),
             mb(used.saturating_sub(local)),
+            mb(shared.saturating_sub(shared_noted)),
         );
         if let Some(line) = crate::ledger::line() {
             tracing::info!("{line}");
