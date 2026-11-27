@@ -9999,7 +9999,9 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let caller = std::panic::Location::caller();
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -10029,6 +10031,13 @@ impl Host {
                 &mut buffer,
             )
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::ledger::note(b, crate::ledger::slot_at("read-back buffers", caller, false), crate::ledger::buffer_bytes(size), || {
+                format!("a read-back buffer of {} MB", size >> 20)
+            });
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -10038,7 +10047,9 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let caller = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10082,6 +10093,13 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::ledger::note(b, crate::ledger::slot_at("upload buffers", caller, false), crate::ledger::buffer_bytes(size), || {
+                format!("an upload buffer of {} MB", size >> 20)
+            });
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -11056,6 +11074,7 @@ impl Host {
     /// mapping into the card's address space is waited for by the system
     /// before any list sent later runs, so nothing is waited for here
     /// ([`wait_resident`] is for memory a slot can show to lists in flight).
+    #[track_caller]
     pub(crate) fn later_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.shared_buffer_for(size, true, std::panic::Location::caller())
     }
@@ -11115,6 +11134,13 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::ledger::note(b, crate::ledger::slot_at("shared buffers", caller, false), crate::ledger::buffer_bytes(size), || {
+                format!("a shared buffer of {} MB", size >> 20)
+            });
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -11201,6 +11227,13 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::ledger::note(b, crate::ledger::slot_at("mapped card buffers", caller, true), crate::ledger::buffer_bytes(size), || {
+                format!("a mapped card buffer of {} MB", size >> 20)
+            });
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -11267,6 +11300,13 @@ impl Host {
         } else {
             made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped_at(&self.device, caller))
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::ledger::note(b, crate::ledger::slot_at("card buffers", caller, true), crate::ledger::buffer_bytes(size), || {
+                format!("a card buffer of {} MB", size >> 20)
+            });
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {

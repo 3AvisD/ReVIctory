@@ -520,6 +520,12 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
+    static TWIN_SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if crate::ledger::on() {
+        crate::ledger::note(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), || {
+            format!("depth twin {}x{}x{} f{}", d.width, d.height, d.depth_or_array_size, d.format)
+        });
+    }
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -581,6 +587,11 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
+            if crate::ledger::on() {
+                crate::ledger::note(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), || {
+                    format!("depth plane twin {}x{}x{} f{}", d.width, d.height, d.depth_or_array_size, d.format)
+                });
+            }
             std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
         })
     } else {
@@ -2188,6 +2199,111 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// What keeps a texture in a block of textures where it is, for the census
+/// of sparse blocks ([`block_census`]).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pinned {
+    /// A descriptor slot or a list not yet reset holds it, or the host
+    /// copied into it: the sweep never lets it go.
+    Held,
+    /// Nothing holds it, but it was used within a second and four frames.
+    Lately,
+    /// Nothing holds it and it has been idle longer: the sweep may let it go.
+    Idle,
+}
+
+/// The census of the blocks of textures under half full: `textures` are
+/// (block, bytes, what keeps it), `live` each block's live bytes, `size` a
+/// block's. Blocks under half full; their live bytes held, used lately and
+/// idle; of those blocks, the ones nothing holds a texture of (each could be
+/// emptied by letting go of what it holds: they come back in fuller blocks)
+/// and their holes.
+#[cfg(any(windows, test))]
+fn census_of(textures: &[(usize, u64, Pinned)], live: &[u64], size: u64) -> [u64; 6] {
+    let sparse = |b: usize| live.get(b).is_some_and(|&l| l > 0 && l < size / 2);
+    let mut held = vec![false; live.len()];
+    let mut c = [0u64; 6];
+    c[0] = (0..live.len()).filter(|&b| sparse(b)).count() as u64;
+    for &(block, bytes, pinned) in textures {
+        if !sparse(block) {
+            continue;
+        }
+        match pinned {
+            Pinned::Held => {
+                c[1] += bytes;
+                held[block] = true;
+            }
+            Pinned::Lately => c[2] += bytes,
+            Pinned::Idle => c[3] += bytes,
+        }
+    }
+    for (b, &l) in live.iter().enumerate() {
+        if sparse(b) && !held[b] {
+            c[4] += 1;
+            c[5] += size - l;
+        }
+    }
+    c
+}
+
+/// The last census of the sparse blocks of textures ([`census_of`]), and
+/// the milliseconds its walk took: for the policy's line (`crate::vram`).
+#[cfg(windows)]
+pub(crate) static BLOCK_CENSUS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Every five seconds, on the sweep's thread (`VICTORY_VRAM_LEDGER`, on):
+/// what keeps the textures of the blocks under half full in them. In session
+/// play-20261127-165235 those blocks held 2,300 MB of holes, and the drain
+/// over the policy's line gave no block back in five minutes: whether their
+/// textures are held by slots (only moving them would empty the blocks) or
+/// merely used lately is what this tells.
+#[cfg(windows)]
+fn block_census() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if !crate::ledger::on() || now < last + 5_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let live = crate::pool::live_by_block();
+    let size = crate::pool::block_bytes();
+    let mut seen: Vec<(usize, u64, Pinned)> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, _)) = made.as_ref() else { continue };
+            let Some(block) = crate::pool::block_of(&host.texture) else { continue };
+            if !live.get(block).is_some_and(|&l| l > 0 && l < size / 2) {
+                continue;
+            }
+            let pinned = if std::sync::Arc::strong_count(host) > 1
+                || crate::host::references(&host.texture) > 1
+                || crate::texture::host_wrote(at)
+            {
+                Pinned::Held
+            } else if crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4) {
+                Pinned::Idle
+            } else {
+                Pinned::Lately
+            };
+            seen.push((block, host.bytes, pinned));
+        }
+    }
+    let c = census_of(&seen, &live, size);
+    for (slot, v) in BLOCK_CENSUS.iter().zip(c.into_iter().chain([began.elapsed().as_millis() as u64])) {
+        slot.store(v, Relaxed);
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2230,27 +2346,37 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(made);
         }
     }
+    block_census();
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     // (`VICTORY_VRAM_POLICY`: by the line under the budget as it is now,
     // `crate::vram::plan`; over it in `crate::vram::drain_order`.)
-    let (idle_ms, most, drain) = match memory {
+    // (`VICTORY_POOL_EVACUATE=1`: under the line, sparse blocks emptied of
+    // what nothing holds, `crate::vram::evacuation`.)
+    let (idle_ms, most, drain, empties_only) = match memory {
         Some([budget, used, ..]) if keep && crate::vram::on() => {
             let pool = crate::pool::usage();
             let kept = crate::shadow::card_room_kept() + targets_room_kept();
-            let plan = crate::vram::plan(budget, used, pool.usable, kept, pool.pending, crate::vram::target_percent());
-            (plan.idle_ms, plan.most, plan.drain)
+            let percent = crate::vram::target_percent();
+            let mut plan = crate::vram::plan(budget, used, pool.usable, kept, pool.pending, percent);
+            if !plan.drain
+                && crate::vram::evacuate_on()
+                && let Some(evacuate) = crate::vram::evacuation(budget, used, pool.sparse_holes, pool.block, percent)
+            {
+                plan = evacuate;
+            }
+            (plan.idle_ms, plan.most, plan.drain, plan.empties_only)
         }
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             let (idle_ms, most) = crate::host::vram_keep(budget, used);
-            (idle_ms, most, false)
+            (idle_ms, most, false, false)
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX, false),
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX, false, false),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one; `given`: what they gave back as the limit counts.
@@ -2268,6 +2394,16 @@ pub(crate) fn let_go_idle() {
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 let (block, bytes) = if drain {
                     match r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                        // (Evacuating, one a slot or a list holds is no
+                        // candidate: its block would not empty.)
+                        Some((host, _))
+                            if empties_only
+                                && (std::sync::Arc::strong_count(host) > 1
+                                    || crate::host::references(&host.texture) > 1
+                                    || crate::texture::host_wrote(at)) =>
+                        {
+                            continue;
+                        }
                         Some((host, _)) => (crate::pool::block_of(&host.texture), host.bytes),
                         None => continue,
                     }
@@ -2279,7 +2415,7 @@ pub(crate) fn let_go_idle() {
         }
         if drain {
             let live = crate::pool::live_by_block();
-            by_age = crate::vram::drain_order(&idle, &live, crate::pool::block_bytes())
+            by_age = crate::vram::drain_order(&idle, &live, crate::pool::block_bytes(), empties_only)
                 .into_iter()
                 .map(|(at, gives)| (at, Some(gives)))
                 .collect();
@@ -2354,8 +2490,12 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if went > 0 && empties_only {
+        crate::vram::EVACUATED[0].fetch_add(went, Relaxed);
+        crate::vram::EVACUATED[1].fetch_add(bytes, Relaxed);
+    }
     if went > 0 {
-        crate::vram::let_go(went, bytes, drain);
+        crate::vram::let_go(went, bytes, drain && !empties_only);
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -2794,6 +2934,28 @@ fn host_texture_as(
         // out of the card's memory (`VICTORY_VRAM_PRIORITY`).
         if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::vram::keep_first(&host.device, t);
+        }
+        // (`VICTORY_VRAM_LEDGER`: by what the host does with it.)
+        if !reserved && crate::ledger::on() {
+            static SLOTS: [std::sync::OnceLock<usize>; 4] = [const { std::sync::OnceLock::new() }; 4];
+            const NAMES: [&str; 4] = [
+                "render targets (own memory)",
+                "depth (own memory)",
+                "textures shaders write (own memory)",
+                "textures the title fills (own memory)",
+            ];
+            let kind = if d.flags & DEPTH != 0 {
+                1
+            } else if d.flags & TARGET != 0 {
+                0
+            } else if d.flags & UNORDERED != 0 {
+                2
+            } else {
+                3
+            };
+            crate::ledger::note(t, crate::ledger::slot_in(&SLOTS[kind], NAMES[kind], true), host_bytes(t), || {
+                format!("{} {}x{}x{} f{} levels {}", NAMES[kind], d.width, d.height, d.depth_or_array_size, d.format, d.mip_levels)
+            });
         }
     }
     texture
@@ -5026,6 +5188,26 @@ float4 lit() : SV_Target { return 1.0; }
         let room = |free: u64| (10_650 * MB).saturating_sub(free) + kept < line;
         assert!(!room(policy_free(budget, 10_650 * MB, kept, usable, sparse, false)));
         assert!(room(policy_free(budget, 10_650 * MB, kept, usable, sparse, true)));
+    }
+
+    /// The census of sparse blocks: only blocks under half full count, a
+    /// block with one texture held is not one the sweep could empty.
+    #[test]
+    fn the_census_tells_held_from_merely_used_in_sparse_blocks() {
+        const MB: u64 = 1 << 20;
+        let size = 64 * MB;
+        // Block 0 sparse (10 MB: one held, one idle), block 1 sparse (6 MB,
+        // used lately and idle), block 2 full (40 MB), block 3 empty.
+        let live = [10 * MB, 6 * MB, 40 * MB, 0];
+        let textures = [
+            (0, 4 * MB, Pinned::Held),
+            (0, 6 * MB, Pinned::Idle),
+            (1, 2 * MB, Pinned::Lately),
+            (1, 4 * MB, Pinned::Idle),
+            (2, 40 * MB, Pinned::Held),
+        ];
+        let c = census_of(&textures, &live, size);
+        assert_eq!(c, [2, 4 * MB, 2 * MB, 10 * MB, 1, 58 * MB]);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

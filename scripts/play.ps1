@@ -52,7 +52,17 @@
 #               1024 changes, 256 new textures a frame; the 64 lists were used up while moving). The
 #               log's "title streaming" line says "at most N in flight" and how many lists wait.
 #               docs/title-patch-candidates.md has the evidence.
-# -Log         also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
+# -Memory       less of the card's memory in holes of the blocks of textures (not measured in a run
+#               yet, so not in -Fast): blocks of 32 MiB instead of 64 (VICTORY_POOL_BLOCK_MB=32: a
+#               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
+#               card for the same textures) and, from 80 % of the budget up to the policy's line,
+#               blocks under half full emptied of the textures nothing holds and nothing used for 5 s
+#               (VICTORY_POOL_EVACUATE=1: they come back at their next use, in fuller blocks; with
+#               both, 12 % less in the model, were nothing in those blocks held by a slot). The
+#               log's "blocks of textures under half full" line every 5 s says how much of those
+#               blocks nothing holds and how much was emptied; "video memory by what made it" says
+#               where the rest of the card's memory goes.
+# -Log        also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
 # -StreamLog    also write the streaming log (every DirectStorage request with its times, and each
 #               second what the title's page-mapping calls cost) to the same folder, stream-<time>.log
@@ -88,6 +98,7 @@ param(
     [switch]$Fast,
     [switch]$Cbv,
     [switch]$Stream,
+    [switch]$Memory,
     [switch]$Log,
     [switch]$StreamLog,
     [switch]$Warm,
@@ -132,6 +143,7 @@ if ($Fast -or $Cbv) {
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
 if ($Stream) { $settings.VICTORY_TITLE_STREAM_RING = '32'; $settings.VICTORY_TITLE_TEX_JOB_CAPS = '2' }
+if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "victory-belobug\logs\$name"

@@ -3204,6 +3204,43 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// For the ledger's line (`crate::vram::tick`): the windows outside buffers
+/// alive and their bytes, and of those bytes about how many smaller windows
+/// would leave out: below the lowest ask of a window asked for without a
+/// length, with tails ([`tails`], from the ask's [`TAIL_STEP`]); outside the
+/// 1 MiB steps around what was asked for in the others, on a 1 MiB grid
+/// ([`window`]). An estimate from the asks so far, with either on or not.
+pub(crate) fn window_trim() -> [u64; 4] {
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let mut out = [0u64; 4];
+    for (&(start, len), s) in loose.iter() {
+        out[0] += 1;
+        out[1] += len;
+        let (low, end) = (s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed));
+        let unsized_ask = s.unsized_asks.load(Ordering::Relaxed) > 0;
+        let [tail, grid] = trimmed(start, len, low, end, unsized_ask);
+        out[2] += tail;
+        out[3] += grid;
+    }
+    out
+}
+
+/// [`window_trim`] for one window of `len` bytes at `start` asked for from
+/// `low` to `end`: what a tail would leave out (`unsized_ask`) and what a
+/// 1 MiB grid would (otherwise).
+fn trimmed(start: u64, len: u64, low: u64, end: u64, unsized_ask: bool) -> [u64; 2] {
+    const GRID: u64 = 1 << 20;
+    if low >= end || low < start || end > start + len {
+        return [0, 0];
+    }
+    if unsized_ask {
+        [(low & !(TAIL_STEP - 1)).saturating_sub(start), 0]
+    } else {
+        let (from, to) = (low & !(GRID - 1), end.next_multiple_of(GRID).min(start + len));
+        [0, len.saturating_sub(to.saturating_sub(from.max(start)))]
+    }
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.
@@ -6510,7 +6547,7 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        tail_of, trimmed, window_of, window_victims,
     };
 
     #[test]
@@ -6597,6 +6634,23 @@ mod window_tests {
             (0x24_0000, 0x4_0000),
         ];
         assert_eq!(cover(over.into_iter()), 0x18_0000);
+    }
+
+    /// The estimate of what smaller windows would leave out: below a tail's
+    /// step for a window asked for without a length, outside the 1 MiB steps
+    /// around the asks for the others; nothing for a window never asked.
+    #[test]
+    fn the_trim_estimate_follows_the_asks() {
+        let cell = 0xd_1200_0000u64;
+        // Asked without a length from 2.3 MiB in: the tail begins at 2.25.
+        assert_eq!(trimmed(cell, WINDOW, cell + 0x24_cccc, cell + 0x25_0000, true), [0x24_0000, 0]);
+        // With a length from 1.5 to 2.1 MiB: 1 to 3 MiB kept, 2 MiB left out.
+        assert_eq!(trimmed(cell, WINDOW, cell + 0x18_0000, cell + 0x21_9999, false), [0, 0x20_0000]);
+        // Asked to the cell's end: the last 3 MiB kept.
+        assert_eq!(trimmed(cell, WINDOW, cell + 0x10_0001, cell + WINDOW, false), [0, 0x10_0000]);
+        // Never asked (lowest above highest), or asks outside the window.
+        assert_eq!(trimmed(cell, WINDOW, u64::MAX, 0, false), [0, 0]);
+        assert_eq!(trimmed(cell, WINDOW, cell - 1, cell + 5, true), [0, 0]);
     }
 
     /// A tail runs from the ask's page to the end of its 4 MiB cell, and an
