@@ -102,6 +102,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// In place, and what shaders write in it is declared as for a copy
+    /// (`crate::inplace::tells`): flights hold readers of it off until they
+    /// have run, and its pages are noted written when they land
+    /// ([`in_place_written`]). Not for renderer port 1's region, which
+    /// tells nothing by design (`crate::port`).
+    place_tells: bool,
     /// Of title memory only the GPU uses (`crate::watch::gpu_only`, whole):
     /// the host copy is all there is of it. Nothing is brought up from the
     /// title, and what shaders write is not snapshotted, compared, fetched
@@ -1953,6 +1959,64 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// ranges compared in windows and in buffers' copies.
 static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Since the last frame-rate line, what refreshes copied ([`Shadow::update`]),
+/// bytes and microseconds (the threads' sum) of each kind: copies in the
+/// card's memory (their CPU side), title buffers' copies in the PC's
+/// memory, windows outside buffers; then of the last two those that could
+/// be title memory in place instead (`VICTORY_INPLACE`): never given to
+/// shaders to write, not view memory. Then (`crate::inplace`'s told
+/// writes) the declared ranges of title memory in place whose pages were
+/// noted written at landing, bytes and ranges.
+static KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Title memory in place that shaders wrote (`crate::inplace`, told
+/// writes): `[at, at + len)` of each was noted written once the card had
+/// run them, so that other copies of it and textures in it take it again.
+pub(crate) fn in_place_written(spans: &[(usize, usize)]) {
+    let spans: Vec<(usize, usize)> = spans.iter().copied().filter(|s| s.1 > 0).collect();
+    if spans.is_empty() {
+        return;
+    }
+    let pages: Vec<usize> = {
+        let mut pages: Vec<usize> = spans.iter().flat_map(|&(at, len)| at / 4096..(at + len).div_ceil(4096)).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    };
+    crate::watch::landed_beside(&pages, &spans);
+    KINDS[8].fetch_add(spans.iter().map(|s| s.1 as u64).sum(), Ordering::Relaxed);
+    KINDS[9].fetch_add(spans.len() as u64, Ordering::Relaxed);
+}
+
+/// For the frame-rate line: what refreshes copied, by kind, and what of it
+/// could be in place (per frame); and how many refreshes that copied
+/// nothing were said so quickly (`crate::watch::nothing_new_quick`).
+pub(crate) fn kinds_line(frames: f64) {
+    let k: Vec<f64> = KINDS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let (quick, walked) = crate::watch::quick_counts();
+    let mb = |v: f64| v / (1 << 20) as f64;
+    let ms = |v: f64| v / 1000.0;
+    tracing::info!(
+        "copies by kind per frame (threads' sum): in the card's memory {:.1} MB {:.2} ms, title buffers in the PC's memory {:.1} MB \
+         {:.2} ms, windows outside buffers {:.1} MB {:.2} ms; of the last two {:.1} MB {:.2} ms could be in place (never written by \
+         shaders, not view memory: VICTORY_INPLACE={}); title memory in place written by shaders, noted at landing: {:.1} MB in {:.1} \
+         ranges; refreshes found to copy nothing: {:.0} said at once, {:.0} walked page by page (VICTORY_QUICK_CLEAN)",
+        mb(k[0]),
+        ms(k[1]),
+        mb(k[2]),
+        ms(k[3]),
+        mb(k[4]),
+        ms(k[5]),
+        mb(k[6]),
+        ms(k[7]),
+        crate::inplace::level(),
+        mb(k[8]),
+        k[9],
+        quick as f64 / frames,
+        walked as f64 / frames,
+    );
+}
+
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
@@ -3371,7 +3435,7 @@ impl Shadow {
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
-    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool, tells: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
@@ -3381,7 +3445,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.place_tells = tells;
         shadow
+    }
+
+    /// Whether it is title memory in place whose shader writes are declared
+    /// (its `place_tells`).
+    pub(crate) fn in_place_tells(&self) -> bool {
+        self.place.is_some() && self.place_tells
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -3446,6 +3517,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            place_tells: false,
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
         }
     }
@@ -3469,11 +3541,15 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching. Only the
+        // shortcut (renderer port 1, and `VICTORY_INPLACE_TELL=0`): another
+        // host copy of the same bytes (a title buffer inside this one with a
+        // copy of its own, a texture in it) is not told: the card's writes
+        // are not seen by write watching. Only the
         // GPU's memory (`gpu_only`): nothing of it goes back either.
-        if self.place.is_some() || self.gpu_only {
+        // With `crate::inplace::tells` the range is declared all the same:
+        // flights hold readers of it off, and it is noted written at landing
+        // ([`in_place_written`]); nothing is snapshotted or compared.
+        if self.gpu_only || (self.place.is_some() && !self.place_tells) {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -4179,6 +4255,40 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        let began = std::time::Instant::now();
+        let copied = self.update_in(from, to);
+        if copied > 0 {
+            self.count_copy(copied, began.elapsed());
+        }
+        copied
+    }
+
+    /// The copy's part in the frame line's "copies by kind" ([`kinds_line`]).
+    fn count_copy(&self, bytes: usize, took: std::time::Duration) {
+        let kind = if self.card.is_some() {
+            0
+        } else if self.window {
+            2
+        } else {
+            1
+        };
+        let us = took.as_micros() as u64;
+        KINDS[kind * 2].fetch_add(bytes as u64, Ordering::Relaxed);
+        KINDS[kind * 2 + 1].fetch_add(us, Ordering::Relaxed);
+        // Could be in place (`crate::inplace`): in the PC's memory, never
+        // given to shaders to write, not a view of physical pages.
+        if kind != 0
+            && !self.mapped
+            && !self.written()
+            && crate::inplace::cover(self.start as usize, self.len as usize) == crate::inplace::Cover::None
+        {
+            KINDS[6].fetch_add(bytes as u64, Ordering::Relaxed);
+            KINDS[7].fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    /// [`Shadow::update`] of `[from, to)`, inside the copy.
+    fn update_in(&self, from: usize, to: usize) -> usize {
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -4226,8 +4336,25 @@ impl Shadow {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
+        // Taken whole and nothing noted since in its part of the address
+        // space: said without the copy's pages and their notes. (`ranged`
+        // goes up only after the bytes are in, so it may be read alone.)
+        let ranged = self.ranged(from, to);
+        match crate::watch::nothing_new_quick(from, to, ranged) {
+            Some(false) => return false,
+            Some(true) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return true;
+            }
+            None => {}
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5880,11 +6007,11 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, crate::inplace::tells())));
             return entry.shadow.clone();
         }
         let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
@@ -6232,8 +6359,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+    let placed = match crate::port::place_for(start, len, true) {
+        Some(placed) => Some((placed, false)),
+        None => crate::inplace::place_for(start, len, true).map(|placed| (placed, crate::inplace::tells())),
+    };
+    if let Some((placed, tells)) = placed {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, tells));
         note(&shadow);
         LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         map.insert((start, len), shadow.clone());

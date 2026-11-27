@@ -67,6 +67,8 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // The bound first: whoever reads the note finds it raised already.
+        newest_raise(page, now);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -92,6 +94,86 @@ impl Shard {
             Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
         }
+    }
+}
+
+/// The pages of a bucket of [`NEWEST`]: 256 KiB.
+const NEWEST_SHIFT: u32 = 2;
+/// Buckets of [`NEWEST`]: 2 MiB of table, 64 GiB of addresses before two
+/// places share one (which only makes the bound looser).
+const NEWEST_BUCKETS: usize = 1 << 18;
+/// Ranges of more buckets than this are not looked at quickly.
+const NEWEST_MOST: usize = 1024;
+
+/// Per bucket of 256 KiB of addresses (direct-mapped, so several places of
+/// memory share one): a number at or above the newest note of any page in
+/// it. Raised before a note goes in, never lowered (a forgotten page leaves
+/// it high, which is only looser). Lets [`nothing_new`] say "nothing new"
+/// for a range taken whole without walking its pages and their notes:
+/// some 6,000-9,000 refreshes a frame copy nothing, and the walk was most
+/// of their cost (`Shadow::nothing_new`, ~3 ms of CPU a frame).
+static NEWEST: [std::sync::atomic::AtomicU64; NEWEST_BUCKETS] = [const { std::sync::atomic::AtomicU64::new(0) }; NEWEST_BUCKETS];
+
+fn newest_bucket(page: usize) -> usize {
+    (page >> NEWEST_SHIFT) & (NEWEST_BUCKETS - 1)
+}
+
+fn newest_raise(page: usize, now: u64) {
+    NEWEST[newest_bucket(page)].fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// A number at or above the newest note of pages `[first, last)`; `None`
+/// if the range has too many buckets to look at.
+fn newest_in(first: usize, last: usize) -> Option<u64> {
+    if first >= last {
+        return Some(0);
+    }
+    let (a, b) = (first >> NEWEST_SHIFT, (last - 1) >> NEWEST_SHIFT);
+    if b - a >= NEWEST_MOST {
+        return None;
+    }
+    Some((a..=b).map(|k| NEWEST[k & (NEWEST_BUCKETS - 1)].load(std::sync::atomic::Ordering::Acquire)).max().unwrap_or(0))
+}
+
+/// Whether [`nothing_new`] looks at [`NEWEST`] first (`VICTORY_QUICK_CLEAN=0`:
+/// it walks every range's pages, as before). The same answers: only a
+/// "nothing new" the walk would give too is given without it.
+fn quick_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_CLEAN").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame line: refreshes [`nothing_new`] answered from
+/// [`NEWEST`], and those it walked.
+static QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`QUICK`], taken: (answered quickly, walked).
+pub(crate) fn quick_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (QUICK[0].swap(0, Relaxed), QUICK[1].swap(0, Relaxed))
+}
+
+/// The quick half of [`nothing_new`], before the copy's notes are looked
+/// at: `Some(true)` if nothing of `[start, end)` was written after asking
+/// `ranged` (a range holding it was taken whole then; 0: none), as far as
+/// the submission's asking or the blocks' bits know; `Some(false)` if
+/// something would have to be asked; `None` if the pages must be walked.
+pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    let j = journal();
+    if !known && !j.ahead.holds(first, last) {
+        return Some(false);
+    }
+    if ranged == 0 || !quick_clean() {
+        return None;
+    }
+    match newest_in(first, last) {
+        Some(newest) if newest <= ranged => {
+            QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(true)
+        }
+        _ => None,
     }
 }
 
@@ -1388,6 +1470,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
@@ -3812,6 +3895,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     gpu_only_freed(at, len);
+    // Title memory in place there (`crate::inplace`): let go first, so the
+    // heap on its pages does not refuse the call. (Asked of Windows only
+    // with something in place.)
+    crate::inplace::title_memory_released(at, || if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) });
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4116,6 +4203,26 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// The quick bound of a range's notes is never below one of them, and a
+    /// range too long for it is left to the walk.
+    #[test]
+    fn the_newest_bound_holds_every_note_of_its_range() {
+        // Pages nothing else notes (other tests raise buckets anywhere: the
+        // bound only goes up).
+        let page = (0x7ff0_1234_0000usize / PAGE) | 3;
+        let mut shard = Shard::new();
+        let now = next_asking();
+        shard.note(page, WHOLE, now);
+        assert!(newest_in(page, page + 1).is_some_and(|n| n >= now));
+        assert!(newest_in(page - 3, page + 40).is_some_and(|n| n >= now), "a range around it");
+        assert_eq!(newest_in(page, page), Some(0), "nothing");
+        assert_eq!(newest_in(page, page + (NEWEST_MOST << NEWEST_SHIFT) + 8), None, "too long");
+        // A later note raises it again.
+        let later = next_asking();
+        shard.note(page + 1, 1, later);
+        assert!(newest_in(page, page + 2).is_some_and(|n| n >= later));
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
