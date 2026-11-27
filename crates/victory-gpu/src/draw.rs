@@ -4936,8 +4936,23 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // A mesh program that runs each console group as several host
+        // groups: its records' counts are multiplied in the clamp
+        // (`crate::indirect::bound_split`), which the batches and windows do
+        // not do, so it is clamped alone. (Before, such a program run
+        // indirectly drew the first quarter of its console groups alone.)
+        let split = if kind == MESH { mesh_split(p) } else { 1 };
+        if split > 1 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    split,
+                    "an indirect mesh execution of a program split over host groups: its group counts multiplied (VICTORY_MESH_SPLIT)"
+                );
+            });
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if split == 1 && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -4953,6 +4968,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && split == 1
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -5006,7 +5022,7 @@ impl State {
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound_split(list, (&args.buffer, offset), count_arg, (kind, step, records), split)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
