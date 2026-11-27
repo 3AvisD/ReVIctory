@@ -4181,7 +4181,7 @@ fn view_size(view: &View) -> u32 {
             .map_or(0, |r| r.1),
         _ => 0,
     };
-    u32::try_from(bytes.next_multiple_of(4)).unwrap_or(u32::MAX & !3)
+    u32::try_from(bytes.next_multiple_of(4)).unwrap_or(0xFFFF_FFFC)
 }
 
 /// The bytes of a buffer shader resource view's elements.

@@ -321,6 +321,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: host groups per console group ([`MESH_SPLIT`]), 0 unsplit.
+    mesh_split: u32,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -406,6 +408,26 @@ struct Lower<'a> {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Host groups per console group of a mesh program whose outputs pass the
+/// host's 32 KiB at 128 vertices ([`Lower::mesh_fit`]). Its vertices fall in
+/// four quarters of [`MESH_QUARTER`]; host group `g` runs console group
+/// `g / 4` and writes the vertices of every quarter but `g % 4`, 96 of them,
+/// and the primitives none of whose corners is in that quarter while one is
+/// in each quarter before it. A triangle's three corners leave at least one
+/// quarter out, so each is drawn by exactly one host group, at the cost of
+/// every lane's vertex work four times over.
+const MESH_SPLIT: u32 = 4;
+const MESH_QUARTER: u32 = 32;
+
+/// Whether mesh programs whose outputs pass the host's 32 KiB at 128 vertices
+/// are split over host groups ([`MESH_SPLIT`]; `VICTORY_MESH_SPLIT=0`: they
+/// are declared past the cap, which D3D12 does not allow and AMD's driver
+/// takes). Part of the translation: the shader cache keys on it.
+fn mesh_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_SPLIT").is_none_or(|v| v != "0"))
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -2132,6 +2154,7 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             flat: None,
+            mesh_split: 0,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2808,6 +2831,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.mesh_fit().map_err(|w| unsupported(0, w))?;
         self.inputs()?;
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -2989,6 +3013,13 @@ impl<'a> Lower<'a> {
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
+                };
+                // Split: MESH_SPLIT host groups run each console group.
+                let g = if self.mesh_split > 0 {
+                    let k = self.s.m.i32(self.mesh_split.trailing_zeros());
+                    self.s.m.bin(self.s.entry, Bin::LShr, g, k)
+                } else {
+                    g
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -5221,7 +5252,13 @@ impl<'a> Lower<'a> {
     // program's count are culled and vertices past it unused; this costs
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
-    fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
+    /// Mesh: the maxima the host shader declares (`s.mesh`), and whether a
+    /// console group is split over host groups (`mesh_split`). Before the
+    /// inputs, which read the group id.
+    fn mesh_fit(&mut self) -> Result<(), Why> {
+        let Some(mut mesh) = self.s.mesh else {
+            return Ok(());
+        };
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
@@ -5241,15 +5278,76 @@ impl<'a> Lower<'a> {
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
+            // Still too much at 128 vertices (the ped and spatter programs'
+            // 20 rows of 32-bit outputs, which the console exports as 15
+            // with f16 pairs): the console group runs as MESH_SPLIT host
+            // groups, each writing the 96 vertices outside one quarter
+            // (`mesh_split`).
+            let quarters = super::shader::Mesh {
+                max_vertices: 3 * MESH_QUARTER,
+                ..mesh
+            };
+            let split = !fits(mesh) && mesh.max_vertices == 4 * MESH_QUARTER && mesh_split_on() && fits(quarters);
+            let over = !split && !fits(mesh);
+            if split {
+                mesh = quarters;
+                self.mesh_split = MESH_SPLIT;
+                // The host's mark: it runs MESH_SPLIT groups per console
+                // group (`shader::USER_MESH_SPLIT`).
+                let _ = self.host_word(RootType::Other(super::shader::USER_MESH_SPLIT), 0, MESH_SPLIT);
+            }
             // shortcut: outputs past the cap even at the lane count are
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+            if over && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
         }
+        Ok(())
+    }
+
+    /// Mesh: the vertices of the console group lanes write, lane n vertex
+    /// n: the declared maximum or the lanes, the fewer, and all 128 lanes'
+    /// of a split group.
+    fn console_vertices(&self) -> u32 {
+        let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
+        match self.s.mesh {
+            _ if self.mesh_split > 0 => 4 * MESH_QUARTER,
+            Some(m) => m.max_vertices.min(threads),
+            None => 0,
+        }
+    }
+
+    /// Mesh, split ([`Self::mesh_fit`]): which quarter of the console
+    /// group's vertices this host group leaves out (the group id modulo
+    /// [`MESH_SPLIT`]), and whether console vertex `v` is in it.
+    fn split_part(&mut self) -> V {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let mask = self.s.m.i32(MESH_SPLIT - 1);
+        self.s.m.bin(self.s.entry, Bin::And, g, mask)
+    }
+
+    /// Split: the host vertex slot of console vertex `v`, and whether this
+    /// host group writes it (it is not in the quarter `part` leaves out).
+    fn split_vertex(&mut self, v: V, part: V) -> (V, V) {
+        let c = self.cur;
+        let shift = self.s.m.i32(MESH_QUARTER.trailing_zeros());
+        let quarter = self.s.m.bin(c, Bin::LShr, v, shift);
+        let mine = self.s.m.cmp(c, pred::NE, quarter, part);
+        let above = self.s.m.cmp(c, pred::IUGT, quarter, part);
+        let i32t = self.s.t.i32;
+        let above = self.s.m.cast(c, Cast::ZExt, above, i32t);
+        let k = self.s.m.i32(MESH_QUARTER);
+        let less = self.s.m.bin(c, Bin::Mul, above, k);
+        (self.s.m.bin(c, Bin::Sub, v, less), mine)
+    }
+
+    fn mesh_prologue(&mut self, mesh: super::shader::Mesh) -> Result<(), Why> {
+        let threads = self.s.threads.expect("mesh")[0];
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -13070,7 +13168,20 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit output the stage data does not mark");
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
-        let at = if mesh {
+        // (Split: its vertex at its place among the 96 this host group
+        // writes, if it writes it.)
+        let mut slot = None;
+        let at = if mesh && self.mesh_split > 0 && !primitive {
+            let flat = self.mesh_thread();
+            let part = self.split_part();
+            let (at, mine) = self.split_vertex(flat, part);
+            slot = Some(at);
+            let g = match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, mine),
+                None => mine,
+            };
+            self.begin_guarded(Some(g))
+        } else if mesh {
             let flat = self.mesh_thread();
             let limit = if let Some(m) = self.s.mesh {
                 if primitive {
@@ -13136,7 +13247,11 @@ impl<'a> Lower<'a> {
                 x,
             ];
             if mesh {
-                args.push(self.mesh_thread());
+                let at = match slot {
+                    Some(at) => at,
+                    None => self.mesh_thread(),
+                };
+                args.push(at);
             }
             let void = self.s.t.void;
             self.s.op(
@@ -13183,10 +13298,7 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        let written = self.s.mesh.map(|_| self.console_vertices());
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
@@ -13198,6 +13310,34 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        // Split: drawn by the host group whose left-out quarter is the first
+        // its corners leave out (`MESH_SPLIT`), with its corners' places
+        // among the vertices that group writes.
+        if self.mesh_split > 0 {
+            let part = self.split_part();
+            let c = self.cur;
+            let (one, shift) = (self.s.m.i32(1), self.s.m.i32(MESH_QUARTER.trailing_zeros()));
+            let mut touched = z;
+            for i in indices {
+                let quarter = self.s.m.bin(c, Bin::LShr, i, shift);
+                let bit = self.s.m.bin(c, Bin::Shl, one, quarter);
+                touched = self.s.m.bin(c, Bin::Or, touched, bit);
+            }
+            // Every quarter before `part` touched, `part` not:
+            // touched & ((2 << part) - 1) == (1 << part) - 1.
+            let below = self.s.m.bin(c, Bin::Shl, one, part);
+            let upto = self.s.m.bin(c, Bin::Add, below, below);
+            let upto = self.s.m.bin(c, Bin::Sub, upto, one);
+            let below = self.s.m.bin(c, Bin::Sub, below, one);
+            let seen = self.s.m.bin(c, Bin::And, touched, upto);
+            let first = self.s.m.cmp(c, pred::EQ, seen, below);
+            let t = self.s.m.bool(true);
+            let other = self.s.m.bin(c, Bin::Xor, first, t);
+            culled = self.s.m.bin(c, Bin::Or, culled, other);
+            for slot in &mut indices {
+                *slot = self.split_vertex(*slot, part).0;
+            }
         }
         let mut args = vec![flat];
         for i in indices {
