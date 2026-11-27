@@ -566,6 +566,8 @@ pub struct Player {
     _target_heaps: Vec<ID3D12DescriptorHeap>,
     /// Copies of what the frame changes, as at its start.
     masters: Vec<(u32, ID3D12Resource)>,
+    /// Textures whose copy is a buffer of their subresources ([`master_copy`]).
+    flat_masters: HashSet<u32>,
     /// What the CPU wrote between submissions, and for each submission
     /// where in it.
     deltas: Option<ID3D12Resource>,
@@ -663,6 +665,7 @@ impl Player {
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
+            flat_masters: HashSet::new(),
             deltas: None,
             delta_parts: Vec::new(),
             start: HashMap::new(),
@@ -706,7 +709,7 @@ impl Player {
         stage(&mut player, "descriptors", &mut |p| p.make_descriptors())?;
         stage(&mut player, "contents", &mut |p| p.load_contents())?;
         stage(&mut player, "copies to restore from", &mut |p| {
-            p.make_masters(options.buffers, options.restore)
+            p.make_masters(options.restore)
         })?;
         if let Some(q) = &player.info {
             let said = debug_messages(q);
@@ -1843,7 +1846,7 @@ impl Player {
     }
 
     /// Copies of what the frame changes; and the states it leaves.
-    fn make_masters(&mut self, buffers: Buffers, wanted: bool) -> Result<()> {
+    fn make_masters(&mut self, wanted: bool) -> Result<()> {
         let mut states = States::default();
         for r in &self.frame.resources {
             if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
@@ -1993,14 +1996,25 @@ impl Player {
             if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
             }
+            // The copies lie in the PC's memory: they are only read between
+            // runs, and the frame's own memory must stay within the budget.
+            // With the copies of textures (2.4 GB) and some of buffers on
+            // the card, capture-2 ran 1 GB over it, and one dispatch of the
+            // title (CS_ScreenProbes_ActivateRays) took 22.8 ms instead of
+            // 0.9. A texture's copy is a buffer of its subresources as
+            // `GetCopyableFootprints` lays them out ([`master_copy`]); one
+            // of several samples stays a texture on the card.
+            let flat = r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 && r.desc.samples[0] <= 1;
+            if flat {
+                desc = gpu::buffer_desc(gpu::footprints(&self.device, &desc, 0, o.subs).1, D3D12_RESOURCE_FLAG_NONE);
+            }
             // SAFETY: a plain query.
             let size = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
-            let room = self.room();
-            let buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-            // With all buffers in the card's memory there is no room for
-            // their copies as well.
-            let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+            let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+            let pc = buffer;
+            if flat {
+                self.flat_masters.insert(id);
+            }
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -2046,6 +2060,7 @@ impl Player {
         // Filled now: the resources are as at the frame's start. Masters
         // stay in the copy-source state (buffers decay).
         let (masters, objects, start) = (&self.masters, &self.objects, &self.start);
+        let (device, flat, resources) = (&self.device, &self.flat_masters, &self.frame.resources);
         for some in masters.chunks(256) {
             let (mut before, mut after) = (Vec::new(), Vec::new());
             for (id, m) in some {
@@ -2065,7 +2080,8 @@ impl Player {
                 unsafe {
                     barriers(list, &before);
                     for (id, m) in some {
-                        list.CopyResource(m, &objects[id].res);
+                        let o = &objects[id];
+                        master_copy(device, list, o, &resources[o.index].desc, m, flat.contains(id), true);
                     }
                     barriers(list, &after);
                 }
@@ -2151,7 +2167,8 @@ impl Player {
                 barriers(list, &plain);
                 barriers(list, &into);
                 for (id, m) in &restored {
-                    list.CopyResource(&objects[id].res, *m);
+                    let o = &objects[id];
+                    master_copy(&self.device, list, o, &self.frame.resources[o.index].desc, m, self.flat_masters.contains(id), false);
                 }
                 if let Some(merger) = &self.merger {
                     for (id, base) in &merger.bases {
@@ -3337,15 +3354,23 @@ impl Player {
             let said = player.info.as_ref().map(debug_messages).unwrap_or_default();
             // So do shaders that use a view of the one kind as the other
             // (a view of a buffer or texture either way: the same memory).
+            // (As the shader runs, or, for ranges that are not volatile, as
+            // the table is set.)
             let views = |m: &str| {
-                m.contains("Descriptor type doesn't match")
-                    && ["D3D12_DESCRIPTOR_RANGE_TYPE_SRV", "D3D12_DESCRIPTOR_RANGE_TYPE_UAV"]
-                        .iter()
-                        .all(|k| m.contains(k))
+                (m.contains("Descriptor type doesn't match") || m.contains("have mismatching types"))
+                    && m.contains("SRV")
+                    && m.contains("UAV")
             };
             let (tolerated, fatal): (Vec<String>, Vec<String>) = said
                 .into_iter()
-                .partition(|m| m.contains("GPU-BASED VALIDATION") && (m.contains("Incompatible") || views(m)));
+                .partition(|m| {
+                    (m.contains("GPU-BASED VALIDATION") && m.contains("Incompatible"))
+                        || views(m)
+                        // Data the root signature says is static, changed
+                        // while bound: the title's root signatures say so of
+                        // what it writes (the driver may keep what it read).
+                        || m.contains("DATA_STATIC")
+                });
             for m in tolerated {
                 tracing::warn!("{m}");
             }
@@ -3790,6 +3815,44 @@ fn heap_flags(recorded: i32) -> D3D12_HEAP_FLAGS {
         | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
         | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
     D3D12_HEAP_FLAGS(recorded & !drop)
+}
+
+/// Copies a resource into its copy to restore from (`save`), or back. A
+/// texture's copy in `flat` is a buffer of its subresources as
+/// `GetCopyableFootprints` lays them out.
+///
+/// # Safety
+/// An open list; the resources in the states of copies.
+unsafe fn master_copy(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    o: &Object,
+    desc: &wire::Desc,
+    master: &ID3D12Resource,
+    flat: bool,
+    save: bool,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        if !flat {
+            if save {
+                list.CopyResource(master, &o.res);
+            } else {
+                list.CopyResource(&o.res, master);
+            }
+            return;
+        }
+        let (all, _) = gpu::footprints(device, &gpu::to_desc(desc), 0, o.subs);
+        for (i, f) in all.into_iter().enumerate() {
+            let sub = gpu::sub_location(&o.res, i as u32);
+            let laid = gpu::placed_location(master, f);
+            if save {
+                list.CopyTextureRegion(&laid, 0, 0, 0, &sub, None);
+            } else {
+                list.CopyTextureRegion(&sub, 0, 0, 0, &laid, None);
+            }
+        }
+    }
 }
 
 fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {

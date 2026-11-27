@@ -671,17 +671,15 @@ impl Player {
             }
         }
         let objects = &self.objects;
+        let (device, flat, resources) = (&self.device, &self.flat_masters, &self.frame.resources);
         self.worker.run(|list| {
-            // SAFETY: an open list; live resources of one description.
+            // SAFETY: an open list; live resources and their copies.
             unsafe {
                 barriers(list, &plain);
                 barriers(list, &before);
                 for (id, m) in &known {
-                    if save {
-                        list.CopyResource(*m, &objects[id].res);
-                    } else {
-                        list.CopyResource(&objects[id].res, *m);
-                    }
+                    let o = &objects[id];
+                    master_copy(device, list, o, &resources[o.index].desc, m, flat.contains(id), save);
                 }
                 barriers(list, &after);
             }
