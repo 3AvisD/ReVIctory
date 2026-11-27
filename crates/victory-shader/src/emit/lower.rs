@@ -10183,7 +10183,14 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
+                // The hardware ignores EXEC (the lane is written outside it
+                // too: written here unguarded, every other lane taking its own
+                // old value) and reads the select's low 5 bits on waves of 32,
+                // 6 on waves of 64. (Before: guarded and unmasked, so a lane
+                // outside EXEC or a select past the wave lost the write.)
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let bits = self.s.m.i32(if self.x.native.wave64 { 63 } else { 31 });
+                let lane = self.s.m.bin(c, Bin::And, lane, bits);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -10198,7 +10205,7 @@ impl<'a> Lower<'a> {
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                self.write_i(inst, r, None)
             }
             "v_readfirstlane_b32"
                 if inst

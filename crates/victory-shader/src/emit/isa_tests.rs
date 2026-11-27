@@ -771,6 +771,9 @@ struct Case {
     want: Reference,
     /// Reads other lanes (DPP): not run with lanes outside EXEC.
     lanes: bool,
+    /// Writes lanes outside EXEC too (`v_writelane_b32`): those are held to
+    /// `want` as well, not to their old value.
+    exec_free: bool,
     /// Threads of the group.
     group: usize,
 }
@@ -787,6 +790,7 @@ fn case(
         inputs,
         want: Box::new(move |all, i, z| f(all[i], z)),
         lanes: false,
+        exec_free: false,
         group: LANES,
     }
 }
@@ -2534,6 +2538,7 @@ fn cases() -> Vec<Case> {
                 vec![Want::Bits(r)]
             }),
             lanes: true,
+            exec_free: false,
             group: LANES,
         }
     };
@@ -2956,6 +2961,43 @@ fn cases() -> Vec<Case> {
         }
     }
 
+    // v_writelane_b32: the lane named takes the scalar whatever EXEC says
+    // ("ignores exec mask"); the others keep their value. Lane 1 of the
+    // first wave is outside EXEC in the masked run, lane 3 inside; the
+    // lane select reads its low 5 bits on waves of 32.
+    for (lane_code, lane, data, value) in [
+        (K1, 1usize, 193u16, 0xFFFF_FFFFu32),
+        (131, 3, KF_ONE, 0x3F80_0000),
+        (K0 + 33, 1, 192, 64),
+    ] {
+        c.push(Case {
+            label: format!("v_writelane_b32 lane {lane} (select {})", lane_code - K0),
+            body: e64("v_writelane_b32", 0, &[data, lane_code], Mods::default()),
+            inputs: (0..LANES).map(|i| [0, 0, 0, old(i)]).collect(),
+            want: Box::new(move |all, i, _| vec![Want::Bits(if i % 32 == lane { value } else { all[i][3] })]),
+            lanes: false,
+            exec_free: true,
+            group: LANES,
+        });
+    }
+
+    // v_readlane_b32 s21, v1, lane, then v0 = s21 (s20 holds the masked run's
+    // EXEC): every lane of the wave
+    // gets the lane's v1, a lane outside EXEC too; the select's low 5 bits.
+    for (lane_code, lane) in [(K1, 1usize), (K0 + 33, 1), (K0 + 30, 30)] {
+        let mut body = e64("v_readlane_b32", 21, &[v(1), lane_code], Mods::default());
+        body.push(0x7E00_0215); // v_mov_b32 v0, s21
+        c.push(Case {
+            label: format!("v_readlane_b32 lane {lane} (select {})", lane_code - K0),
+            body,
+            inputs: (0..LANES).map(|i| [0x1000_0000 | i as u32, 0, 0, old(i)]).collect(),
+            want: Box::new(move |all, i, _| vec![Want::Bits(all[i - i % 32 + lane][0])]),
+            lanes: false,
+            exec_free: false,
+            group: LANES,
+        });
+    }
+
     // Scalar operations: each wave's first lane's operands, read into
     // s16-s18; the result (or SCC) back in v0.
     c.extend(scalar_cases());
@@ -3057,6 +3099,7 @@ fn scalar_case(
             vec![Want::Bits(f(x[0], x[1], x[2]))]
         }),
         lanes: true,
+        exec_free: false,
         group: 1024,
     }
 }
@@ -3473,7 +3516,7 @@ fn run(cases: Vec<Case>) -> Vec<String> {
                     }
                 };
                 for (i, &got) in out[0].iter().enumerate().take(chunk.len()) {
-                    let wants = if active(i) {
+                    let wants = if active(i) || case.exec_free {
                         FTZ_MODES
                             .iter()
                             .flat_map(|&z| (case.want)(&lanes, i, z))
