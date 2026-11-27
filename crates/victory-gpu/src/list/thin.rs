@@ -725,8 +725,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+/// `(count, carried)`, and with `VICTORY_PRECISE_BARRIERS=1` the groups and
+/// their barriers ([`super::groups::blobs`]); without them the translator
+/// drains.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // SAFETY: the title passes `count` groups, or null.
+    let blobs = if super::groups::on() { unsafe { super::groups::blobs(count, groups.cast()) } } else { None };
+    match blobs {
+        Some(blobs) => front(this).put_with(BARRIER_GROUPS, &[u64::from(count), 1], &blobs),
+        None => front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]),
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -897,7 +905,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let carried = w.get(1) == Some(&1);
+                let groups = if carried { super::groups::rebuild(n as u32, &w[2..]) } else { None };
+                let at = groups.as_ref().map_or(std::ptr::null(), |g| g.as_ptr().cast());
+                super::barrier_groups(list, n as u32, at);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

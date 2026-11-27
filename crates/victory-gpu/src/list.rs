@@ -20,6 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+pub(crate) mod groups;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -2136,11 +2137,13 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// global barriers with layouts instead of states ([`groups`] reads them).
+/// Every host use of a title texture (clears, copies) moves its host copy
+/// to the state it needs first, so only their ordering matters: one barrier
+/// on every shader write (the title's buffer barriers order compute
+/// passes), or with `VICTORY_PRECISE_BARRIERS=1` the barriers the groups
+/// ask for ([`precise`]).
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2155,13 +2158,118 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if groups::on() && precise(list, count, groups.cast()) {
+            return;
+        }
+        groups::drained();
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
+}
+
+/// Whether the host takes enhanced barriers
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`).
+#[cfg(windows)]
+fn enhanced() -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        let on = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+        tracing::info!(enhanced = on, "the title's barrier groups are made precise (VICTORY_PRECISE_BARRIERS)");
+        on
+    })
+}
+
+/// What a title texture is on the host, for barriers on it
+/// ([`groups::Texture`]); nothing is made here.
+#[cfg(windows)]
+fn texture_kind(resource: This) -> groups::Texture {
+    if resource.is_null() || !crate::resource::is_resource(resource) {
+        return groups::Texture::Missing;
+    }
+    if crate::resource::made_copy(resource).is_none() {
+        return groups::Texture::Missing;
+    }
+    if crate::resource::twin(resource).is_some() {
+        return groups::Texture::Twin;
+    }
+    if crate::resource::alias_of(resource).is_some() {
+        return groups::Texture::Alias;
+    }
+    groups::Texture::Plain
+}
+
+/// Records the barriers `count` groups at `groups` ask for, if they can be
+/// made precise (counted either way); `false`: the caller drains.
+#[cfg(windows)]
+fn precise(list: &crate::host::HostList, count: u32, groups: *const groups::Group) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: the title's groups for this call, or ones carried
+    // (`thin::rebuild`), or null.
+    let plan = match unsafe { groups::items(count, groups) } {
+        Some(items) => groups::plan(&items, enhanced(), texture_kind),
+        None => groups::Plan::Drain(groups::Why::Uncarried),
+    };
+    let plan = match plan {
+        groups::Plan::Global(s) => {
+            let barrier = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(s.sync_after as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(s.access_before as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(s.access_after as i32),
+            };
+            // SAFETY: an open list.
+            if unsafe { list.list.global(&barrier) } {
+                groups::Plan::Global(s)
+            } else {
+                groups::Plan::Drain(groups::Why::NoList7)
+            }
+        }
+        groups::Plan::Uav(textures) => {
+            let host: Option<Vec<Barrier>> = textures
+                .iter()
+                .map(|&t| {
+                    let copy = crate::resource::made_copy(t)?;
+                    Some(Barrier {
+                        first: windows::core::Interface::as_raw(&copy.texture).cast_const().cast(),
+                        ..UAV_BARRIER
+                    })
+                })
+                .collect();
+            match host {
+                Some(host) => {
+                    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                    // SAFETY: the same layout; borrowed pointers of host
+                    // copies the title's textures hold until the list has
+                    // run (as `host_barrier`'s).
+                    let host = unsafe {
+                        std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len())
+                    };
+                    // SAFETY: an open list and live textures.
+                    unsafe { list.list.barriers(host) };
+                    groups::Plan::Uav(textures)
+                }
+                None => groups::Plan::Drain(groups::Why::Unresolved),
+            }
+        }
+        plan => plan,
+    };
+    groups::count(count, &plan);
+    !matches!(plan, groups::Plan::Drain(_))
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2340,7 +2448,8 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
+/// and 40-byte buffer barriers (title+0x95e0 builds them; the PC's layouts,
+/// [`groups`]). 0x470 `(u64)`,
 /// called from the title's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.

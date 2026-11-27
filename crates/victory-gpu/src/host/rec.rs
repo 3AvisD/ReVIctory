@@ -84,6 +84,26 @@ impl Rec {
         self.any.store(true, Relaxed);
     }
 
+    /// Records one enhanced global barrier, after what is held; `false` if
+    /// the list does not take enhanced barriers (nothing recorded).
+    ///
+    /// # Safety
+    /// An open list.
+    pub(crate) unsafe fn global(&self, barrier: &D3D12_GLOBAL_BARRIER) -> bool {
+        let list: &ID3D12GraphicsCommandList = self;
+        let Ok(list) = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(list) else {
+            return false;
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier },
+        };
+        // SAFETY: the caller's; the barrier outlives the call.
+        unsafe { list.Barrier(&[group]) };
+        true
+    }
+
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -132,4 +152,5 @@ pub(crate) fn line(frames: f64) {
             "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
         );
     }
+    crate::list::groups::line(frames);
 }
