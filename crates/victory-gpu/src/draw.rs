@@ -4262,7 +4262,7 @@ impl State {
             {
                 self.table_counts[2] += 1;
                 for &(k, address, size) in constants.iter() {
-                    fresh_constant(list, heap, host, first + k, address, size);
+                    fresh_constant(list, heap, host, first + k, address, size, holds.then_some(&mut self.held));
                 }
                 if let Some(title) = title_first {
                     for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
@@ -4326,7 +4326,7 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        fresh_constant(list, heap, host, index, address, size);
+                        fresh_constant(list, heap, host, index, address, size, holds.then_some(&mut self.held));
                         if whole {
                             places.push(Place::Constant);
                         }
@@ -5370,7 +5370,15 @@ fn table_keys(table: u64, n: u32, cbvs: Option<&[u32]>, read: impl Fn(u64) -> [u
 /// constant buffer of `size` bytes at `address`, for this draw: title memory
 /// in place where renderer port 5 reads it there, else its bytes copied at
 /// submission ([`State::tables`]).
-fn fresh_constant(list: &HostList, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, index: u32, address: u64, size: u32) {
+fn fresh_constant(
+    list: &HostList,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    address: u64,
+    size: u32,
+    held: Option<&mut crate::descriptor::host::Held>,
+) {
     // Renderer port 5: title memory in place is the card's to read where it
     // is; nothing is copied.
     if crate::port_cbv::in_place_on() {
@@ -5391,7 +5399,7 @@ fn fresh_constant(list: &HostList, heap: &crate::descriptor::Heap, host: &crate:
     };
     let slot = (std::ptr::from_ref(heap) as usize, index);
     list.defer_constants(to, address as *const u8, size as usize, slot);
-    host.constant_at(index, &buffer, gpu, size);
+    host.constant_at(index, &buffer, gpu, size, held);
 }
 
 /// What the draw reads of slot `k` of a table made in dynamic slots, whose

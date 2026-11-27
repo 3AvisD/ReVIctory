@@ -5925,6 +5925,11 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // What the heap pass found for these lists, among their steps before
+        // anything looks at them ([`coming_at_submit`]).
+        for list in runs {
+            list.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6806,7 +6811,14 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        // The heap pass's refreshes are taken when the list is submitted
+        // (`VICTORY_COMING_AT_SUBMIT`, on; `0`: here, as before): waiting
+        // here held the translating thread and the lists behind it 10-12 ms
+        // a frame (play 2026-11-27 03:29); by the submission the pass has
+        // nearly always finished.
+        if !coming_at_submit() {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6824,6 +6836,8 @@ impl HostList {
         }
     }
 
+    ///
+    /// (A list's close leaves them to its submission: [`coming_at_submit`].)
     /// `work` finds, on a thread of ours, refreshes that belong at this
     /// place among the list's steps; they are there when the list is closed.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
@@ -7932,6 +7946,7 @@ impl HostList {
         air: &[(usize, usize)],
         taken: impl Fn(usize) -> bool,
     ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        self.take_coming();
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -11888,3 +11903,9 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// Whether the refreshes the heap pass finds for a list are put among its
+/// steps when it is submitted, not when it is closed (`VICTORY_COMING_AT_SUBMIT`).
+fn coming_at_submit() -> bool {
+    crate::toggled!("VICTORY_COMING_AT_SUBMIT")
+}
