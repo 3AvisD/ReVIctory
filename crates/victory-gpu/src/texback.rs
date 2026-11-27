@@ -66,42 +66,86 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+/// The tickets alive and valid, by where their memory starts (and a number
+/// of their own), with the longest span any of them had.
+///
+/// A list of them, walked whole and pruned of dead ones at every change of
+/// mapping, was what the page copier did 7.5 % of its time in the freezes of
+/// play-20261127-165235 (`Vec::retain` under `remapped`, called for every
+/// page it maps or unmaps): copies waiting to be tiled in hold their tickets,
+/// and the list grew. By address, a change looks only at the tickets that
+/// may overlap it; a ticket made invalid leaves, and dead ones go as they
+/// are met and at every [`PRUNE_EVERY`]th ticket made.
+struct Tickets {
+    by_at: std::collections::BTreeMap<(usize, u64), Weak<Ticket>>,
+    next: u64,
+    longest: usize,
+}
+
+static TICKETS: Mutex<Tickets> = Mutex::new(Tickets { by_at: std::collections::BTreeMap::new(), next: 0, longest: 0 });
 static TRACKING: AtomicBool = AtomicBool::new(false);
+const PRUNE_EVERY: u64 = 256;
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    tickets.retain(|weak| weak.strong_count() != 0);
-    tickets.push(Arc::downgrade(&ticket));
+    tickets.next += 1;
+    if tickets.next.is_multiple_of(PRUNE_EVERY) {
+        tickets.by_at.retain(|_, weak| weak.upgrade().is_some_and(|t| t.valid.load(Ordering::Relaxed)));
+    }
+    let id = tickets.next;
+    tickets.longest = tickets.longest.max(end.saturating_sub(at));
+    tickets.by_at.insert((at, id), Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
     ticket
 }
 
-fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !TRACKING.load(Ordering::Relaxed) {
-        return;
-    }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
-        let Some(ticket) = weak.upgrade() else { return false };
-        if matches(&ticket) {
-            ticket.valid.store(false, Ordering::Release);
+/// Makes invalid the tickets in `keys` (by [`Tickets::by_at`]) that `matches`
+/// says, and takes them and the dead ones out.
+fn invalidate_in(tickets: &mut Tickets, keys: Vec<(usize, u64)>, matches: impl Fn(&Ticket) -> bool) {
+    for key in keys {
+        let gone = match tickets.by_at.get(&key).and_then(Weak::upgrade) {
+            Some(ticket) if matches(&ticket) => {
+                ticket.valid.store(false, Ordering::Release);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if gone {
+            tickets.by_at.remove(&key);
         }
-        true
-    });
+    }
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
+    if !TRACKING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<(usize, u64)> = tickets.by_at.keys().copied().collect();
+    invalidate_in(&mut tickets, keys, |ticket| ticket.owner == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    if !TRACKING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<(usize, u64)> = tickets.by_at.range((at, 0)..=(at, u64::MAX)).map(|(k, _)| *k).collect();
+    invalidate_in(&mut tickets, keys, |ticket| ticket.at == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
+    if !TRACKING.load(Ordering::Relaxed) {
+        return;
+    }
     let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    // Those that start before `end` and late enough to reach past `at`.
+    let from = at.saturating_sub(tickets.longest);
+    let keys: Vec<(usize, u64)> = tickets.by_at.range((from, 0)..(end, 0)).map(|(k, _)| *k).collect();
+    invalidate_in(&mut tickets, keys, |ticket| at < ticket.end && ticket.at < end);
 }
 
 /// Copies asked for while a change of mapping was under way, not waited for
@@ -253,6 +297,18 @@ static WAITING: Mutex<std::collections::VecDeque<Landing>> = Mutex::new(std::col
 static WAITING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// Landings handed to that thread since the start.
 static ASIDE: AtomicU64 = AtomicU64::new(0);
+/// Landings that replaced an older one of the same texture still waiting.
+static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
+
+/// For the page copier's line (`victory_hle`'s xmem): copies of textures
+/// waiting to be tiled in now, those handed to the waiting thread and those
+/// that replaced an older copy of their texture since the start, and the
+/// tickets kept now.
+pub fn waiting_now() -> [u64; 4] {
+    let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    let tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner()).by_at.len() as u64;
+    [waiting, ASIDE.load(Ordering::Relaxed), SUPERSEDED.load(Ordering::Relaxed), tickets]
+}
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
@@ -271,7 +327,19 @@ pub(crate) fn land(back: &Back) {
         drop(waiting);
         return land_now(&landing, mapping);
     }
-    waiting.push_back(landing);
+    // Only the newest copy of a texture is worth tiling in: one still waiting
+    // for the same texture is replaced in its place, and those whose memory
+    // changed meanwhile go. (They piled up behind a mapping lock the page
+    // copier takes again and again, each holding its ticket and its texels.)
+    waiting.retain(|w| w.ticket.valid.load(Ordering::Relaxed));
+    let owner = landing.ticket.owner;
+    match waiting.iter_mut().find(|w| w.ticket.owner == owner) {
+        Some(older) => {
+            *older = landing;
+            SUPERSEDED.fetch_add(1, Ordering::Relaxed);
+        }
+        None => waiting.push_back(landing),
+    }
     drop(waiting);
     WAITING_MOVED.notify_one();
     let n = ASIDE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -339,13 +407,14 @@ fn take(back: &Back) -> Option<Landing> {
 fn land_now(landing: &Landing, _mapping: crate::watch::Reading) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !landing.ticket.valid.load(Ordering::Acquire) {
+    let stale = || {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
-        return;
+    };
+    if !landing.ticket.valid.load(Ordering::Acquire) {
+        return stale();
     }
     let (at, end) = (landing.ticket.at, landing.ticket.end);
     let size = end - at;
@@ -368,7 +437,17 @@ fn land_now(landing: &Landing, _mapping: crate::watch::Reading) {
             return;
         }
     }
+    // Looked at again and written under the tickets' lock, which every
+    // invalidation takes: none slips between. (Held from the first look
+    // through the tiling before, it held up the page copier's every change,
+    // `remapped`, for the tiling of a whole texture.)
+    let ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !landing.ticket.valid.load(Ordering::Acquire) {
+        drop(ticket_guard);
+        return stale();
+    }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    drop(ticket_guard);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
@@ -396,5 +475,22 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    /// A change in the middle of a long texture's memory, far past where it
+    /// starts, finds it; tickets made invalid or dropped leave the index.
+    #[test]
+    fn a_change_finds_a_ticket_that_starts_long_before() {
+        let long = track(95, 0x10_0000, 0x90_0000);
+        let other = track(96, 0x95_0000, 0x96_0000);
+        remapped(0x80_0000, 0x1000);
+        assert!(!long.valid.load(Ordering::Acquire));
+        assert!(other.valid.load(Ordering::Acquire));
+        let key = |t: &Arc<Ticket>| TICKETS.lock().unwrap().by_at.values().any(|w| w.upgrade().is_some_and(|x| Arc::ptr_eq(&x, t)));
+        assert!(!key(&long));
+        assert!(key(&other));
+        drop(other);
+        remapped(0x95_0000, 0x1000);
+        assert!(TICKETS.lock().unwrap().by_at.range((0x95_0000, 0)..=(0x95_0000, u64::MAX)).next().is_none());
     }
 }
