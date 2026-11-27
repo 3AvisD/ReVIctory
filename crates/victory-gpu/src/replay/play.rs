@@ -191,6 +191,10 @@ pub struct Report {
     pub categories: Vec<(String, f64, u32)>,
     /// With detailed timing: ms, count and name of the costliest pipelines.
     pub shaders: Vec<(f64, u32, String)>,
+    /// With detailed timing: the costliest lists, by their place in the
+    /// frame: ms (median of the loops) and the pipelines that take most of
+    /// it.
+    pub lists: Vec<(usize, f64, String)>,
     /// Against the presented picture: dB (infinite: the same), and whether
     /// its bytes are the same.
     pub picture: Option<(f64, bool)>,
@@ -245,6 +249,12 @@ impl Report {
             let _ = writeln!(t, "  costliest pipelines, ms (commands):");
             for (ms, n, name) in &self.shaders {
                 let _ = writeln!(t, "    {ms:8.2}  {n:6}  {name}");
+            }
+        }
+        if !self.lists.is_empty() {
+            let _ = writeln!(t, "  costliest lists, ms (place in the frame: what takes most of it):");
+            for (place, ms, what) in &self.lists {
+                let _ = writeln!(t, "    {ms:8.2}  {place:4}: {what}");
             }
         }
         match self.picture {
@@ -578,6 +588,23 @@ pub struct Player {
     /// States as the last run left them (`diverge`).
     at: States,
     notes: Vec<String>,
+    /// The title's shaders' program names by their hash, from `names.txt`
+    /// in the capture (`victory replay --names`), with " (traces)" for those
+    /// that trace rays.
+    names: HashMap<String, String>,
+}
+
+/// `names.txt`: lines of a hash, a stage, a program name and `traces` if
+/// it traces rays.
+fn read_names(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let (hash, _stage, name) = (words.next()?, words.next()?, words.next()?);
+            let traces = if words.next() == Some("traces") { " (traces)" } else { "" };
+            Some((hash.to_owned(), format!("{name}{traces}")))
+        })
+        .collect()
 }
 
 /// What a command of a list is timed as.
@@ -618,6 +645,7 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        let names = std::fs::read_to_string(folder.join("names.txt")).map_or_else(|_| HashMap::new(), |t| read_names(&t));
         let mut player = Player {
             folder,
             worker: Worker::new(&device, &queue)?,
@@ -652,6 +680,7 @@ impl Player {
                 .iter()
                 .map(|n| format!("recorder: {n}"))
                 .collect(),
+            names,
             frame,
         };
         player.check()?;
@@ -1108,15 +1137,26 @@ impl Player {
             return format!("pipeline {id}");
         };
         let code: Vec<String> = self.hashes(p);
+        let named = self.program_names(p);
         format!(
-            "{} (DXIL {})",
+            "{}{} (DXIL {})",
             if p.name.is_empty() {
                 "unnamed"
             } else {
                 &p.name
             },
+            if named.is_empty() { String::new() } else { format!(" {}", named.join(" + ")) },
             code.join(" ")
         )
+    }
+
+    /// The program names of the title's shaders of a pipeline (`names.txt`).
+    fn program_names(&self, p: &wire::Pipeline) -> Vec<&str> {
+        p.name
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|w| w.len() == 16)
+            .filter_map(|h| self.names.get(h).map(String::as_str))
+            .collect()
     }
 
     fn hashes(&self, p: &wire::Pipeline) -> Vec<String> {
@@ -2110,10 +2150,12 @@ impl Player {
             .iter()
             .filter(|p| {
                 let hashes = self.hashes(p);
+                let named = self.program_names(p);
                 o.skip_shaders.iter().any(|s| {
                     !s.is_empty()
                         && (p.name.contains(s.as_str())
-                            || hashes.iter().any(|h| h.contains(s.as_str())))
+                            || hashes.iter().any(|h| h.contains(s.as_str()))
+                            || named.iter().any(|n| n.contains(s.as_str())))
                 })
             })
             .map(|p| p.id)
@@ -3437,6 +3479,47 @@ impl Player {
                 (ms, n, name)
             })
             .collect();
+        // By list: its time, and of the last loop, its pipelines' shares.
+        let lists: Vec<&Built> = built.steps.iter().flat_map(|(_, l)| l).collect();
+        let mut by_list: Vec<(usize, f64, String)> = lists
+            .iter()
+            .enumerate()
+            .map(|(place, l)| {
+                let ms: Vec<f64> = loops
+                    .iter()
+                    .map(|s| s[l.last as usize].saturating_sub(s[l.first as usize]) as f64 * 1e3 / self.frequency)
+                    .collect();
+                let mut shares: HashMap<u32, f64> = HashMap::new();
+                if let Some(s) = loops.last() {
+                    let mut before = s[l.first as usize];
+                    for &(at, _, pso) in &l.stamps {
+                        let t = s[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
+                        before = before.max(s[at]);
+                        *shares.entry(pso).or_default() += t;
+                    }
+                }
+                let mut shares: Vec<(u32, f64)> = shares.into_iter().filter(|s| s.0 != NONE).collect();
+                shares.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let what: Vec<String> = shares
+                    .iter()
+                    .take(2)
+                    .map(|&(pso, t)| {
+                        let p = self.frame.pipelines.iter().find(|p| p.id == pso);
+                        let named = p.map(|p| self.program_names(p).join(" + ")).unwrap_or_default();
+                        let name = match (named.is_empty(), p) {
+                            (false, _) => named,
+                            (true, Some(p)) => p.name.clone(),
+                            (true, None) => format!("#{}", pso & !COPY_TO),
+                        };
+                        format!("{t:.2} {name}")
+                    })
+                    .collect();
+                (place, median(&ms), what.join("; "))
+            })
+            .collect();
+        by_list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        by_list.truncate(o.top);
+        report.lists = by_list;
     }
 
     /// The presented picture as it is now: dB against the recorded one,

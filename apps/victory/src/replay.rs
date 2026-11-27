@@ -221,6 +221,13 @@ pub(crate) struct Replay {
     /// alone): a first step that runs none of the title's commands.
     #[arg(long)]
     load_only: bool,
+    /// Only write `names.txt` in the capture: the program name of each of
+    /// the title's shaders the frame runs, and whether it traces rays, from
+    /// the containers in this file (the cache's
+    /// `pipelines\known-shaders.bin`). Reports then name pipelines by them,
+    /// and `--skip-shader` takes them.
+    #[arg(long)]
+    names: Option<PathBuf>,
 }
 
 /// `3..7` (both included) or `5`.
@@ -251,6 +258,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
+    }
+    if let Some(known) = &r.names {
+        return names(&r.folder, known);
     }
     if let Some(into) = &r.retranslate {
         return retranslate(&r.folder, into, r.view_limit, r.raw_views);
@@ -442,6 +452,65 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         println!("{:+.2} ms", after.median_ms() - before.median_ms());
     }
     Ok(())
+}
+
+/// Writes the capture's `names.txt` from the containers of a
+/// `known-shaders.bin` (entries of a stage byte, a 32-byte hash, a length
+/// and the container).
+fn names(folder: &std::path::Path, known: &std::path::Path) -> Result<()> {
+    let wanted: std::collections::HashMap<String, String> =
+        play::title_shaders(folder)?.into_iter().map(|(stage, hash)| (hash, stage)).collect();
+    let bytes = std::fs::read(known).with_context(|| format!("{}", known.display()))?;
+    let mut lines = std::collections::BTreeMap::new();
+    let mut at = 0usize;
+    while let Some(head) = bytes.get(at..at + 37) {
+        let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
+        let Some(container) = bytes.get(at + 37..at + 37 + size) else { break };
+        at += 37 + size;
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        if let Some(stage) = wanted.get(&hash) {
+            let traces = if traces_rays(container) { " traces" } else { "" };
+            lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(container)));
+        }
+    }
+    let path = play::find(folder)?.join("names.txt");
+    let text: Vec<&String> = lines.values().collect();
+    std::fs::write(&path, text.iter().map(|l| format!("{l}\n")).collect::<String>())?;
+    println!(
+        "{} of {} shaders named, {} trace rays: {}",
+        lines.len(),
+        wanted.len(),
+        lines.values().filter(|l| l.ends_with(" traces")).count(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// The program's name in its container (`CS_Name_1234abcd_Wrapped`, without
+/// the hash and the end), or `unnamed`.
+fn program_name(container: &[u8]) -> String {
+    for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+        if run.len() > 8 && run.ends_with(b"_Wrapped") {
+            let text = String::from_utf8_lossy(&run[..run.len() - 8]).into_owned();
+            // (The 8 hexadecimal digits before the end are a hash.)
+            return match text.rsplit_once('_') {
+                Some((name, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+                _ => text,
+            };
+        }
+    }
+    "unnamed".to_owned()
+}
+
+/// Whether a program of the container runs the ray-tracing node test.
+fn traces_rays(container: &[u8]) -> bool {
+    let Ok(c) = victory_shader::Container::parse(container) else { return false };
+    let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return false };
+    let Ok(programs) = victory_shader::native_programs(part.data) else { return false };
+    programs.iter().any(|p| {
+        victory_shader::gfx10::decode(&p.code)
+            .is_ok_and(|all| all.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+    })
 }
 
 /// Translates the capture's shaders into `into`.
