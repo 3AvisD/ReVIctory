@@ -1437,6 +1437,94 @@ pub fn wait_aliases() {
     }
 }
 
+/// Title threads waiting for [`PHYSICAL`] in [`defer_aliases`].
+static TITLE_WANTS_PHYSICAL: AtomicUsize = AtomicUsize::new(0);
+/// Since the last report ([`physical_for_title`]): waits of the title's
+/// threads there that found the lock taken, their microseconds in all and
+/// the longest; and the microseconds the mapper stood aside for them.
+static TITLE_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`physical`] for a title thread that asks for page-mapping copies
+/// ([`defer_aliases`]): the thread that does them stands aside for it
+/// between its groups ([`make_way_for_title`]).
+fn physical_for_title() -> MutexGuard<'static, Physical> {
+    if let Ok(physical) = PHYSICAL.try_lock() {
+        return physical;
+    }
+    let started = std::time::Instant::now();
+    TITLE_WANTS_PHYSICAL.fetch_add(1, Ordering::AcqRel);
+    let physical = physical();
+    TITLE_WANTS_PHYSICAL.fetch_sub(1, Ordering::AcqRel);
+    let us = started.elapsed().as_micros() as u64;
+    TITLE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    TITLE_WAITS[1].fetch_add(us, Ordering::Relaxed);
+    TITLE_WAITS[2].fetch_max(us, Ordering::Relaxed);
+    physical
+}
+
+/// The thread that does the page-mapping copies ([`alias_mapper`]), before it
+/// takes [`PHYSICAL`] for its next group: while a title thread waits for that
+/// lock, it lets it have it first (`VICTORY_ALIAS_YIELD`, on; `0`: takes it
+/// again at once, as before), for at most [`YIELD_MOST`].
+///
+/// The lock is not fair: the thread let go of it after a group of system
+/// calls and took it again for the next before the title's render thread,
+/// woken, got to it, so that thread's next copy of page mappings waited for
+/// most of the queue. In the spike of play-20261127-152416 (21:28:49-54, 7
+/// fps; the title "had not submitted" 48 ms of each 140 ms frame) the render
+/// thread stood there 44 % of the wall time, a third of the copier's
+/// 66 % in its system calls; it is nowhere in steady driving.
+fn make_way_for_title() {
+    const YIELD_MOST: std::time::Duration = std::time::Duration::from_millis(2);
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_YIELD").is_none_or(|v| v != "0"));
+    if !*ON || TITLE_WANTS_PHYSICAL.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while TITLE_WANTS_PHYSICAL.load(Ordering::Acquire) > 0 && started.elapsed() < YIELD_MOST {
+        std::thread::yield_now();
+    }
+    TITLE_WAITS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Pages the copier changes per hold of [`PHYSICAL`] (`VICTORY_ALIAS_GROUP`,
+/// 1 to [`GROUP`]; [`GROUP`] unless set): a title thread that wants the lock
+/// meanwhile waits for at most one such group, which takes some 0.3 ms a page
+/// while the world streams in.
+fn alias_group() -> usize {
+    static N: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_ALIAS_GROUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(GROUP).clamp(1, GROUP)
+    });
+    *N
+}
+
+/// Says what [`TITLE_WAITS`] counted, every five seconds or so (called by the
+/// copier after each copy).
+fn title_waits_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    let secs = now.duration_since(since).as_secs_f64();
+    if secs < 5.0 {
+        return;
+    }
+    *last = Some(now);
+    let n: [u64; 4] = std::array::from_fn(|i| TITLE_WAITS[i].swap(0, Ordering::Relaxed));
+    if n[0] > 0 || n[3] > 0 {
+        tracing::info!(
+            "page-mapping copies beside the title (VICTORY_ASYNC_ALIAS) per second: the title's threads waited for the page lock {:.1} times, {:.2} ms (the longest {:.2} ms since the last line); the copier stood aside for them {:.2} ms (VICTORY_ALIAS_YIELD)",
+            n[0] as f64 / secs,
+            n[1] as f64 / 1000.0 / secs,
+            n[2] as f64 / 1000.0,
+            n[3] as f64 / 1000.0 / secs
+        );
+    }
+}
+
 /// [`map_aliases`], done by a thread of ours after it returns
 /// ([`async_aliases`]). Each page's source (the physical page shown at it
 /// now) is looked up here: the title may map other pages there before the
@@ -1468,7 +1556,7 @@ fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     }
     let mut ok = true;
     let ops: Vec<Op> = {
-        let physical = physical();
+        let physical = physical_for_title();
         pages
             .iter()
             .map(|&(to, from)| {
@@ -1517,8 +1605,9 @@ fn alias_mapper() {
         let mut ops = ops.into_iter().peekable();
         let mut ok = true;
         while ops.peek().is_some() {
-            let group: Vec<Op> = ops.by_ref().take(GROUP).collect();
+            let group: Vec<Op> = ops.by_ref().take(alias_group()).collect();
             let _busy = Busy::begin();
+            make_way_for_title();
             let mut physical = physical();
             let _changing = victory_gpu::title_memory_remapping();
             ok &= change(&mut physical, group);
@@ -1534,6 +1623,7 @@ fn alias_mapper() {
             moved.notify_all();
         }
         super::dstorage::aliases_done_now();
+        title_waits_line();
     }
 }
 
