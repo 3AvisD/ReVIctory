@@ -174,9 +174,10 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let written_us = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray { entries, written, written_us },
     );
     put(out, array)
 }
@@ -474,6 +475,9 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    /// When each entry was written ([`counts::now_us`], always); 0 once the
+    /// title has seen it.
+    written_us: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -492,6 +496,13 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    if done {
+        // SAFETY: as above.
+        let written = &unsafe { &*this }.state.written_us;
+        if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
+            counts::seen(counts::now_us().saturating_sub(at));
+        }
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -771,6 +782,70 @@ pub(crate) mod stream_log {
     }
 }
 
+/// What the 5-second line (`Lanes::count`) says of the batches, kept always
+/// (a few atomics a batch): from a status entry's enqueue to its write, of
+/// those held back for the page-mapping copies asked before them
+/// (`VICTORY_ASYNC_ALIAS`, `Lane::flush`) how long, and from the write to
+/// the title's first look that found it (`is_complete`: the title polls; a
+/// batch it has not seen done keeps its pages marked busy and its job list
+/// unretired, which holds up the next list that touches them).
+pub(crate) mod counts {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Microseconds since the first asking, never 0.
+    pub(crate) fn now_us() -> u64 {
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+    }
+
+    /// How many, microseconds in all, the longest.
+    type Timed = [AtomicU64; 3];
+    static WRITTEN: Timed = [const { AtomicU64::new(0) }; 3];
+    static HELD: Timed = [const { AtomicU64::new(0) }; 3];
+    static SEEN: Timed = [const { AtomicU64::new(0) }; 3];
+
+    fn add(timed: &Timed, us: u64) {
+        timed[0].fetch_add(1, Relaxed);
+        timed[1].fetch_add(us, Relaxed);
+        timed[2].fetch_max(us, Relaxed);
+    }
+
+    /// A status entry written `us` after its enqueue, `held` of it waiting
+    /// for page-mapping copies.
+    pub(crate) fn written(us: u64, held: Option<u64>) {
+        add(&WRITTEN, us);
+        if let Some(held) = held {
+            add(&HELD, held);
+        }
+    }
+
+    /// The title found an entry done `us` after it was written.
+    pub(crate) fn seen(us: u64) {
+        add(&SEEN, us);
+    }
+
+    /// How many, their mean and the longest in ms, since the last taking.
+    fn take(timed: &Timed) -> (u64, f64, f64) {
+        let n = timed[0].swap(0, Relaxed);
+        let sum = timed[1].swap(0, Relaxed);
+        let max = timed[2].swap(0, Relaxed);
+        (n, sum as f64 / n.max(1) as f64 / 1000.0, max as f64 / 1000.0)
+    }
+
+    /// The three, said and started again.
+    pub(crate) fn line() -> String {
+        let (w, w_mean, w_max) = take(&WRITTEN);
+        let (h, h_mean, h_max) = take(&HELD);
+        let (s, s_mean, s_max) = take(&SEEN);
+        format!(
+            "{w} status entries written {w_mean:.1} ms after their enqueue on average (longest {w_max:.0}); \
+             {h} of them held for page-mapping copies {h_mean:.1} ms on average (longest {h_max:.0}); \
+             the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0})"
+        )
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 /// Threads that run requests: one per logical processor, or
 /// `VICTORY_DSTORAGE_WORKERS`.
@@ -844,9 +919,15 @@ impl Lanes {
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+            let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
+            let statuses: usize = self.lanes.values().map(|l| l.statuses.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
+                per_s = format_args!("{:.0}", *requests as f64 / elapsed.as_secs_f64()),
+                running,
+                statuses_unwritten = statuses,
+                batches = %counts::line(),
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
@@ -977,11 +1058,19 @@ impl Lane {
             // The page-mapping copies asked before it, still to be done
             // beside the title: written when they are (`aliases_done_now`).
             if status.aliases > super::xmem::aliases_done() {
+                if let Some((_, status)) = self.statuses.front_mut()
+                    && status.held_us == 0
+                {
+                    status.held_us = counts::now_us();
+                }
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
+            let now_us = counts::now_us();
+            counts::written(now_us.saturating_sub(status.enqueued_us), (status.held_us != 0).then(|| now_us.saturating_sub(status.held_us)));
+            status.written_us().store(now_us, Ordering::Relaxed);
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
@@ -1283,6 +1372,10 @@ struct Status {
     /// it is written only once they are done (the title then uses what the
     /// batch streamed into those pages).
     aliases: u64,
+    /// When it was enqueued, and when it was first held back for those
+    /// copies (0: never), [`counts::now_us`].
+    enqueued_us: u64,
+    held_us: u64,
 }
 
 impl Drop for Status {
@@ -1300,6 +1393,11 @@ impl Status {
     fn written(&self) -> &AtomicU64 {
         // SAFETY: as above.
         &unsafe { &*self.array }.state.written[self.index as usize]
+    }
+
+    fn written_us(&self) -> &AtomicU64 {
+        // SAFETY: as above.
+        &unsafe { &*self.array }.state.written_us[self.index as usize]
     }
 }
 
@@ -1325,7 +1423,8 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     add_ref_instance(array);
     let enqueued = stream_log::now();
     let aliases = super::xmem::aliases_asked();
-    queue(this, Command::Status(Status { array, index, enqueued, aliases }));
+    let enqueued_us = counts::now_us();
+    queue(this, Command::Status(Status { array, index, enqueued, aliases, enqueued_us, held_us: 0 }));
 }
 
 /// Page-mapping copies done beside the title (`xmem::map_aliases_later`):
@@ -2336,7 +2435,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0, aliases: 0 })
+            Command::Status(Status { array, index, enqueued: 0, aliases: 0, enqueued_us: counts::now_us(), held_us: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

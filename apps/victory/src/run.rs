@@ -250,6 +250,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::constant_ring::apply_asked(image.base(), size) };
     }
+    // The title's texture level pump retires what is done before it issues
+    // more (VICTORY_TITLE_PUMP_RETIRE; off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::stream_pump::apply_asked(image.base(), size) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
