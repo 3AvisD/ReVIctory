@@ -1557,7 +1557,10 @@ impl TextureShards {
     const BITS: u32 = 4;
 
     fn new(queued: &std::sync::Arc<Queued>) -> TextureShards {
-        let bits = if crate::toggled!("VICTORY_TEXTURE_SHARDS") { Self::BITS } else { 0 };
+        Self::with_bits(queued, if crate::toggled!("VICTORY_TEXTURE_SHARDS") { Self::BITS } else { 0 })
+    }
+
+    fn with_bits(queued: &std::sync::Arc<Queued>, bits: u32) -> TextureShards {
         let writes = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
         let shards = (0..1usize << bits)
             .map(|_| Mutex::new(TextureQueue { queued: queued.clone(), writes: writes.clone(), ..Default::default() }))
@@ -1582,6 +1585,27 @@ impl TextureShards {
     /// Writes counted so far.
     fn writes(&self) -> u64 {
         self.writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Up to `max` slots due at `frame` over all the shards, in the order
+    /// one queue would serve them ([`TextureQueue::in_order`]), and the
+    /// census of all ([`TextureQueue::census`]).
+    fn due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+        let mut due = Due::default();
+        let mut census = [0u64; 5];
+        self.each(|textures| {
+            if max != 0 {
+                let [again, fresh] = textures.all_due(frame);
+                due[0].extend(again);
+                due[1].extend(fresh);
+            }
+            let c = textures.census(frame);
+            for (sum, n) in census.iter_mut().zip(c).take(4) {
+                *sum += n;
+            }
+            census[4] = census[4].max(c[4]);
+        });
+        (TextureQueue::in_order(due, max), census)
     }
 }
 
@@ -2403,21 +2427,7 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let mut due = Due::default();
-        let mut census = [0u64; 5];
-        self.textures.each(|textures| {
-            if max != 0 {
-                let [again, fresh] = textures.all_due(frame);
-                due[0].extend(again);
-                due[1].extend(fresh);
-            }
-            let c = textures.census(frame);
-            for (sum, n) in census.iter_mut().zip(c).take(4) {
-                *sum += n;
-            }
-            census[4] = census[4].max(c[4]);
-        });
-        (TextureQueue::in_order(due, max), census)
+        self.textures.due(frame, max)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -6685,6 +6695,58 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// The queue in shards serves what one queue would, in the same order,
+    /// with the same census, through writes, looks that found nothing,
+    /// uploads and slots held for lack of room.
+    #[test]
+    fn the_texture_queue_in_shards_serves_as_one_queue() {
+        let queued = std::sync::Arc::new(Queued::new(4096));
+        let shards = TextureShards::with_bits(&queued, TextureShards::BITS);
+        let mut one = TextureQueue::default();
+        // Slots side by side and far apart, written in turns over frames.
+        let slots: Vec<u32> = (0..40u32).map(|i| if i % 2 == 0 { 100 + i } else { 3000 - 7 * i }).collect();
+        for (k, &slot) in slots.iter().enumerate() {
+            let frame = 1 + k as u64 / 4;
+            one.written(slot, frame, 0, false);
+            shards.of(slot).written(slot, frame, 0, false);
+        }
+        assert_eq!(shards.writes(), slots.len() as u64);
+        assert_eq!(shards.due(20, 1000), (one.due(20, 1000), one.census(20)));
+        assert_eq!(shards.due(20, 7).0, one.due(20, 7));
+        // What the pass reports: a look that found nothing, an upload in
+        // part, one whole, a slot held back.
+        let due = one.due(20, 1000);
+        for (n, &(slot, write)) in due.iter().enumerate() {
+            match n % 4 {
+                0 => {
+                    one.later(slot, write, 20, 8);
+                    shards.of(slot).later(slot, write, 20, 8);
+                }
+                1 => {
+                    one.partly(slot, write, 22, 4096);
+                    shards.of(slot).partly(slot, write, 22, 4096);
+                }
+                2 => {
+                    one.done(slot, write);
+                    shards.of(slot).done(slot, write);
+                }
+                _ => {
+                    one.hold(slot, write, 100);
+                    shards.of(slot).hold(slot, write, 100);
+                }
+            }
+        }
+        for frame in [20, 21, 22, 30] {
+            assert_eq!(shards.due(frame, 1000), (one.due(frame, 1000), one.census(frame)), "frame {frame}");
+        }
+        let mut back = 0;
+        shards.each(|t| back += t.room(30));
+        assert_eq!(back, one.room(30));
+        assert_eq!(shards.due(30, 1000), (one.due(30, 1000), one.census(30)));
+        // Every slot in the queue is known to be there, wherever its shard.
+        assert!(slots.iter().all(|&s| queued.may(s) == one.slots.contains_key(&s)));
     }
 
     /// Slots held back for lack of room on the card are not handed out
