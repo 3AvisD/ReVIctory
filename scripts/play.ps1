@@ -118,4 +118,9 @@ try {
         $Exe = (Resolve-Path $Exe).Path
         & $victory run $Exe --execute
     }
-} finally { Pop-Location }
+} finally {
+    Pop-Location
+    # The settings go with the run: left in the window, a later victory.exe started by hand
+    # (a warm) took VICTORY_LOG_FILE along and wrote over the run's log.
+    foreach ($k in $settings.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+}

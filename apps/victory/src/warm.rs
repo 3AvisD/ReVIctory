@@ -189,6 +189,9 @@ fn start_worker(these: &[usize]) -> Result<Child> {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     Command::new(&exe)
         .args(["warm", "--these", &list.join(",")])
+        // (Each worker would make the file anew: the log is the warm's own.)
+        .env_remove("VICTORY_LOG_FILE")
+        .env_remove("VICTORY_DSTORAGE_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
