@@ -66,6 +66,11 @@ with the presented one.
 | `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, or `!` and one of them (repeatable) |
 | `--listing 3..7` | only writes the frame's buffers and those lists' commands |
 | `--one-submit` | one `ExecuteCommandLists`, with a full wait between the former ones |
+| `--join-parts <n>` | 1: the copies of what the CPU wrote in the call of the submission after them (as the host's own copies are); more: so many submissions in one call, a full wait between two (`VICTORY_JOIN_SEND`) |
+| `--join-quiet` | submissions with no copies of what the CPU wrote before them in the call of the one before, a full wait between |
+| `--join-clamps` | leaves out the batched clamp passes that wide batches (`VICTORY_INDIRECT_BATCH_WIDE`) join to the one before: after a full table or for a new source, with nothing of the title's between that ends a batch; their arguments are kept from a first run |
+| `--clamp-scan` | the batched clamps run by this build's pass of one group (`VICTORY_CLAMP_SCAN`) |
+| `--merge-clamp-barriers` | joins each clamp's first barrier call to the call right before it (`VICTORY_JOIN_CLAMP_BARRIERS`) |
 | `--only 3..7` | runs these lists; of the others only barriers |
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |

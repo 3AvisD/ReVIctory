@@ -181,6 +181,51 @@ barrier calls 0.85, compare passes 0.64, our lists' copies and barriers 0.3);
 the rest is the title's (~24 ms of lists), led by its compute (10.8 ms) and
 mesh draws (8.7 ms).
 
+## What was changed (second pass, 2026-11-27)
+
+Measured the same way (`--compare --awake --loops 9` or 11, turn by turn),
+on a later session where the same unchanged frame took **56-57 ms** on the
+card instead of 33.9 (busy 52 ms instead of 29.3: every list slower; nothing
+else used the card, the budget was the same, so the times below are
+differences in that state). The replay edits that stand for the renderer's
+switches are in docs/replay.md.
+
+| switch (renderer) | replay edit | saving, ms | what |
+|---|---|---:|---|
+| `VICTORY_CLAMP_SCAN=1` | `--clamp-scan` | 0.66, 1.06 (2.39 with tests of another program on the card) | the batched clamp in one group: the table's count and job read at once, the budget's words beside them, which records fit from a prefix sum; plain reads and writes of the budget (the passes of a list are ordered by the waits before each). Before: count, then job, then records, then an atomic read and a compare and swap per group, one trip after the other. Same records, same charges (WARP tests against the passes of 64; `VICTORY_INDIRECT_REST=0` keeps those) |
+| `VICTORY_INDIRECT_BATCH_WIDE=1` | `--join-clamps` (30 of 218 passes left out) | 0.79, 0.78 | tables of 1,024 jobs from 8 host copies: 24 passes followed a full table of 256 and 7 a fifth source, with nothing of the title's between them |
+| both | `--clamp-scan --join-clamps` | 1.26; 0.90 on top of `--join-parts 1` | |
+| `VICTORY_JOIN_SEND=1` | `--join-parts 2` / `8` against `--join-parts 1` | ~0.6 / ~0.8 (idle 0.58 → 0.33 / 0.26) | parts a submission prepared together (`VICTORY_JOIN_PARTS`, 21.8 of 38 a frame in the run of 2026-11-27) in one `ExecuteCommandLists`, a list of ours with a full wait between two (`host/joints.rs`); the debug layer finds nothing new with the capture's lists so joined |
+| `VICTORY_JOIN_CLAMP_BARRIERS=1` | `--merge-clamp-barriers` (156 calls) | 0.90 (with those tests on the card), then -0.18 | the wait before a batch held with the title's barriers (`VICTORY_JOIN_BARRIERS`); not shown to save, and with precise barriers the title's waits are enhanced ones it cannot join: off, not in `-Fast` |
+| (none) | 32 loads at once in the compare | -0.19 | the compare passes do not wait on their loads' round trips: dropped |
+
+**The replay's own gaps.** Most of the 2.1 ms "between submissions" is the
+replay's: its copies of what the CPU wrote go in calls of their own, 44 more
+calls a frame. With them in the call of the submission after them
+(`--join-parts 1`, as the host's own copies are, in its lists) the card is idle
+0.55-0.58 ms between the 50 submissions, and the frame 1.3-2.4 ms shorter. So
+what joining submissions saves in game is ~12 µs a call: `VICTORY_JOIN_SEND`
+some 0.3-0.6 ms, not the 1.8 ms `--one-submit` suggested.
+
+Not changed:
+
+- **Skipping clamps of arguments nothing wrote since.** Of the 218 passes, 60
+  are a list's first, ~100 follow the title's own wait after dispatches (its
+  chains of passes that write the next pass's dispatch arguments, then wait),
+  15 come where indirect draws follow the title's indirect dispatches with no
+  wait of its own between (the host takes it that a draw waits for them), 31
+  were the wide tables' and the rest had other ends (copies, draws whose
+  shaders store to buffers). Leaving a batch open over
+  writers that do not write its sources would need every write known when the
+  list is recorded: views shaders pick from the heap (`VICTORY_PICKED_WRITES`)
+  and raw address stores are not, and a miss draws from stale (still bounded)
+  arguments.
+- **Compare passes (0.64 ms)**: they hash the ranges the submission's shaders
+  may write; fewer bytes means finer declared ranges (`draw.rs` tables, another
+  agent's work at the time).
+- **The card's sync list** (copies to copies in the card's memory before a
+  submission) is a call of its own; capture-2 has 3 a frame: ~0.04 ms.
+
 ## The hang that blocked these measurements
 
 Every replay of capture-2 lost the card while loading, before a line was
