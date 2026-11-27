@@ -209,10 +209,17 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    // A second only near the end of the budget: at 85 % (Windows takes the
+    // budget down by what other programs hold, 15.4 to 11.7 GB of a 16 GB
+    // card in one run) 11,800 textures went in 16 s where the player turned
+    // round, and 3,100 of them were made and uploaded again, a frame of 86
+    // ms on the card.
+    if used_pct >= 95 {
         HIGH_MS
-    } else if used_pct >= 75 {
+    } else if used_pct >= 88 {
         MODERATE_MS
+    } else if used_pct >= 80 {
+        NORMAL_MS
     } else if !keep {
         NORMAL_MS
     } else if used_pct >= 68 {
@@ -11489,18 +11496,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let gib = 1024 * 1024 * 1024;
         assert_eq!(keeps(Some([100, 67, 0, 0])), 600_000);
         assert_eq!(keeps(Some([100, 68, 0, 0])), 30_000);
-        assert_eq!(keeps(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(keeps(Some([100, 85, 0, 0])), 1_000);
+        assert_eq!(keeps(Some([100, 79, 0, 0])), 30_000);
+        assert_eq!(keeps(Some([100, 80, 0, 0])), 5_000);
+        assert_eq!(keeps(Some([100, 88, 0, 0])), 2_500);
+        assert_eq!(keeps(Some([100, 95, 0, 0])), 1_000);
         assert_eq!(keeps(None), 5_000);
-        // Normal (< 75%)
+        // Normal (< 88%)
         assert_eq!(vram_idle_ms(Some([10 * gib, 0, 0, 0])), 5_000);
         assert_eq!(vram_idle_ms(Some([10 * gib, 7 * gib, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([100, 74, 0, 0])), 5_000);
-        // Moderate (75%..85%)
-        assert_eq!(vram_idle_ms(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(vram_idle_ms(Some([100, 84, 0, 0])), 2_500);
-        // High (>= 85%, including over-budget)
-        assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), 1_000);
+        assert_eq!(vram_idle_ms(Some([100, 87, 0, 0])), 5_000);
+        // Moderate (88%..95%)
+        assert_eq!(vram_idle_ms(Some([100, 88, 0, 0])), 2_500);
+        assert_eq!(vram_idle_ms(Some([100, 94, 0, 0])), 2_500);
+        // High (>= 95%, including over-budget)
+        assert_eq!(vram_idle_ms(Some([100, 95, 0, 0])), 1_000);
         assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), 1_000);
         // Missing or zero budget falls back to normal
         assert_eq!(vram_idle_ms(None), 5_000);
