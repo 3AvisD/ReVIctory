@@ -9,7 +9,8 @@
 #               ports 1, 2, 6 and 7, card copies from 1 MiB, uploads on their own queue, barriers
 #               joined, helpers that spin briefly, 12 list threads, a copy at its place in a list
 #               no longer holding up a whole submission (VICTORY_PLACED_ORDER: the 17-44 ms stalls
-#               while moving), and DRED kept to the faulting address only.
+#               while moving), the render-target pool left to the GPU (VICTORY_GPU_ONLY: no guards,
+#               copies or landing for it), and DRED kept to the faulting address only.
 #               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
 #               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
 # -Cbv          also port 5 (constant buffers read in place; needs port 1, so implies it). It changes
@@ -17,10 +18,15 @@
 #               VICTORY_PORT_CBV=1 set first, or the first run makes every pipeline again.
 # -Log          also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
+# -Warm         instead of playing, make ahead the host pipelines earlier runs drew with
+#               ("victory warm --used"), with the very settings the same switches play with, so the
+#               driver's cache holds what the run will ask for. After every build, and before the
+#               first run with -Cbv (run "victory shaders" with VICTORY_PORT_CBV=1 before that).
+#               -Exe is not needed with it.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    [string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
@@ -28,8 +34,10 @@ param(
     [switch]$Fast,
     [switch]$Cbv,
     [switch]$Log,
+    [switch]$Warm,
     [hashtable]$More = @{}
 )
+if (-not $Warm -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm)."; exit 1 }
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
@@ -50,6 +58,7 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
+    $settings.VICTORY_GPU_ONLY = '1'
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
@@ -62,7 +71,7 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
-if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+if (-not $Warm -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
@@ -74,6 +83,12 @@ $discarded = $inherited | Where-Object {
 if ($discarded) {
     Write-Host "Discarded inherited values for $($discarded.Name -join ', '). Use -More to pass them explicitly."
 }
-$Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try {
+    if ($Warm) {
+        & $victory warm --used
+    } else {
+        $Exe = (Resolve-Path $Exe).Path
+        & $victory run $Exe --execute
+    }
+} finally { Pop-Location }
