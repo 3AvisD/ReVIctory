@@ -246,12 +246,10 @@ struct Aside {
     queue: ID3D12CommandQueue,
     list: ID3D12CommandList,
     fence: ID3D12Fence,
-    event: windows::Win32::Foundation::HANDLE,
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
-// SAFETY: D3D12 objects are free-threaded, the event is waited on by one
-// thread at a time (the lock).
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Aside {}
 
 /// New memory of the card is mapped into its address space when this
@@ -260,12 +258,22 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+///
+/// The lock is held only to send the copy and take its fence value; each
+/// caller then waits for its own value alone. (It was held through the wait:
+/// threads making memory at once, as the title does when it streams while
+/// the player moves, waited one after another, each for all the mappings
+/// asked for before it.) Each wait is counted by the place that asked
+/// ([`mapped_line`]).
+#[track_caller]
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
+    let caller = std::panic::Location::caller();
     let started = std::time::Instant::now();
+    let (fence, value) = {
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
@@ -305,7 +313,6 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 queue,
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
                 value: 0,
                 _keep: (allocator, [from, to]),
             });
@@ -314,24 +321,58 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        (a.fence.clone(), a.value)
+    }
+    };
+    // This caller's value, without the lock: a null event makes the call
+    // return only once the fence has it.
+    // SAFETY: a live fence (held by this clone).
+    unsafe {
+        if fence.GetCompletedValue() < value {
+            fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
         }
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
+    {
+        let mut by = MAPPED_BY.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = by.entry((caller.file(), caller.line())).or_default();
+        entry.0 += 1;
+        entry.1 += us;
+        entry.2 = entry.2.max(us);
+    }
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; by where it was asked for: {}",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
+            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            mapped_line()
         );
     }
     Ok(())
+}
+
+/// [`mapped`]'s waits by the place that asked: times, microseconds, the
+/// longest.
+static MAPPED_BY: Mutex<std::collections::BTreeMap<(&'static str, u32), (u64, u64, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The places [`mapped`] was asked from, most waited for first.
+fn mapped_line() -> String {
+    let by = MAPPED_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> = by.iter().collect();
+    all.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    all.iter()
+        .take(8)
+        .map(|((file, line), (n, us, most))| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {n} times {:.1} ms (longest {:.1})", *us as f64 / 1000.0, *most as f64 / 1000.0)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Times, microseconds and the longest of [`mapped`].
