@@ -5,6 +5,16 @@
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
+# -Fast         the renderer patches and switches measured to save time but still off by default:
+#               ports 1, 2, 6 and 7, card copies from 1 MiB, uploads on their own queue, barriers
+#               joined, helpers that spin briefly, and DRED kept to the faulting address only.
+#               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
+#               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
+# -Cbv          also port 5 (constant buffers read in place; needs port 1, so implies it). It changes
+#               every translated shader: run "victory shaders" and "victory warm --used" with
+#               VICTORY_PORT_CBV=1 set first, or the first run makes every pipeline again.
+# -Log          also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
+#               (outside the repository, as logs hold game data)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -13,6 +23,9 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [switch]$Fast,
+    [switch]$Cbv,
+    [switch]$Log,
     [hashtable]$More = @{}
 )
 $settings = @{
@@ -29,6 +42,19 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fast -or $Cbv) {
+    $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
+    $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
+    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
+    if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
+}
+if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
+if ($Log) {
+    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + '.log'
+    $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "victory-belobug\logs\$name"
+    Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

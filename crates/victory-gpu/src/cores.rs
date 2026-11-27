@@ -149,10 +149,16 @@ fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
 }
 
 /// The sets of one fast core of the last, and all the others, for
-/// [`lane_core`]; `None` with fewer than six fast cores.
-fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
+/// [`lane_core`]; `None` with fewer than six fast cores. `fast`: the sets the
+/// helpers are kept on ([`fast_of`]); the core is one of theirs, so that the
+/// submitting thread and the threads it shares work with sit on one
+/// complex. Where every core is of one class (Ryzen X3D parts) the best class
+/// is every core, and the last of them was on the complex without the stacked
+/// cache, away from all its helpers. Empty `fast`: by class alone.
+fn one_core(sets: &[(u32, u8, u8)], fast: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
     let best = sets.iter().map(|c| c.1).max()?;
-    let mut cores: Vec<u8> = sets.iter().filter(|c| c.1 == best).map(|c| c.2).collect();
+    let mut cores: Vec<u8> =
+        sets.iter().filter(|c| c.1 == best && (fast.is_empty() || fast.contains(&c.0))).map(|c| c.2).collect();
     cores.sort_unstable();
     cores.dedup();
     let core = *cores.last().filter(|_| cores.len() >= 6)?;
@@ -185,7 +191,7 @@ pub(crate) fn settle() {
     }
     let sets = cpu_sets();
     let fast = fast_of(&sets);
-    let one = one_core(&sets).filter(|_| lane_core());
+    let one = one_core(&sets, &fast).filter(|_| lane_core());
     let others: &[u32] = one.as_ref().map_or(&[], |o| &o.1);
     let null = std::ptr::null::<u32>();
     // SAFETY: our own process and the system's own set ids (none: all).
@@ -283,9 +289,10 @@ mod tests {
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
         assert_eq!(fast_by_class(&[(256, 1, 0), (257, 1, 0), (258, 0, 2)]), [256, 257]);
         assert!(fast_by_class(&[(256, 0, 0), (257, 0, 1)]).is_empty());
-        assert!(one_core(&[(256, 1, 0), (257, 1, 0), (258, 0, 2)]).is_none());
+        let three = [(256, 1, 0), (257, 1, 0), (258, 0, 2)];
+        assert!(one_core(&three, &fast_by_class(&three)).is_none());
         let eight: Vec<(u32, u8, u8)> = (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
-        let (own, others) = one_core(&eight).unwrap();
+        let (own, others) = one_core(&eight, &fast_by_class(&eight)).unwrap();
         assert_eq!((own, others.len()), (vec![14, 15], 22));
         assert!(fast_by_class(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
@@ -320,6 +327,26 @@ mod tests {
         // A larger cache of under eight sets: nothing.
         let few: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB })).collect();
         assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    #[test]
+    fn the_submitting_core_is_on_the_helpers_complex() {
+        // 9950X3D: one class, 32 sets on 16 cores; the stacked cache on the
+        // first complex. The submitting thread's core is its last core, not
+        // the processor's last (core 15, on the other complex).
+        let sets = alike(32);
+        let l3: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 16 { 96 * MB } else { 32 * MB })).collect();
+        let fast = fast_by_cache(&sets, &l3);
+        let (own, others) = one_core(&sets, &fast).unwrap();
+        assert!(own.iter().all(|id| fast.contains(id)));
+        assert_eq!((own, others.len()), (vec![270, 271], 30));
+        // The stacked cache on the second complex: its last core.
+        let flipped: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 16 { 32 * MB } else { 96 * MB })).collect();
+        let (own, _) = one_core(&sets, &fast_by_cache(&sets, &flipped)).unwrap();
+        assert_eq!(own, vec![286, 287]);
+        // Nothing fast (all alike): by class, as before.
+        let (own, _) = one_core(&sets, &[]).unwrap();
+        assert_eq!(own, vec![286, 287]);
     }
 
     #[test]

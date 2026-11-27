@@ -201,6 +201,20 @@ pub fn run(
         let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        tracing::info!(patched, of = SITES.len(), "renderer port 2: descriptor record stores of the title patched");
+        // All or nothing: a store left alone (another build) writes records
+        // no mark tells of, and only the slow check would find them. With
+        // fewer than all the port stays off (the patched stores mark nothing
+        // while no heap is adopted) and the heaps are read as without it.
+        let patched = if patched == SITES.len() {
+            patched
+        } else {
+            if patched > 0 {
+                println!("renderer port 2: off, as not every store was patched (another build of the title?)");
+                tracing::warn!(patched, of = SITES.len(), "renderer port 2: off, as not every store was patched");
+            }
+            0
+        };
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
