@@ -28,6 +28,9 @@
 #               driver's cache holds what the run will ask for. After every build, and before the
 #               first run with -Cbv (run "victory shaders" with VICTORY_PORT_CBV=1 before that).
 #               -Exe is not needed with it.
+# -WarmAll      as -Warm, for every pipeline the runs ever recorded (VICTORY_PIPELINE_BOOK=1), drawn
+#               with or not: what new areas will ask for. Long the first time (an hour or so); it
+#               goes on where it was stopped.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -41,8 +44,10 @@ param(
     [switch]$Log,
     [switch]$StreamLog,
     [switch]$Warm,
+    [switch]$WarmAll,
     [hashtable]$More = @{}
 )
+if ($WarmAll) { $Warm = $true }
 if (-not $Warm -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm)."; exit 1 }
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -98,7 +103,9 @@ if ($discarded) {
 }
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
-    if ($Warm) {
+    if ($WarmAll) {
+        & $victory warm
+    } elseif ($Warm) {
         & $victory warm --used
     } else {
         $Exe = (Resolve-Path $Exe).Path
