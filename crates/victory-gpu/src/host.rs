@@ -7160,6 +7160,35 @@ impl HostList {
                 copying.insert(key, COPY_DEST);
             }
         }
+        // Levels a host copy takes on the card from the one it replaced
+        // (`VICTORY_KEEP_LEVELS`): that one is read in the copy source state,
+        // as the twins' sources are, if nothing here writes it; the list
+        // holds it until it has run.
+        let cards: Vec<Option<crate::texture::CardCopy>> = uploads
+            .iter()
+            .map(|(upload, _)| {
+                upload.card(|old| {
+                    let key = std::ptr::from_ref(old) as usize;
+                    copying.get(&key).is_none_or(|&state| state == COPY_SOURCE)
+                })
+            })
+            .collect();
+        for card in cards.iter().flatten() {
+            let old = &card.old;
+            let key = std::sync::Arc::as_ptr(old) as usize;
+            if copying.get(&key) == Some(&COPY_SOURCE) {
+                continue;
+            }
+            let real = old.state.load(Ordering::Relaxed);
+            copying.insert(key, COPY_SOURCE);
+            if real != COPY_SOURCE {
+                to_copy.push(transition(&old.texture, host_state(real), host_state(COPY_SOURCE)));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(&old.texture, host_state(COPY_SOURCE), host_state(real)));
+                }
+            }
+            self.keep(&old.texture);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
@@ -7190,8 +7219,8 @@ impl HostList {
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
-                for (upload, _) in uploads {
-                    upload.record(self, list);
+                for ((upload, _), card) in uploads.iter().zip(&cards) {
+                    upload.record(self, list, card.as_ref());
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -9696,14 +9725,20 @@ impl Meter {
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
+                    let [kept, on_card, uploaded, not_kept] =
+                        [0, 1, 2, 3].map(|i| crate::texture::KEEP[i].load(Ordering::Relaxed));
                     tracing::info!(
                         "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
-                         levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
-                         {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
+                         levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels \
+                         (VICTORY_KEEP_LEVELS={}: {kept} first uploads took levels of the old copy on the card, {on_card} levels copied on \
+                         the card, {uploaded} levels uploaded from title memory, {not_kept} times the old copy's levels were not taken: \
+                         written since, unlike, or not known), {flipped} slots made from their new view after its upload had run \
+                         ({missed} written again first); {} uploads left \
                          out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
                          {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
                         bytes >> 20,
                         whole >> 20,
+                        u8::from(crate::texture::keep_levels()),
                         crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
                         crate::pool::texture_room() >> 20,
                         crate::resource::SWEPT_US[0].load(Ordering::Relaxed),

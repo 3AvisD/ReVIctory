@@ -89,6 +89,133 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// The levels its host copy may take from the one it replaced, on the
+    /// card ([`card_offer`], `VICTORY_KEEP_LEVELS`).
+    card: Mutex<Card>,
+    /// Made for a host copy that replaced one with fewer levels, and not
+    /// uploaded yet: its first upload is counted in [`KEEP`].
+    replacing: std::sync::atomic::AtomicBool,
+}
+
+/// Whether a host copy that replaces one with fewer levels
+/// (`crate::resource::want_level`) takes the levels both have from the old
+/// one, copied on the card, when the title has not written them since the
+/// old one was filled; only the new levels are then detiled and uploaded
+/// from title memory (`VICTORY_KEEP_LEVELS=0`: every level is, as before;
+/// A/B-able with `VICTORY_AB=<s>,VICTORY_KEEP_LEVELS`). While the player
+/// drives about 38 host copies a second are replaced, each detiled and
+/// uploaded whole again.
+pub(crate) fn keep_levels() -> bool {
+    crate::toggled!("VICTORY_KEEP_LEVELS")
+}
+
+/// Since the start, of the host copies that replaced one with fewer levels
+/// ([`keep_levels`]): first uploads that took levels from the old copy on
+/// the card; levels so copied; levels detiled and uploaded from title
+/// memory by first uploads (with or without a copy on the card); uploads
+/// that could not take the old copy's levels (written since, unlike, or not
+/// known to hold what title memory holds) and took them from title memory.
+pub(crate) static KEEP: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The levels from `from` on (the title's numbers) that a host copy may take
+/// from `old`, the one it replaced: `old` was last filled from the first
+/// `prefix` bytes of title memory, whose digest was `held`.
+pub(crate) struct Kept {
+    old: Arc<crate::resource::HostTexture>,
+    from: u32,
+    held: Digest,
+    prefix: usize,
+}
+
+/// [`Staging::card`].
+enum Card {
+    None,
+    /// Until the first detiling, which looks whether title memory still
+    /// holds what the old copy was filled from.
+    Offered(Kept),
+    /// It did: those levels were not detiled, and the upload copies them
+    /// from the old copy.
+    Kept(Kept),
+}
+
+/// What a list's prelude copies on the card for an upload
+/// ([`PreludeUpload::card`]): the levels from `from` on, from `old`, which
+/// it moves to the copy source state and holds until the list has run.
+pub(crate) struct CardCopy {
+    pub(crate) old: Arc<crate::resource::HostTexture>,
+    from: u32,
+}
+
+/// What a host copy made for `copy` (description `d`, levels from `level0`
+/// to `mips` of the title's, of which those from `first` on are read: the
+/// first `read` bytes of title memory, laid out as `layout`) may take on the
+/// card from the copy it replaced: the levels from the first one the old
+/// copy was last filled from, if it is alike in all but its levels (format,
+/// flags, one 2D layer, one sample, and those levels of the same size) and
+/// it is known what it was filled from. Anything else, a texture made level
+/// by level, an XOR layout, layers or volumes among them: `None`, and the
+/// texture is uploaded whole as before.
+#[allow(clippy::too_many_arguments)]
+fn card_offer(
+    copy: &crate::resource::HostTexture,
+    layout: &victory_formats::texture::Layout,
+    d: &D3D12_RESOURCE_DESC,
+    level0: u32,
+    mips: u32,
+    first: u32,
+    read: usize,
+    on_demand: bool,
+) -> Option<Kept> {
+    if !keep_levels() {
+        return None;
+    }
+    let old = copy.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.upgrade()?;
+    let offer = (|| {
+        const TITLE_WRITTEN_ONLY: u32 = 0x7;
+        if on_demand
+            || copy.tiled.is_some()
+            || old.tiled.is_some()
+            || copy.flags() & TITLE_WRITTEN_ONLY != 0
+            || old.flags() & TITLE_WRITTEN_ONLY != 0
+            || layout.slices != 1
+            || layout.desc.swizzle.xor()
+        {
+            return None;
+        }
+        let (from, held) = (*old.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+        // SAFETY: a live resource.
+        let od = unsafe { old.texture.GetDesc() };
+        let one = |d: &D3D12_RESOURCE_DESC| {
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+        };
+        if !one(d)
+            || !one(&od)
+            || od.Format != d.Format
+            || od.Flags != d.Flags
+            || old.base + u32::from(od.MipLevels) != mips
+            || from < old.base
+            || from < level0
+            // (The bytes read hold those the old copy was filled from.)
+            || from < first
+            || from >= mips
+        {
+            return None;
+        }
+        let side = |whole: u64, level: u32| (whole >> level).max(1);
+        let alike = (from..mips).all(|level| {
+            let (i, j) = (level - old.base, level - level0);
+            side(od.Width, i) == side(d.Width, j) && side(u64::from(od.Height), i) == side(u64::from(d.Height), j)
+        });
+        let prefix = layout.bytes_from(from) as usize;
+        (alike && prefix > 0 && prefix <= read).then_some((from, held, prefix))
+    })();
+    match offer {
+        Some((from, held, prefix)) => Some(Kept { old, from, held, prefix }),
+        None => {
+            KEEP[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -865,6 +992,12 @@ impl PreludeUpload {
         if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
             crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
+        // Every level of it is uploaded now: no later staging buffer of it
+        // takes any from the host copy it replaced (one this upload takes is
+        // held by the staging buffer until the prelude).
+        if self.staging.first == self.staging.level0 {
+            *self.copy.before.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         // Levels on demand (`crate::tiles`): after `refresh()` has detiled,
         // give the held levels their memory on the queue before the prelude
         // copies into them; otherwise record what the host copy now holds.
@@ -888,11 +1021,44 @@ impl PreludeUpload {
         Some(first_upload)
     }
 
+    /// For a list's prelude that records this upload, after
+    /// [`PreludeUpload::finish_refresh`]: the levels it copies on the card
+    /// from the host copy this one replaced ([`Card`]), if the detiling left
+    /// them to that copy and `free` says the prelude can read the old copy
+    /// (it is not itself written there). The old copy must still hold what
+    /// it held when the detiling looked: else, or if `free` says no, those
+    /// levels are detiled from title memory now and come from the staging
+    /// buffer with the others.
+    pub(crate) fn card(&self, free: impl Fn(&crate::resource::HostTexture) -> bool) -> Option<CardCopy> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let kept = {
+            let mut card = self.staging.card.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *card, Card::None) {
+                Card::Kept(kept) => kept,
+                other => {
+                    *card = other;
+                    return None;
+                }
+            }
+        };
+        let same = *kept.old.holds.lock().unwrap_or_else(|e| e.into_inner()) == Some((kept.from, kept.held));
+        if same && free(&kept.old) {
+            return Some(CardCopy { old: kept.old, from: kept.from });
+        }
+        KEEP[3].fetch_add(1, Relaxed);
+        self.staging.fill_kept(&self.copy, kept.from, kept.prefix);
+        None
+    }
+
     /// Records `CopyTextureRegion` (and any `texstore` prefill) onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
-    /// `D3D12_RESOURCE_STATE_COPY_DEST`.
-    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+    /// `D3D12_RESOURCE_STATE_COPY_DEST`; with `card` ([`PreludeUpload::card`]),
+    /// the old copy in `D3D12_RESOURCE_STATE_COPY_SOURCE`, and the list holds
+    /// it until it has run.
+    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList, card: Option<&CardCopy>) {
+        use std::sync::atomic::Ordering::Relaxed;
         let texture = &self.copy.texture;
+        let (mut on_card, mut uploaded) = (0u64, 0u64);
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
         let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -912,6 +1078,22 @@ impl PreludeUpload {
                     SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
                 },
             };
+            // (One layer: `card_offer`.)
+            let (level, _) = self.staging.part(i);
+            if let Some(card) = card.filter(|card| level >= card.from) {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above; the list holds the old copy.
+                    pResource: unsafe { std::mem::transmute_copy(&card.old.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level - card.old.base },
+                };
+                // SAFETY: an open prelude list; both textures are live, alike
+                // in format and in the size of this level (`card_offer`).
+                unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                on_card += 1;
+                continue;
+            }
+            uploaded += 1;
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
                 pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
@@ -925,6 +1107,13 @@ impl PreludeUpload {
             };
             // SAFETY: an open prelude list; both locations name live resources.
             unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if on_card > 0 {
+            KEEP[0].fetch_add(1, Relaxed);
+            KEEP[1].fetch_add(on_card, Relaxed);
+        }
+        if self.staging.replacing.swap(false, Relaxed) {
+            KEEP[2].fetch_add(uploaded, Relaxed);
         }
     }
 }
@@ -1259,6 +1448,14 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // A host copy of the later levels alone may be replaced by
+                // one with more levels, which takes the levels both have
+                // from it while title memory still holds what it was filled
+                // from: told by this digest (its `holds`, [`card_offer`]).
+                // Otherwise not taken here, as before.
+                if self.level0 > 0 && keep_levels() {
+                    last.hash = Some(digest(read));
+                }
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1513,6 +1710,9 @@ impl Staging {
         } else {
             u32::MAX
         };
+        // The levels from this one on are copied on the card from the host
+        // copy this one's replaced ([`Staging::card`]).
+        let kept = self.keep_from(tiled);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1521,8 +1721,18 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        self.detile_levels(tiled, held, 0..kept);
+    }
+
+    /// Detiles the levels `levels` of `tiled` (the title's level numbers)
+    /// into the staging buffer; of them those not in `held` (a bit a level)
+    /// are zeros.
+    fn detile_levels(&self, tiled: &[u8], held: u32, levels: std::ops::Range<u32>) {
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
+            if !levels.contains(&mip) {
+                continue;
+            }
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
@@ -1547,6 +1757,53 @@ impl Staging {
                 return;
             }
         }
+    }
+
+    /// The first level (the title's number) that a detiling of `tiled` leaves
+    /// to a copy on the card from the host copy this one's replaced
+    /// ([`Card`]): the levels from the first one the old copy was last filled
+    /// from, if what it was filled from is what `tiled` holds of them now (a
+    /// digest of those bytes alike, and nothing filled the old copy again
+    /// since it was offered). Asked at the first detiling alone: a later one
+    /// is of bytes the title wrote since, and detiles every level.
+    /// `u32::MAX`: none is left.
+    fn keep_from(&self, tiled: &[u8]) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *card, Card::None) {
+            Card::Offered(kept) => {
+                let same = tiled.len() >= kept.prefix
+                    && digest(&tiled[..kept.prefix]) == kept.held
+                    && *kept.old.holds.lock().unwrap_or_else(|e| e.into_inner()) == Some((kept.from, kept.held));
+                if same {
+                    let from = kept.from;
+                    *card = Card::Kept(kept);
+                    from
+                } else {
+                    KEEP[3].fetch_add(1, Relaxed);
+                    u32::MAX
+                }
+            }
+            Card::Kept(_) | Card::None => u32::MAX,
+        }
+    }
+
+    /// The levels from `from` on, which the first detiling left to a copy on
+    /// the card that is not made after all ([`PreludeUpload::card`]):
+    /// detiled now from the first `prefix` bytes of title memory as they are
+    /// (read through the kernel, pages not there as zeros). What the staging
+    /// buffer was filled from is forgotten, so its next refresh detiles every
+    /// level again, and its host copy is not taken to hold what title memory
+    /// holds until an upload after that.
+    fn fill_kept(&self, copy: &crate::resource::HostTexture, from: u32, prefix: usize) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        with_read(prefix, |read| {
+            crate::host::read_there(self.memory, read);
+            self.detile_levels(read, u32::MAX, from..u32::MAX);
+        });
+        *last = Last::default();
+        drop(last);
+        *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1919,6 +2176,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    let replacing = copy.before.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let card = match card_offer(copy, &layout, &d, level0, mips, first, read, on_demand) {
+        Some(offer) => Card::Offered(offer),
+        None => Card::None,
+    };
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
@@ -1948,6 +2210,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        card: Mutex::new(card),
+        replacing: std::sync::atomic::AtomicBool::new(replacing),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2370,6 +2634,191 @@ mod allocation_costs {
             };
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
+        }
+    }
+}
+
+/// `VICTORY_KEEP_LEVELS`: a host copy that replaces one with fewer levels
+/// takes the levels both have from it on the card while title memory still
+/// holds what the old one was filled from, and from title memory once the
+/// title wrote them.
+#[cfg(test)]
+mod keep_levels_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Whether subresource `sub` of `texture` is, as the card has it, title
+    /// level `level` of `tiled` detiled by `layout`.
+    fn same_level(
+        host: &crate::host::Host,
+        texture: &ID3D12Resource,
+        sub: u32,
+        layout: &victory_formats::texture::Layout,
+        tiled: &[u8],
+        level: u32,
+    ) -> bool {
+        // SAFETY: a live texture.
+        let d = unsafe { texture.GetDesc() };
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+        // SAFETY: outputs for one subresource.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,
+                sub,
+                1,
+                0,
+                Some(&mut footprint),
+                Some(&mut rows),
+                Some(&mut row_bytes),
+                Some(&mut total),
+            );
+        }
+        let pitch = footprint.Footprint.RowPitch as usize;
+        let mut expected = vec![0u8; pitch * rows as usize];
+        layout.detile(tiled, level, 0, &mut expected, pitch, pitch * rows as usize).unwrap();
+        let back = host.read_back_buffer(total).unwrap();
+        let list = host.new_list().unwrap();
+        list.close();
+        list.reset();
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(&back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        // SAFETY: an open list, live resources; the mapping spans the buffer.
+        unsafe {
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.close();
+            host.execute(&[&list]);
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let seen = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+            let row = row_bytes as usize;
+            let same = (0..rows as usize)
+                .all(|r| seen[r * pitch..r * pitch + row] == expected[r * pitch..r * pitch + row]);
+            back.Unmap(0, None);
+            same
+        }
+    }
+
+    /// One list that uploads the levels of `texture` from `first` on.
+    fn upload_levels(host: &crate::host::Host, texture: This, first: u32) {
+        let list = host.new_list().unwrap();
+        list.close();
+        list.reset();
+        upload_from(&list, texture, first);
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// A placed 256x256 BC7 texture of nine levels in memory of our own
+    /// (filled after `seed`), its host copy made from level 2 and uploaded:
+    /// the memory, its bytes, the texture, its layout and that copy.
+    fn texture_from_level_2(
+        host: &crate::host::Host,
+        seed: usize,
+    ) -> (*mut u8, usize, This, victory_formats::texture::Layout, Arc<crate::resource::HostTexture>) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 13 + i / 509 + seed) as u8)) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        let layout = crate::resource::texture_memory(texture)
+            .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
+            .unwrap();
+        crate::resource::want_level(texture, 2);
+        let old = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(old.base, 2);
+        upload_levels(host, texture, 2);
+        assert!(old.holds.lock().unwrap().is_some(), "the old copy knows what it was filled from");
+        (at, whole, texture, layout, old)
+    }
+
+    #[test]
+    fn a_replacing_copy_takes_the_levels_unwritten_since_on_the_card() {
+        let Some(host) = crate::host::host() else { return };
+        if !crate::resource::held_only() || !keep_levels() {
+            return;
+        }
+        for written in [false, true] {
+            let (at, whole, texture, layout, old) = texture_from_level_2(host, usize::from(written) * 7 + 3);
+            if written {
+                // The title writes a level the old copy has (the smallest
+                // ones lie first).
+                // SAFETY: as above.
+                unsafe { at.write(at.read() ^ 0x5a) };
+            }
+            crate::resource::want_level(texture, 0);
+            let new = crate::resource::host_copy(texture).unwrap();
+            assert_eq!(new.base, 0);
+            assert!(new.serial != old.serial);
+            let [kept, on_card, _, not_kept] = [0, 1, 2, 3].map(|i| KEEP[i].load(Relaxed));
+            upload_levels(host, texture, 0);
+            let [kept_now, on_card_now, _, not_kept_now] = [0, 1, 2, 3].map(|i| KEEP[i].load(Relaxed));
+            if written {
+                assert!(not_kept_now > not_kept, "levels written since are not taken");
+            } else {
+                assert!(kept_now > kept && on_card_now >= on_card + 7, "levels 2 to 8 taken on the card");
+            }
+            // SAFETY: the memory above.
+            let tiled = unsafe { std::slice::from_raw_parts(at, whole) };
+            for level in [0, 1, 2, 5, 8] {
+                assert!(
+                    same_level(host, &new.texture, level, &layout, tiled, level),
+                    "level {level} (written: {written})"
+                );
+            }
+        }
+    }
+
+    /// A copy on the card the prelude cannot make after the detiling left
+    /// levels to it: they are detiled into the staging buffer then, the next
+    /// refresh detiles every level again, and the new copy is not taken to
+    /// hold what title memory holds.
+    #[test]
+    fn levels_left_to_a_copy_not_made_are_detiled_after_all() {
+        let Some(host) = crate::host::host() else { return };
+        if !crate::resource::held_only() || !keep_levels() {
+            return;
+        }
+        let (at, whole, texture, layout, _old) = texture_from_level_2(host, 11);
+        crate::resource::want_level(texture, 0);
+        let new = crate::resource::host_copy(texture).unwrap();
+        let staging = staging(texture, &new, 0).unwrap();
+        assert!(matches!(*staging.card.lock().unwrap(), Card::Offered(_)));
+        staging.refresh();
+        assert!(matches!(*staging.card.lock().unwrap(), Card::Kept(_)));
+        let upload = PreludeUpload { staging: staging.clone(), copy: new.clone(), resource: texture as usize, on_demand: None };
+        assert!(upload.finish_refresh().is_some());
+        assert!(upload.card(|_| false).is_none());
+        assert!(new.holds.lock().unwrap().is_none());
+        assert!(staging.last.lock().unwrap().hash.is_none(), "detiled whole at the next refresh");
+        // SAFETY: the memory above.
+        let tiled = unsafe { std::slice::from_raw_parts(at.cast_const(), whole) };
+        for (i, (footprint, &rows)) in staging.footprints.iter().zip(&staging.rows).enumerate() {
+            let (level, _) = staging.part(i);
+            let pitch = footprint.Footprint.RowPitch as usize;
+            let len = pitch * rows as usize;
+            let mut expected = vec![0u8; len];
+            layout.detile(tiled, level, 0, &mut expected, pitch, len).unwrap();
+            // SAFETY: the subresource's part of the mapped staging buffer.
+            let staged =
+                unsafe { std::slice::from_raw_parts(staging.data.add(footprint.Offset as usize).cast_const(), len) };
+            // (BC7: 16 bytes a block of 4x4.)
+            let row = footprint.Footprint.Width.div_ceil(4) as usize * 16;
+            let same = (0..rows as usize).all(|r| staged[r * pitch..r * pitch + row] == expected[r * pitch..r * pitch + row]);
+            assert!(same, "level {level}");
         }
     }
 }

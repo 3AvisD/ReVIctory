@@ -1190,6 +1190,11 @@ pub(crate) struct HostTexture {
     /// many levels the copy put in (its views show them).
     pub(crate) prefill: std::sync::Mutex<Option<(u32, std::sync::Arc<Vec<u8>>)>>,
     pub(crate) prefilled: std::sync::atomic::AtomicU32,
+    /// The host copy with fewer levels this one was made in place of, while
+    /// that one is alive and this one is not uploaded whole: the levels both
+    /// have and the title has not written since are copied from it on the
+    /// card (`VICTORY_KEEP_LEVELS`, `crate::texture` `card_offer`).
+    pub(crate) before: std::sync::Mutex<Option<std::sync::Weak<HostTexture>>>,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1237,6 +1242,10 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// That one, for the next host copy to take the levels both have from
+    /// on the card (`crate::texture` `card_offer`); not held: it goes as
+    /// any copy replaced does.
+    replaced: std::sync::Mutex<Option<std::sync::Weak<HostTexture>>>,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1451,6 +1460,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        *r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(&old.0));
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1710,7 +1720,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        let grown = r.host.grown.swap(false, Relaxed);
+        host.grown.store(grown, Relaxed);
+        // (Taken either way: a copy made after one let go as idle has none.)
+        let replaced = r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if grown {
+            *host.before.get_mut().unwrap_or_else(|e| e.into_inner()) = replaced;
+        }
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
@@ -2399,6 +2415,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
+            before: Default::default(),
             flags,
         }
     }
@@ -2426,6 +2443,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
+            before: Default::default(),
             flags,
         }
     }
@@ -2796,6 +2814,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            replaced: std::sync::Mutex::new(None),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
