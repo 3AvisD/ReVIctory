@@ -5979,7 +5979,12 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            #[cfg(feature = "diagnostics")]
+            let preluding = std::time::Instant::now();
+            let prelude = list.prelude(&uploads);
+            #[cfg(feature = "diagnostics")]
+            SPLIT[17].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some(prelude) = prelude {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -7778,7 +7783,15 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
+        // ([`SPLIT`] 19-21: the going through the steps, what is timed
+        // apart from it, how many.)
+        #[cfg(feature = "diagnostics")]
+        let (walk, mut heavy, mut walked) = (std::time::Instant::now(), std::time::Duration::ZERO, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            {
+                walked += 1;
+            }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -7857,6 +7870,8 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
+                    #[cfg(feature = "diagnostics")]
+                    let arm = std::time::Instant::now();
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
@@ -7880,10 +7895,13 @@ impl HostList {
                     {
                         add(C::Runs, 1);
                         add(C::RunUs, started.elapsed().as_micros() as u64);
+                        heavy += arm.elapsed();
                     }
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    #[cfg(feature = "diagnostics")]
+                    let arm = std::time::Instant::now();
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -7897,6 +7915,7 @@ impl HostList {
                     {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                        heavy += arm.elapsed();
                     }
                     continue;
                 }
@@ -7920,7 +7939,13 @@ impl HostList {
             add(C::Refreshes, refreshes);
             add(C::RefreshBytes, refreshed);
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
+            let own = walk.elapsed().saturating_sub(us).saturating_sub(heavy);
+            SPLIT[19].fetch_add(own.as_nanos() as u64, Ordering::Relaxed);
+            SPLIT[20].fetch_add(heavy.as_nanos() as u64, Ordering::Relaxed);
+            SPLIT[21].fetch_add(walked, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        let finishing = std::time::Instant::now();
         // Finish refreshing any textures not already refreshed in `refresh_front`
         // (or invalidated by a title write), then claim the ones whose staging
         // buffer changed so `self.prelude` uploads them on this exact submission.
@@ -7931,6 +7956,8 @@ impl HostList {
                 uploads.push((upload, first_upload));
             }
         }
+        #[cfg(feature = "diagnostics")]
+        SPLIT[18].fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
         uploads
     }
 }
@@ -7982,8 +8009,17 @@ impl std::hash::Hasher for AddressHash {
 /// the submission lock, the steps done on the card planned ([`card_steps`]),
 /// the flights waited for, the heaps' records and what is swept; and, at the
 /// end, the wait for the heaps' records.
+///
+/// Then what of the lists' steps the parts above leave unnamed (some 5 ms a
+/// frame of 14-18 in runs of 2026-11-27): the planning of the refreshes in
+/// front of the steps, before their threads are woken; the lists' preludes
+/// made; the end of each list's steps (its textures brought up to date and
+/// taken for its upload); the going through the steps itself, without the
+/// steps timed on their own (the copies and fills, our own steps, those
+/// before shader writes); those two kinds of steps, with what they flush;
+/// and how many steps were gone through (a count).
 #[cfg(feature = "diagnostics")]
-static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
@@ -8052,6 +8088,19 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
         send_stage::split_text(frames),
+    );
+    tracing::info!(
+        "of the lists' steps per frame, the submitting thread: {:.2} ms planning the refreshes in front (before their threads), \
+         {:.2} going through {:.0} steps (noting refreshes, fills and textures; {:.0} ns a step), {:.2} our own steps and those before \
+         shader writes (with the refreshes they flush), {:.2} the lists' textures brought up to date and taken for their uploads, \
+         {:.2} the lists' preludes made",
+        ms[16],
+        ms[19],
+        ms[21] * 1e6,
+        ms[19] * 1e6 / (ms[21] * 1e6).max(1.0),
+        ms[20],
+        ms[18],
+        ms[17],
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -8633,6 +8682,10 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let planned = || SPLIT[16].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
         // Renderer port #6: each list's part made on the threads beside, and
@@ -8671,6 +8724,8 @@ impl Batch {
                 }
             }
             let spans = join_fronts(&fronts, parts);
+            #[cfg(feature = "diagnostics")]
+            planned();
             self.refresh_spans(spans, due, planning);
             return;
         }
@@ -8706,6 +8761,8 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        planned();
         self.refresh_spans(spans, due, planning);
     }
 
@@ -8781,6 +8838,8 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        #[cfg(feature = "diagnostics")]
+        let planning = std::time::Instant::now();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -8805,6 +8864,8 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        #[cfg(feature = "diagnostics")]
+        SPLIT[16].fetch_add(planning.elapsed().as_nanos() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
