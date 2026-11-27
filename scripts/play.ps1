@@ -18,7 +18,11 @@
 #               shaders write through views they pick from the heap brought back to title memory
 #               (VICTORY_PICKED_WRITES=2: the two smoothest runs of 2026-11-27, 34 ms busy median),
 #               and the title's barrier groups as precise barriers (VICTORY_PRECISE_BARRIERS=1:
-#               ~120 full GPU drains a frame instead of ~750; -More @{VICTORY_PRECISE_BARRIERS='0'}).
+#               ~120 full GPU drains a frame instead of ~750; -More @{VICTORY_PRECISE_BARRIERS='0'}),
+#               and the title's constant buffers patched onto 256 bytes with a ring twice as big
+#               (VICTORY_TITLE_CBV_ALIGN=256, VICTORY_TITLE_RING_PAGES=64: tables with constant
+#               buffers keep the title's slots, read in place; it ended the props popping in and
+#               out, 2026-11-27).
 #               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
 #               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
 # -Cbv          -Fast and port 5 as well (constant buffers read in place, and the tables that hold
@@ -98,6 +102,7 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
     $settings.VICTORY_PRECISE_BARRIERS = '1'
+    $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }

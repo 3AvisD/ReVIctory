@@ -3878,7 +3878,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                made_view(key, &view, self.at(index), self.twin(index))
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -7448,4 +7448,123 @@ mod template_tests {
             assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
         }
     }
+}
+
+/// Buffer views a thread made for title slots, by their record (`key`: the
+/// entry and its generation), in a heap the card does not see, with the host
+/// copy's counts they were made at (`crate::shadow::copies_stamp`)
+/// (`VICTORY_MIRROR_CACHE`, on; `0`: made every time). A draw's table lies in
+/// new title slots each draw (the title's ring of tables), with the same
+/// records as the draw before: each buffer view was found, checked and made
+/// again (`make_twinned`, a seventh of the translating threads' time in a
+/// profile with tables kept at the title's slots). Copied from here while
+/// the record still names that view and no copy in its memory changed.
+struct MirrorCache {
+    heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    /// Record → (place, whether a twin was made, the stamp, what it keeps).
+    made: std::collections::HashMap<u64, (u32, bool, (u64, u64), Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl MirrorCache {
+    const SLOTS: u32 = 8192;
+
+    fn new() -> Option<Self> {
+        let host = host()?;
+        // SAFETY: plain object creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(MirrorCache { heap, start, step, made: Default::default() })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let _ = &self.heap;
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+}
+
+thread_local! {
+    static MIRROR_CACHE: std::cell::RefCell<Option<MirrorCache>> = const { std::cell::RefCell::new(None) };
+}
+
+fn mirror_cache_on() -> bool {
+    crate::toggled!("VICTORY_MIRROR_CACHE")
+}
+
+/// [`make_twinned`] for a title slot made from record `key`, from this
+/// thread's [`MirrorCache`] when it holds the view made at the same counts.
+fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<Kept> {
+    if !mirror_cache_on() || !view.is_buffer() || matches!(view, View::Constant(..) | View::Placed(..)) {
+        return make_twinned(view, at, twin);
+    }
+    let Some((address, len)) = buffer_range(view) else {
+        return make_twinned(view, at, twin);
+    };
+    let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
+        return make_twinned(view, at, twin);
+    };
+    let Some(host) = host() else { return None };
+    let copy = |from: D3D12_CPU_DESCRIPTOR_HANDLE, to: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        // SAFETY: a slot of a heap the card does not see, and one of ours.
+        unsafe { host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    };
+    MIRROR_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_none() {
+            *cache = MirrorCache::new();
+        }
+        let Some(cache) = cache.as_mut() else {
+            return make_twinned(view, at, twin);
+        };
+        if let Some((place, twinned, made_at, kept)) = cache.made.get(&key)
+            && *made_at == stamp
+        {
+            copy(cache.slot(*place), at);
+            if let Some(twin) = twin {
+                if *twinned {
+                    copy(cache.slot(*place + 1), twin);
+                } else {
+                    null_buffer_view(twin);
+                }
+            }
+            MIRROR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(kept.clone());
+        }
+        // Full: begun anew (what it kept goes with it).
+        if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS {
+            cache.made.clear();
+        }
+        let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
+        let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
+        let twinned = twinned(view);
+        copy(cache.slot(place), at);
+        if let Some(twin) = twin {
+            if twinned {
+                copy(cache.slot(place + 1), twin);
+            } else {
+                null_buffer_view(twin);
+            }
+        }
+        cache.made.insert(key, (place, twinned, stamp, kept.clone()));
+        Some(kept)
+    })
+}
+
+/// Title slots made from [`MirrorCache`] since the last line.
+static MIRROR_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`MIRROR_HITS`].
+pub(crate) fn mirror_hits() -> u64 {
+    MIRROR_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }

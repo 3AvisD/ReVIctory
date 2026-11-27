@@ -5426,14 +5426,21 @@ pub(crate) fn memo_line(frames: f64) -> String {
         .collect();
     let tables = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     format!(
-        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0}, with constant buffers kept direct at the title's slots {:.0} ({}) (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
+        "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0}, title slots copied from the mirror cache {:.0} (VICTORY_MIRROR_CACHE), with constant buffers kept direct at the title's slots {:.0} ({}) (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
         parts.join(", "),
         if memo_on() { "" } else { " (off: all done again)" },
         tables[0] as f64 / frames,
         tables[1] as f64 / frames,
         tables[2] as f64 / frames,
+        crate::descriptor::host::mirror_hits() as f64 / frames,
         tables[3] as f64 / frames,
-        if crate::port_cbv::tables_on() { "renderer port 5" } else { "off: VICTORY_PORT_CBV=1 -Cbv" },
+        if crate::port_cbv::tables_on() {
+            "renderer port 5"
+        } else if cbv_direct() {
+            "in place on 256 bytes, VICTORY_CBV_DIRECT"
+        } else {
+            "off"
+        },
         TEMPLATE_WHY.iter().map(|w| format!("{:.0}", w.swap(0, Ordering::Relaxed) as f64 / frames)).collect::<Vec<_>>().join("/"),
         crate::descriptor::host::views_full(),
         if crate::descriptor::host::table_templates() { "on" } else { "off" },

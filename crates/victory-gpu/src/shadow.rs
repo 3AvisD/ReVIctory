@@ -6134,3 +6134,10 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+/// The counts a copy found for `[address, address + len)` is valid at
+/// ([`stamp`]): while they stay the same, a lookup there finds the same copy.
+/// `None`: too wide to tell.
+pub(crate) fn copies_stamp(address: u64, len: u64) -> Option<(u64, u64)> {
+    stamp(address, len)
+}
