@@ -481,11 +481,16 @@ impl State {
     /// made null, and what they showed is let go once the submissions
     /// running now have finished (`crate::descriptor::host::Held`).
     fn let_go_held(&mut self) {
+        let started = std::time::Instant::now();
+        let had = !self.nulled.is_empty() || !self.held.is_empty();
         for (heap, first, n) in self.nulled.drain(..) {
             crate::descriptor::null_dynamic(heap, first, n);
         }
         if !self.held.is_empty() {
             crate::host::retire(std::mem::take(&mut self.held));
+        }
+        if had {
+            LET_GO_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let [made, again] = std::mem::take(&mut self.table_counts);
         if made + again > 0 {
@@ -498,6 +503,10 @@ impl State {
 /// Tables made afresh, and found made already in their list, since the last
 /// line ([`State::let_go_held`], [`memo_line`]).
 static TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Microseconds spent making lists' slots null and letting go of what they
+/// held, since the last line ([`State::let_go_held`]).
+static LET_GO_MICROS: AtomicU64 = AtomicU64::new(0);
 
 impl State {
     /// The list's submission has run (submissions are waited for): the
@@ -4827,12 +4836,13 @@ pub(crate) fn memo_line(frames: f64) -> String {
         .collect();
     let tables = [TABLE_COUNTS[0].swap(0, Ordering::Relaxed), TABLE_COUNTS[1].swap(0, Ordering::Relaxed)];
     format!(
-        "{}{}; tables made afresh {:.0}, found made in their list {:.0} (lists holding what they show, VICTORY_LIST_HOLDS: {})",
+        "{}{}; tables made afresh {:.0}, found made in their list {:.0} (lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
         parts.join(", "),
         if memo_on() { "" } else { " (off: all done again)" },
         tables[0] as f64 / frames,
         tables[1] as f64 / frames,
-        if crate::descriptor::host::list_holds() { "on" } else { "off" }
+        if crate::descriptor::host::list_holds() { "on" } else { "off" },
+        LET_GO_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
     )
 }
 
