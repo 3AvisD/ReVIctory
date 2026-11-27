@@ -1214,18 +1214,6 @@ impl Views {
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
-
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1248,6 +1236,9 @@ impl Views {
                         self.list.len() as u32 - 1
                     }
                 };
+                // Only now, with the view in place, may readers without the
+                // lock take (i, generation) for it ([`view_at`]).
+                publish_generation(i, self.list[i as usize].1);
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
@@ -1484,6 +1475,9 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        // Kept views of it stop being taken ([`view_at`]); the entry is
+        // published again when it holds a view once more.
+        publish_generation(i, 0);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1492,17 +1486,160 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
+///
+/// Every slot a draw reads is looked up here, several times a draw, by all
+/// the list threads at once: even shared, [`VIEWS`]'s lock is a line every
+/// reader writes. So each thread keeps the views it looked up ([`KEPT`]) and
+/// takes one again while its entry's generation, readable without the lock
+/// ([`GENERATIONS_SEEN`]), is still the record's: an entry's view changes only
+/// with its generation (released: [`forget`]; then given again: `entry`), and
+/// generations only grow, so that is the very test the lock's reading makes.
+/// The shapes of placed views never change once made: kept without a test.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let key = u64::from(i) << 32 | u64::from(generation);
+            let current = || generation_of(i) == Some(generation);
+            if let Some(view) = kept_view(key, current) {
+                return Some(view);
+            }
+            let view = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())?
+            };
+            keep_view(key, &view);
+            Some(view)
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            let n = shape_number(i, generation);
+            let shape = match kept_shape(n) {
+                Some(shape) => shape,
+                None => {
+                    let shape = *views_read().shapes.get(n)?;
+                    keep_shape(n, shape);
+                    shape
+                }
+            };
+            Some(placed_view(i, generation, shape))
+        }
         _ => None,
     }
+}
+
+/// The number of the shape a placed view's record words name.
+fn shape_number(i: u32, generation: u32) -> usize {
+    (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize
+}
+
+/// The placed view of `shape` at the address the record words hold.
+fn placed_view(i: u32, generation: u32, (unordered, resource, rest): Shape) -> View {
+    let address = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// Entries of [`Views`] whose generation [`view_at`] can read without the
+/// lock: chunks of [`GENERATION_CHUNK`], made when first needed (under the
+/// write lock) and never freed. 0: the entry holds no view (released) or
+/// was never published. Entries beyond these are always looked up under the
+/// lock.
+static GENERATIONS_SEEN: [std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU32>; GENERATION_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; GENERATION_CHUNKS];
+const GENERATION_CHUNK: usize = 4096;
+const GENERATION_CHUNKS: usize = 4096;
+
+/// Entry `i`'s generation as last published, if it has a cell.
+fn generation_of(i: u32) -> Option<u32> {
+    use std::sync::atomic::Ordering::Acquire;
+    let chunk = GENERATIONS_SEEN.get(i as usize / GENERATION_CHUNK)?.load(Acquire);
+    // SAFETY: a published chunk of GENERATION_CHUNK cells, never freed.
+    (!chunk.is_null()).then(|| unsafe { &*chunk.add(i as usize % GENERATION_CHUNK) }.load(Acquire))
+}
+
+/// Entry `i` now holds its view at `generation` (0: none). Only under
+/// [`VIEWS`]'s write lock, which also keeps chunks from being made twice.
+fn publish_generation(i: u32, generation: u32) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(slot) = GENERATIONS_SEEN.get(i as usize / GENERATION_CHUNK) else {
+        return;
+    };
+    let mut chunk = slot.load(Acquire);
+    if chunk.is_null() {
+        if generation == 0 {
+            return;
+        }
+        let cells: Box<[std::sync::atomic::AtomicU32]> =
+            (0..GENERATION_CHUNK).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        chunk = Box::leak(cells).as_mut_ptr();
+        slot.store(chunk, Release);
+    }
+    // SAFETY: as in `generation_of`.
+    unsafe { &*chunk.add(i as usize % GENERATION_CHUNK) }.store(generation, Release);
+}
+
+/// Views a thread looked up, by record words, a slot for each hash of them
+/// (one replaces another of the same hash).
+const KEPT_VIEWS: usize = 1024;
+/// Shapes of placed views a thread looked up, by number, likewise.
+const KEPT_SHAPES: usize = 256;
+
+thread_local! {
+    static KEPT: std::cell::RefCell<(Vec<Option<(u64, View)>>, Vec<Option<(usize, Shape)>>)> =
+        std::cell::RefCell::new((vec![None; KEPT_VIEWS], vec![None; KEPT_SHAPES]));
+}
+
+fn kept_slot(key: u64, slots: usize) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize % slots
+}
+
+/// The view this thread kept under `key`, if `current` (asked first) says
+/// its entry still has the record's generation.
+fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
+    if !current() {
+        return None;
+    }
+    KEPT.try_with(|kept| {
+        let kept = kept.try_borrow().ok()?;
+        match &kept.0[kept_slot(key, KEPT_VIEWS)] {
+            Some((k, view)) if *k == key => Some(view.clone()),
+            _ => None,
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+fn keep_view(key: u64, view: &View) {
+    let _ = KEPT.try_with(|kept| {
+        if let Ok(mut kept) = kept.try_borrow_mut() {
+            kept.0[kept_slot(key, KEPT_VIEWS)] = Some((key, view.clone()));
+        }
+    });
+}
+
+fn kept_shape(n: usize) -> Option<Shape> {
+    KEPT.try_with(|kept| {
+        let kept = kept.try_borrow().ok()?;
+        match kept.1[kept_slot(n as u64, KEPT_SHAPES)] {
+            Some((k, shape)) if k == n => Some(shape),
+            _ => None,
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+fn keep_shape(n: usize, shape: Shape) {
+    let _ = KEPT.try_with(|kept| {
+        if let Ok(mut kept) = kept.try_borrow_mut() {
+            kept.1[kept_slot(n as u64, KEPT_SHAPES)] = Some((n, shape));
+        }
+    });
 }
 
 /// The words of the record at `handle`, if they are a view's.
@@ -2040,6 +2177,42 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    /// Views this thread keeps ([`view_at`]) go stale with their entry: a
+    /// view looked up many times, its resource released and its entry given
+    /// to a view of another resource, is never seen through the old record,
+    /// here or on another thread, and the new record gives the new view.
+    #[test]
+    fn kept_views_die_with_their_entry() {
+        let null = std::ptr::null();
+        let slots = [0u64; 3 * 4];
+        let (a, b, c) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32, slots.as_ptr() as u64 + 64);
+        let first = 0x7778_0000usize as This;
+        create_srv(null, first, std::ptr::null(), a);
+        for _ in 0..3 {
+            assert_eq!(view(a), Some(View::Shader(0x7778_0000, None)));
+        }
+        // SAFETY: the slots are in `slots`.
+        let old = unsafe { *(a as *const [u32; 3]) };
+        forget(0x7778_0000);
+        assert_eq!(view(a), None, "stale after release, though kept");
+        // The freed entry (or another) for a view of another resource.
+        let second = 0x7779_0000usize as This;
+        create_srv(null, second, std::ptr::null(), b);
+        assert_eq!(view(b), Some(View::Shader(0x7779_0000, None)));
+        assert_eq!(view(a), None, "the old record names nothing, whatever its entry holds now");
+        let (a2, b2) = (a, b);
+        std::thread::spawn(move || {
+            assert_eq!(view(a2), None);
+            assert_eq!(view(b2), Some(View::Shader(0x7779_0000, None)));
+        })
+        .join()
+        .unwrap();
+        // The old words written into another slot still name nothing.
+        // SAFETY: as above.
+        unsafe { (c as *mut [u32; 3]).write(old) };
+        assert_eq!(view(c), None);
     }
 
     /// The title places its shader-visible heap in its own memory
