@@ -3863,7 +3863,7 @@ impl State {
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
-            if holds {
+            if holds && crate::descriptor::host::null_released() {
                 self.nulled.push((std::ptr::from_ref(heap) as usize, first, n));
             }
             // The title's own slots of this table: what the draw reads of

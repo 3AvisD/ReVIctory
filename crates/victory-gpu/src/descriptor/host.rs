@@ -2963,14 +2963,28 @@ impl HostHeap {
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                let mut at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
                 if matches!(view, View::Constant(..)) {
                     return None;
                 }
                 if at >= ListViews::SLOTS {
                     VIEWS_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return None;
+                    // Full: begun anew, with the list holding what the old
+                    // ones showed (`VICTORY_VIEWS_RESTART`, on; `0`: every
+                    // later view of the recording made slot by slot, and
+                    // its tables without templates). Kept per recording,
+                    // the busiest recordings ran out a few thousand views
+                    // a second.
+                    if held.is_none() || !crate::toggled!("VICTORY_VIEWS_RESTART") {
+                        return None;
+                    }
+                    let made = std::mem::take(&mut views.made);
+                    let templates = std::mem::take(&mut views.templates);
+                    views.seen.clear();
+                    views.area_used = 0;
+                    crate::host::later(move || drop((made, templates)));
+                    at = 0;
                 }
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
@@ -6408,6 +6422,17 @@ mod tests {
 /// (A slot made so keeps whatever it kept before until made otherwise.)
 pub(crate) type Held = std::collections::HashMap<usize, ID3D12Resource, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
+/// Whether a list's dynamic slots are made null views before they are
+/// given back (`VICTORY_NULL_RELEASED`, off; `1`: on). Each list's ranges
+/// were copied over with nulls on the thread that lands flights: a fifth of
+/// its time in a profile while driving, the title's fences waiting behind
+/// it. Without it a slot given back keeps showing a view of what its list
+/// held until another list takes it; no list that ran reads it again (the
+/// held resources go once the submissions running have finished).
+pub(crate) fn null_released() -> bool {
+    std::env::var_os("VICTORY_NULL_RELEASED").is_some_and(|v| v == "1")
+}
+
 /// Whether lists hold what their tables show ([`Held`]).
 pub(crate) fn list_holds() -> bool {
     crate::toggled!("VICTORY_LIST_HOLDS")
@@ -6898,11 +6923,18 @@ pub(crate) fn list_views_done(recording: u64) {
     let mut guard = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     let parked = guard.get_or_insert_with(Parked::default);
     match parked.by_recording.remove(&recording) {
+        // Emptied on a thread of its own (`crate::host::later`): letting
+        // go of a list's views took a tenth of the landing thread.
         Some(mut views) => {
-            views.clear();
-            if parked.pool.len() < 64 {
-                parked.pool.push(views);
-            }
+            drop(guard);
+            crate::host::later(move || {
+                views.clear();
+                let mut guard = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+                let parked = guard.get_or_insert_with(Parked::default);
+                if parked.pool.len() < 64 {
+                    parked.pool.push(views);
+                }
+            });
         }
         // (Held by a thread now, or never made.)
         None => {

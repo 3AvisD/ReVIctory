@@ -695,7 +695,41 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        // (Thousands of references let go a frame: not on the thread that
+        // lands flights, which the title's fences wait for.)
+        later(move || drop(done));
+    }
+}
+
+/// Runs `job` on a thread of its own, in order (`VICTORY_LATER`, on; `0`: at
+/// once on the calling thread): what is let go after a landing (references,
+/// a list's views) took a third of the landing thread's time in a profile
+/// while driving, and the title's fences wait for that thread.
+pub(crate) fn later(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    if !crate::toggled!("VICTORY_LATER") {
+        return job();
+    }
+    let sender = QUEUE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-later".into())
+            .spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match sender {
+        Some(sender) => {
+            if let Err(e) = sender.send(Box::new(job)) {
+                (e.0)();
+            }
+        }
+        None => job(),
     }
 }
 
