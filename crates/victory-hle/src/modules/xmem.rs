@@ -744,6 +744,8 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    // Not under a page-mapping copy still to be done ([`map_aliases_later`]).
+    wait_aliases();
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
@@ -1216,6 +1218,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // After the page-mapping copies asked before ([`map_aliases_later`]; the
+    // title does not map this way while it streams).
+    wait_aliases();
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1381,6 +1386,155 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// Whether the GPU's page-mapping copies (`CopyPageMappingsBatchX`) are
+/// done by a thread of ours after the call returns ([`map_aliases_later`];
+/// `VICTORY_ASYNC_ALIAS=1`; off: in the call, as before).
+///
+/// The title's render thread pumps its texture streaming at the end of each
+/// frame (image +0x11fd60 calls +0x4fd22d0) and maps the batch's pages in its
+/// tiled heap this way, a queue's call that costs nothing on the console. Here
+/// each call took about 2 ms (the address-space lock our guards' protection
+/// changes take too): 0.7 s of every second of play on average, up to 2 s,
+/// and the frame waited for it. What reads those addresses is ours: texture
+/// uploads, after the title has seen the batch done; the batch's status entry
+/// is written only once the mappings asked before it are done
+/// (`dstorage`'s `flush`, [`aliases_done`]).
+pub fn async_aliases() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ASYNC_ALIAS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Page-mapping copies to do, in order: the number of each and its pages,
+/// their sources looked up when the title asked ([`map_aliases_later`]).
+static ALIASES: (Mutex<std::collections::VecDeque<(u64, Vec<Op>)>>, std::sync::Condvar) =
+    (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
+/// The number of the last page-mapping copy asked for, and of the last done.
+static ALIASES_ASKED: AtomicU64 = AtomicU64::new(0);
+static ALIASES_DONE: AtomicU64 = AtomicU64::new(0);
+/// Woken when one is done ([`wait_aliases`]).
+static ALIASES_MOVED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+/// The number of the last page-mapping copy asked for: done once
+/// [`aliases_done`] reaches it.
+pub(crate) fn aliases_asked() -> u64 {
+    ALIASES_ASKED.load(Ordering::Acquire)
+}
+
+/// The number of the last page-mapping copy done.
+pub(crate) fn aliases_done() -> u64 {
+    ALIASES_DONE.load(Ordering::Acquire)
+}
+
+/// Waits until the page-mapping copies asked for so far are done.
+pub fn wait_aliases() {
+    let asked = aliases_asked();
+    let (lock, moved) = &ALIASES_MOVED;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while aliases_done() < asked {
+        held = moved.wait_timeout(held, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// [`map_aliases`], done by a thread of ours after it returns
+/// ([`async_aliases`]). Each page's source (the physical page shown at it
+/// now) is looked up here: the title may map other pages there before the
+/// thread gets to it. Ranges mapped from one another, or not on whole pages,
+/// are mapped in the call, after what was asked before.
+pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> bool {
+    if !async_aliases() {
+        return map_aliases(ranges);
+    }
+    defer_aliases(ranges)
+}
+
+/// [`map_aliases_later`] whatever the switch.
+fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    for &(to, _, len) in ranges {
+        victory_gpu::title_memory_streamed(to as usize, len as usize);
+    }
+    let pages: Vec<(usize, Option<usize>)> = ranges
+        .iter()
+        .flat_map(|&(to, from, len)| {
+            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
+        })
+        .collect();
+    let targets: std::collections::HashSet<usize> = pages.iter().map(|p| p.0).collect();
+    let aligned = pages.iter().all(|p| p.0 % PAGE == 0 && p.1.is_none_or(|from| from % PAGE == 0));
+    if !aligned || pages.iter().any(|p| p.1.is_some_and(|from| targets.contains(&from))) {
+        wait_aliases();
+        return map_aliases(ranges);
+    }
+    let mut ok = true;
+    let ops: Vec<Op> = {
+        let physical = physical();
+        pages
+            .iter()
+            .map(|&(to, from)| {
+                let slice = from.map(|from| physical.slice_at(from));
+                ok &= !matches!(slice, Some(None));
+                Op::new(to, slice.flatten())
+            })
+            .collect()
+    };
+    if ops.is_empty() {
+        return ok;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("victory-alias-mapper".into()).spawn(alias_mapper) {
+            tracing::warn!(error = %e, "no thread for page-mapping copies; they are done in the call");
+        }
+    });
+    let (queue, work) = &ALIASES;
+    {
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let number = ALIASES_ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        queue.push_back((number, ops));
+    }
+    work.notify_one();
+    ok
+}
+
+/// Does the page-mapping copies asked for ([`map_aliases_later`]), in order,
+/// a group of pages at a time under the locks, as [`map_aliases`] does; then
+/// writes the status entries that waited for them.
+fn alias_mapper() {
+    lift_thread();
+    let (queue, work) = &ALIASES;
+    loop {
+        let (number, ops) = {
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match queue.pop_front() {
+                    Some(job) => break job,
+                    None => queue = work.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+        };
+        let _costed = Costed::begin(None);
+        let mut ops = ops.into_iter().peekable();
+        let mut ok = true;
+        while ops.peek().is_some() {
+            let group: Vec<Op> = ops.by_ref().take(GROUP).collect();
+            let _busy = Busy::begin();
+            let mut physical = physical();
+            let _changing = victory_gpu::title_memory_remapping();
+            ok &= change(&mut physical, group);
+        }
+        if !ok {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a page-mapping copy done beside the title failed"));
+        }
+        ALIASES_DONE.store(number, Ordering::Release);
+        {
+            let (lock, moved) = &ALIASES_MOVED;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            moved.notify_all();
+        }
+        super::dstorage::aliases_done_now();
+    }
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
@@ -2016,6 +2170,8 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // Not under a page-mapping copy still to be done ([`map_aliases_later`]).
+    wait_aliases();
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -2372,6 +2528,56 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
         }
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// Page-mapping copies done beside the caller ([`defer_aliases`]) show
+    /// the pages their sources showed when they were asked for, though the
+    /// sources show others right after; they are done by [`wait_aliases`];
+    /// a copy from an address another copy of the call maps is done in the
+    /// call, as before.
+    #[test]
+    fn page_mapping_copies_done_later_show_what_was_asked() {
+        const N: usize = 16;
+        let pages = allocate(2 * N);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let at = |k: usize| (a + k * PAGE) as *mut c_void;
+        let first = |k: usize| at(k).cast::<u64>();
+        // The pool (0..N) shows pages 0..N, each marked.
+        let to: Vec<*mut c_void> = (0..N).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), N, pages.as_ptr()), 1);
+        for i in 0..N {
+            // SAFETY: mapped read-write.
+            unsafe { first(i).write(100 + i as u64) };
+        }
+        // Copied to N..2N later; the pool shows the other pages at once.
+        assert!(defer_aliases(&[(at(N) as u64, a as u64, (N * PAGE) as u64)]));
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), N, pages[N..].as_ptr()), 1);
+        for i in 0..N {
+            // SAFETY: as above.
+            unsafe { first(i).write(900 + i as u64) };
+        }
+        wait_aliases();
+        assert!(aliases_done() >= aliases_asked());
+        for i in 0..N {
+            // SAFETY: mapped by the copy.
+            assert_eq!(unsafe { first(N + i).read() }, 100 + i as u64, "the page its source showed when asked");
+        }
+        // A copy from what the same call maps: in the call.
+        let half = (N / 2 * PAGE) as u64;
+        let (to1, to2) = (at(2 * N) as u64, at(2 * N) as u64 + half);
+        assert!(defer_aliases(&[(to1, a as u64, half), (to2, to1, half)]));
+        for k in 0..N / 2 {
+            // SAFETY: mapped by the copies.
+            unsafe {
+                assert_eq!(first(2 * N + k).read(), 900 + k as u64);
+                assert_eq!(first(2 * N + N / 2 + k).read(), 900 + k as u64);
+            }
+        }
+        // Unmapped, later too.
+        assert!(defer_aliases(&[(at(N) as u64, 0, (2 * N * PAGE) as u64)]));
+        wait_aliases();
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), N, std::ptr::null()), 1);
+        assert_eq!(XMemFreePhysicalPages(2 * N, pages.as_ptr()), 1);
     }
 
     /// Many pages in one call: mapped, moved over each other's addresses,

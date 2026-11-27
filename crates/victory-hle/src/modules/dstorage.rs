@@ -939,9 +939,15 @@ impl Lane {
 
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
+        while let Some((seq, status)) = self.statuses.front() {
+            let seq = *seq;
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
+                return;
+            }
+            // The page-mapping copies asked before it, still to be done
+            // beside the title: written when they are (`aliases_done_now`).
+            if status.aliases > super::xmem::aliases_done() {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
@@ -1244,6 +1250,10 @@ struct Status {
     index: u32,
     /// For the log.
     enqueued: u64,
+    /// The page-mapping copies asked for before it (`xmem::aliases_asked`):
+    /// it is written only once they are done (the title then uses what the
+    /// batch streamed into those pages).
+    aliases: u64,
 }
 
 impl Drop for Status {
@@ -1285,7 +1295,22 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    let aliases = super::xmem::aliases_asked();
+    queue(this, Command::Status(Status { array, index, enqueued, aliases }));
+}
+
+/// Page-mapping copies done beside the title (`xmem::map_aliases_later`):
+/// the status entries that waited for them are written.
+pub(super) fn aliases_done_now() {
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut lanes = scheduler.lock();
+    for lane in lanes.lanes.values_mut() {
+        lane.flush();
+    }
+    drop(lanes);
+    scheduler.finished.notify_all();
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -2282,7 +2307,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, aliases: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

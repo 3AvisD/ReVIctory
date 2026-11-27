@@ -10,7 +10,10 @@
 #               joined, helpers that spin briefly, 12 list threads, a copy at its place in a list
 #               no longer holding up a whole submission (VICTORY_PLACED_ORDER: the 17-44 ms stalls
 #               while moving), the render-target pool left to the GPU (VICTORY_GPU_ONLY: no guards,
-#               copies or landing for it), and DRED kept to the faulting address only.
+#               copies or landing for it), the title's streaming page-mapping copies done beside its
+#               render thread (VICTORY_ASYNC_ALIAS), at most 50 ms a frame waited for new pipelines
+#               (a draw whose pipeline is not made yet is left out for a frame or two instead; passes
+#               over the screen still wait), and DRED kept to the faulting address only.
 #               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
 #               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
 # -Cbv          also port 5 (constant buffers read in place; needs port 1, so implies it). It changes
@@ -61,7 +64,8 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
-    $settings.VICTORY_GPU_ONLY = '1'
+    $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
+    $settings.VICTORY_PIPELINE_WAIT_MS = '50'
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }

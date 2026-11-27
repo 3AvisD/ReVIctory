@@ -1348,7 +1348,9 @@ fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
         return Some(buf);
     }
-    let made = host()?.uav_buffer(size)?;
+    // (Named only by the list that takes it, recorded from now on: no wait
+    // for its mapping. 7,289 waits of one run.)
+    let made = host()?.later_uav_buffer(size)?;
     name(&made, || format!("indirect batches {size:#x}"));
     Some(made)
 }
@@ -7388,7 +7390,9 @@ impl HostList {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
+                // (Named only by this list from now on: no wait for its
+                // mapping.)
+                let (b, d) = host()?.later_shared_buffer(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -7432,7 +7436,8 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        // (Named only by this list from now on: no wait for its mapping.)
+        let buffer = host()?.later_uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -10330,7 +10335,18 @@ impl Host {
     /// execution may read, starting in the common state.
     #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        let caller = std::panic::Location::caller();
+        self.uav_buffer_for(size, false, std::panic::Location::caller())
+    }
+
+    /// [`Host::uav_buffer`] that only lists recorded after it is made name
+    /// (a list's own budgets and batches): nothing is waited for
+    /// ([`Host::later_shared_buffer`]).
+    #[track_caller]
+    pub(crate) fn later_uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_for(size, true, std::panic::Location::caller())
+    }
+
+    fn uav_buffer_for(&self, size: u64, later: bool, caller: &'static std::panic::Location<'static>) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10356,7 +10372,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                if later { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -10367,7 +10383,11 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped_at(&self.device, caller));
+        let made = if later {
+            made
+        } else {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped_at(&self.device, caller))
+        };
         match made {
             Ok(()) => buffer,
             Err(e) => {
