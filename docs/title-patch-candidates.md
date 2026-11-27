@@ -252,3 +252,90 @@ gives the cascade size from the table `+0x63deff8`: quality 0 -> 1536, 1 -> 1280
 and by `+0xcc38a0`, which makes the shadow map target (`+0x501f4a0`) from
 `GetCurrentSettings()`; `+0xcc38a0` runs again from `+0x3292f80` / `+0x57060b0` when the settings
 change. So quality 0 is the console's own level, 1 is lower.
+`+0xcc1a70` (from `GetCurrentSettings()`) makes the local lights' shadow atlases with the tile
+size of `+0x5ed7bd0`: `localShadowQuality` 0 -> 384, 1 and 2 -> 512, 3 -> 1024 (table
+`+0x63def88`); if an atlas cannot be made it lowers the level by one and tries again (`int3` below
+0). So for this one 0 is the lowest.
+
+## D. When settings are applied (for anyone looking at in-game menus)
+
+- `SetSystemSettingsAndApply` (`+0x1d70c40`, Ghidra name; callers `+0x1eb9350`, `+0x22429d0`,
+  `+0x5b56420`) copies the new settings into the manager's current copy (`+0x1d70750`, manager
+  +0x848; the collection is +0xc98 of the manager), raises the change notification
+  (`+0x5bf9da0`, old and new) and calls `ApplySystemSettingsToRenderer` (`+0x22434a0`) on the live
+  collection.
+- `RegisterSettingsChangedListeners` (`+0x21b7a40`) registers ~50 listeners on the settings-changed
+  event (`[+0x75de450]` vfunc +0x68), among them the render size (`+0x26192a0` -> `+0x1de4030`),
+  the sun's shadow map target (`+0x3292f80` -> `+0xcc38a0`), GI (`+0x57097c0` -> `+0xcd3b40` with
+  `globalIlluminationQuality`), `+0x5c13630`, `+0x570ab60`, `+0x57086f0`, `+0x56f6cc0`... So the
+  settings apply **live**: targets are remade when they change, not only at boot.
+- Everything that reads settings at run time asks `GetCurrentSystemSettings` (`+0x504c1c0`, through
+  the thunk `+0x504c1b0`; 79 calling functions).
+- `settings.xml` is read into the same object at start; its non-enum members (`lodScale`,
+  `grassLod`, `ssroSampleCount`, `waterReflectionResX/Y`, `rtDynamicShadows`, `motionBlur`...) are
+  applied, so editing the file (with the title closed) changes them. The enum members never
+  appear in it (section C).
+
+## E. Implemented: `VICTORY_TITLE_QUALITY` (tool, off by default)
+
+`crates/victory-loader/src/title_quality.rs`. `VICTORY_TITLE_QUALITY=name=value,...` (names from
+the table in C, enum members only, values range-checked) stores the levels into the live object:
+the thunk `+0x504c1b0` becomes a jump to code that calls the getter and stores them into the object
+it returns, and the first 8 bytes of `+0x22434a0` (`push rsi/rdi/rbp/rbx ; sub rsp, 38h`) become a
+jump to code that stores them into `rcx`, runs those instructions and jumps back. The thunk, the
+getter's first 29 bytes and the apply function's first 21 bytes are compared first; another build
+is left alone ("quality: not patched"). Because only enums are stored, nothing is written back to
+`settings.xml`. Tests: parsing, the stubs' encoding, the layout's displacements (the getter's
+global `+0xaad3ce0`, its virtual function `+0x5073a10`), and a run on a fake image (getter and
+apply see the levels; a second apply is refused as "differs").
+
+Log: "quality: the title's settings getter and apply at title+site patched to hold the levels
+asked". The settings probe (`crates/victory-hle/src/title_settings.rs`,
+`VICTORY_TITLE_SETTINGS_PROBE`, on unless `0`, reads only) logs the live levels when they first
+appear and whenever one changes: "title settings: the live quality levels". Read that line once to
+learn which levels the console build actually runs at before choosing values.
+
+Per the user's call (2026-11-27), no lower preset is wired into `play.ps1`: this is a tool for
+measured A/B runs, not a default.
+
+## F. scalingMode is a post-upscale resolution scale (not tried)
+
+`+0x1de4030` (render size, a settings listener) makes the upscaler's output size `+0x99fecf8/c` =
+output x scalingMode's ratio, while the render size stays 2/3 of the output. The own upscaler's
+slot +0x68 (`+0x28f3d20`) hands both to `+0x575a640` (its resources), and `+0x1edb000`,
+`+0x200ebb0`, `+0x5577410` make an extra target and a final pass when that size differs from the
+output or scalingMode != 0. So scalingMode 3 (3/4) would upscale 2560x1440 to 2880x1620 and run the
+passes after the upscaler at that size, then scale to 4K. A picture change (softer), so not
+pursued here; listed because it is the title's own path and needs no code.
+
+## G. The title's GPU-time measurement
+
+Answered in A and B: the render scale is a constant set once (2/3 on Series X), nothing changes it
+per frame, and the four GPU timestamps a frame (that our layer makes read ~0 ms) do not feed a
+resolution or quality governor that could be found. Nothing to fix there; `VICTORY_GPU_LOAD_MS`
+changes nothing visible for the same reason.
+
+## H. Candidates for the same picture at less card time (not implemented)
+
+1. **Ray traces that cannot hit.** Without `VICTORY_BVH_BUILDER` the dynamic structures are never
+   built and the packed static ones never unpacked (`docs/fork-ray-tracing.md`), so every ray
+   misses, yet the title still dispatches its trace passes every frame (with the builder, in the
+   dorm: `RaytraceVBuffer` 7.9 ms, screen probes 6.4, irradiance cache 3.5, primary probes 2.3,
+   shadows 1.6). With no hits they end early, but they still run over the screen. Next step: a
+   timing run (`VICTORY_GPU_TIMING=1`, builder off) to see what they cost now; if it is several
+   ms, the cheapest same-picture cut is in our layer (skip those dispatches when the builder is off
+   and write what a miss writes), not in the title. `rtDynamicShadows` (settings.xml) only gates
+   the dynamic shadow rays and may bring back raster shadows instead: an experiment, not a fix.
+2. **settings.xml members that cost card time** (picture changes, for the user to judge):
+   `ssroSampleCount` 2, `waterReflectionResX/Y` 512x256, `volumetricsRaymarchResolutionUnclamped`
+   false (already the cheap one), `motionBlur`, `lensFlaresScreenResDivExponent` 2.
+
+## Ranked (second pass)
+
+| # | Candidate | Where | State |
+|---|---|---|---|
+| 1 | Settings enums out of reach of settings.xml | `+0x504c1b0`, `+0x22434a0` | **Implemented**, `VICTORY_TITLE_QUALITY` (tool, off) |
+| 2 | Live settings levels in the log | `[[+0xaad3ce0]+8]+0xc98` | **Implemented**, settings probe (on, read only) |
+| 3 | Trace passes with no structures to hit | layer side | Candidate: measure first (H1) |
+| 4 | scalingMode post-upscale scale | `+0x1de4030`, `+0x1edb000` | Picture change: not pursued (F) |
+| 5 | Dynamic resolution / GPU-time governor | `+0x28f1e70`, `+0x7e9440` | None exists on Series X (A, G) |
