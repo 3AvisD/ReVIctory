@@ -12278,6 +12278,12 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
         }
+        // A diagnostic (`super::zero_mip_loads`): the program's level reads
+        // give zeros, as if the texture read held nothing.
+        if name == "image_load_mip" && super::zero_mip_loads() {
+            let zero = self.s.m.i32(0);
+            xs.iter_mut().for_each(|x| *x = zero);
+        }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }

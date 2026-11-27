@@ -201,6 +201,25 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+std::thread_local! {
+    static ZERO_MIP_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A diagnostic: while `f` translates, every `image_load_mip` gives zeros
+/// (`victory-gpu`'s `VICTORY_ZERO_MIP_LOADS` names the programs). The
+/// title's culling programs read their depth pyramid so; zeros there (the
+/// far plane with reversed depth) say nothing is in front of anything.
+pub fn with_zero_mip_loads<T>(f: impl FnOnce() -> T) -> T {
+    ZERO_MIP_LOADS.set(true);
+    let out = f();
+    ZERO_MIP_LOADS.set(false);
+    out
+}
+
+fn zero_mip_loads() -> bool {
+    ZERO_MIP_LOADS.get()
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

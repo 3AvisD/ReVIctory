@@ -174,6 +174,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
+    // read zeros from every level they load (the title's culling programs:
+    // nothing in front of anything in their depth pyramid). Translated
+    // anew each run, not cached.
+    if let Ok(names) = std::env::var("VICTORY_ZERO_MIP_LOADS") {
+        let hash = &blake3::hash(container).to_hex()[..16];
+        if names.split(',').any(|n| n.trim().eq_ignore_ascii_case(hash)) {
+            tracing::warn!(hash, "VICTORY_ZERO_MIP_LOADS: this program's level reads give zeros");
+            return victory_shader::emit::with_zero_mip_loads(|| translate(container));
+        }
+    }
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
