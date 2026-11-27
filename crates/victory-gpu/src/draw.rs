@@ -3941,6 +3941,51 @@ impl State {
         }
     }
 
+    /// [`State::constants_in_place`] without port 5 (shaders read constant
+    /// buffers through constant buffer views): every constant buffer the
+    /// table names is in title memory in place and on 256 bytes, so the view
+    /// `table_entry`'s mirror makes in the title's slot is the host's as
+    /// well, read where the title wrote it when the list runs (the title's
+    /// constant ring is written once per allocation, and a page is used
+    /// again only after the card is past it). With the title's constant
+    /// buffers put on 256 bytes (`VICTORY_TITLE_CBV_ALIGN`, the loader),
+    /// most tables with constant buffers stay direct; without, the few on
+    /// 256 bytes by chance do.
+    fn constants_direct(&self, group: &TableGroup, compute: bool) -> Result<(), crate::port_cbv::Afresh> {
+        use crate::port_cbv::Afresh;
+        if !group.indexed.is_empty() {
+            return Err(Afresh::Indexed);
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return Err(Afresh::Heap);
+        };
+        let Some(heap) = self.heap_of(table).filter(|h| !h.samplers()) else {
+            return Err(Afresh::Heap);
+        };
+        let Some(host) = heap.host() else {
+            return Err(Afresh::Heap);
+        };
+        for u in group.entries.iter().filter(|u| u.kind == ResourceType::Cbv) {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(index) = heap.index(handle).filter(|&i| i < host.count()) else {
+                return Err(Afresh::Slot);
+            };
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
+                return Err(Afresh::View);
+            };
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) else {
+                return Err(Afresh::NotInPlace);
+            };
+            if !shadow.gpu(address).is_multiple_of(256) {
+                return Err(Afresh::Unaligned);
+            }
+            if !host.shows_or_unmade(index, handle, &shadow.buffer) {
+                return Err(Afresh::Stale);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a table holding constant buffers can keep the title's own
     /// slots, as tables without them do (renderer port 5,
     /// [`crate::port_cbv::tables_on`]): every constant buffer it names is in
@@ -4117,7 +4162,13 @@ impl State {
         let tables_on = crate::port_cbv::tables_on();
         for group in &plan.groups {
             let slot = group.slot;
-            let in_place = if group.has_cbv && tables_on { Some(self.constants_in_place(group, compute)) } else { None };
+            let in_place = if group.has_cbv && tables_on {
+                Some(self.constants_in_place(group, compute))
+            } else if group.has_cbv && cbv_direct() && !crate::port_cbv::on() {
+                Some(self.constants_direct(group, compute))
+            } else {
+                None
+            };
             let kept = in_place == Some(Ok(()));
             // (Afresh anyway: not looked at.)
             let past_host = !(group.has_cbv && !kept)
@@ -6072,4 +6123,11 @@ mod memo_tests {
         let after = MEMO_COUNTS[Memo::Index as usize][1].load(Relaxed);
         assert!(after >= before + 4096, "{before} {after}");
     }
+}
+
+/// Whether tables whose constant buffers are all in place on 256 bytes keep
+/// the title's slots without port 5 ([`State::constants_direct`],
+/// `VICTORY_CBV_DIRECT`).
+fn cbv_direct() -> bool {
+    crate::toggled!("VICTORY_CBV_DIRECT")
 }
