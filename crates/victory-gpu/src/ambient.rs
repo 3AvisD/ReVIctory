@@ -102,6 +102,88 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 
+/// The stand-in's level and the creases' shade changed while playing
+/// (`VICTORY_AMBIENT_KEYS`, on; `0`: only what the run started with). While
+/// the title's window has the focus: F6 lowers the level by 0.1, F7 raises
+/// it, F8 turns the creases' shade off and on, F9 puts back what the run
+/// started with. Each change is logged ("ambient: ..."). The level is the
+/// estimate's share (`VICTORY_AMBIENT=<n>`) or the constant
+/// (`constant:<n>`); at 0 the title's own output is left alone. Only with
+/// the stand-in on at the start (`VICTORY_AMBIENT` set).
+mod live {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F6, VK_F7, VK_F8, VK_F9};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    /// The level now (f32 bits), and whether it was set from the start's.
+    static LEVEL: AtomicU32 = AtomicU32::new(0);
+    static BEGUN: AtomicBool = AtomicBool::new(false);
+    static SHADE_OFF: AtomicBool = AtomicBool::new(false);
+    /// When the keys were last looked at (ms), and which were down.
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    static DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+
+    fn on() -> bool {
+        crate::toggled!("VICTORY_AMBIENT_KEYS")
+    }
+
+    /// The level to use, given the one the run started with.
+    pub(super) fn level(start: f32) -> f32 {
+        if !on() {
+            return start;
+        }
+        if !BEGUN.swap(true, Relaxed) {
+            LEVEL.store(start.to_bits(), Relaxed);
+        }
+        poll(start);
+        f32::from_bits(LEVEL.load(Relaxed))
+    }
+
+    /// The creases' shade strength to use, given the one set.
+    pub(super) fn strength(set: f32) -> f32 {
+        if on() && SHADE_OFF.load(Relaxed) { 0.0 } else { set }
+    }
+
+    /// Looks at the keys at most every 50 ms; a key acts when pressed.
+    fn poll(start: f32) {
+        let now = crate::host::coarse_ms();
+        let last = LOOKED.load(Relaxed);
+        if now < last + 50 || LOOKED.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let mut process = 0;
+        // SAFETY: plain queries; room for the answer.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+        let focused = process == std::process::id();
+        for (i, key) in [VK_F6, VK_F7, VK_F8, VK_F9].into_iter().enumerate() {
+            // SAFETY: a plain query.
+            let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+            if DOWN[i].swap(down, Relaxed) || !down || !focused {
+                continue;
+            }
+            let level = f32::from_bits(LEVEL.load(Relaxed));
+            match i {
+                0 | 1 => {
+                    let step = if i == 0 { -0.1 } else { 0.1 };
+                    let to = ((level + step) * 10.0).round().clamp(0.0, 30.0) / 10.0;
+                    LEVEL.store(to.to_bits(), Relaxed);
+                    tracing::info!(level = to, "ambient: the stand-in's level (F6 lower, F7 higher)");
+                }
+                2 => {
+                    let off = !SHADE_OFF.fetch_xor(true, Relaxed);
+                    tracing::info!(creases_shaded = !off, "ambient: the creases' shade (F8)");
+                }
+                _ => {
+                    LEVEL.store(start.to_bits(), Relaxed);
+                    SHADE_OFF.store(false, Relaxed);
+                    tracing::info!(level = start, "ambient: back to what the run started with (F9)");
+                }
+            }
+        }
+    }
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -541,9 +623,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let (level, constant) = match set() {
         Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+        Set::Estimate(level) => (live::level(level), 0.0f32),
+        Set::Constant(level) => (0.0, live::level(level)),
     };
+    // Turned down to nothing while playing: the title's own output.
+    if level <= 0.0 && constant <= 0.0 {
+        return false;
+    }
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
@@ -562,6 +648,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     list.keep(&pass.stats);
     let [strength, radius] = shade();
+    let strength = live::strength(strength);
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 15];
     for (to, v) in words.iter_mut().zip(floats) {
