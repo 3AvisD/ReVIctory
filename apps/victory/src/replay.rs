@@ -71,6 +71,28 @@ pub(crate) struct Replay {
     /// One ExecuteCommandLists for the whole frame.
     #[arg(long)]
     one_submit: bool,
+    /// Submissions with no copies of what the CPU wrote before them joined to
+    /// the one before, with a full wait between (VICTORY_JOIN_SEND).
+    #[arg(long)]
+    join_quiet: bool,
+    /// 1: the copies of what the CPU wrote in the call of the submission
+    /// after them; more: so many submissions in one call, a full wait
+    /// between two (VICTORY_JOIN_SEND with VICTORY_JOIN_PARTS).
+    #[arg(long, default_value_t = 0)]
+    join_parts: u32,
+    /// Leave out the clamp passes wide batches would join to the one before
+    /// (VICTORY_INDIRECT_BATCH_WIDE); what they bound is kept from a first run.
+    #[arg(long)]
+    join_clamps: bool,
+    /// The batched clamps run by this build's pass of one group
+    /// (VICTORY_CLAMP_SCAN).
+    #[arg(long)]
+    clamp_scan: bool,
+    /// Join the clamps' barrier calls to the call right before them
+    /// (VICTORY_JOIN_CLAMP_BARRIERS).
+    #[arg(long)]
+    merge_clamp_barriers: bool,
+
     /// Let copies of what the CPU wrote also overwrite what the card wrote in
     /// the replay (as the recorded commands say).
     #[arg(long)]
@@ -298,6 +320,12 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
         one_submit: r.one_submit,
+        join_quiet: r.join_quiet,
+        join_parts: r.join_parts,
+        join_clamps: r.join_clamps,
+        clamp_scan: r.clamp_scan,
+        merge_clamp_barriers: r.merge_clamp_barriers,
+
         merge: !r.no_merge,
         wait_all: r.wait_all,
         wait_lists: r.wait_lists,

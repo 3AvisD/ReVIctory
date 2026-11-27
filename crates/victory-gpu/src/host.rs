@@ -3491,6 +3491,20 @@ pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
 
+/// Whether the parts [`joins`] prepares together go to the queue in one
+/// call, a full wait between two of them (`VICTORY_JOIN_SEND=1`; off by
+/// default; [`joints`]).
+pub(crate) fn join_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_JOIN_SEND").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("parts of a submission prepared together go to the queue in one call, a full wait between them (VICTORY_JOIN_SEND=1)");
+        }
+        on
+    })
+}
+
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
@@ -4102,6 +4116,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod joints;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -6007,6 +6022,49 @@ impl Host {
         crate::watch::ask_once(ranges);
     }
 
+    /// Sends a submission's `lists` to the drawing queue: each part (from
+    /// the places in `cuts`) in a call of its own, or with
+    /// [`join_send`] all in one call, a full wait between two parts. `value`:
+    /// the host fence's value signalled behind them (the joints' lists are
+    /// used again once it is reached).
+    ///
+    /// # Safety
+    /// As `ExecuteCommandLists`'s: closed lists.
+    unsafe fn send_parts(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.send_parts_as(lists, cuts, value, join_send()) }
+    }
+
+    /// [`Host::send_parts`], joined in one call or not as `join` says.
+    ///
+    /// # Safety
+    /// As [`Host::send_parts`].
+    unsafe fn send_parts_as(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
+        let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
+        if join && !cuts.is_empty() {
+            if let Some(joints) = joints::take(self, cuts.len(), value) {
+                let mut all = Vec::with_capacity(lists.len() + joints.len());
+                let mut from = 0;
+                for (to, joint) in cuts.iter().zip(joints) {
+                    all.extend_from_slice(&lists[from..*to]);
+                    all.push(Some(joint));
+                    from = *to;
+                }
+                all.extend_from_slice(&lists[from..]);
+                joints::STATS[0].fetch_add(cuts.len() as u64, Ordering::Relaxed);
+                // SAFETY: the caller's; the joints are closed lists of ours.
+                unsafe { self.queue.ExecuteCommandLists(&all) };
+                return;
+            }
+        }
+        let mut from = 0;
+        for to in cuts.into_iter().chain([lists.len()]) {
+            // SAFETY: the caller's.
+            unsafe { self.queue.ExecuteCommandLists(&lists[from..to]) };
+            from = to;
+        }
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -6345,11 +6403,7 @@ impl Host {
             } else {
                 // SAFETY: closed lists; the fence is ours.
                 let signalled = unsafe {
-                    let mut from = 0;
-                    for to in cuts.into_iter().chain([lists.len()]) {
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
-                        from = to;
-                    }
+                    self.send_parts(&lists, cuts, *submitted);
                     self.queue.Signal(&self.fence, *submitted)
                 };
                 awake::sent(&self.device);
@@ -7939,12 +7993,14 @@ impl HostList {
     /// the list keeps from recording to recording, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
-    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+    /// `jobs`: the most records of a batch (the same in every call of a
+    /// run: the pool's buffers are all of one size).
+    pub(crate) fn batch_place(&self, jobs: u32) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::batch::SLOT;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+            let size = u64::from(BATCHES * jobs * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
@@ -7952,7 +8008,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].clone(), i * jobs * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -10191,6 +10247,7 @@ impl Meter {
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);
+            joints::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);

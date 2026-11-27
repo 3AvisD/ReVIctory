@@ -167,6 +167,15 @@ fn join(have: &mut Vec<Barrier>, b: Barrier) {
     }
 }
 
+/// Whether a batched clamp's root parameter `param` is the scratch buffer it
+/// writes: after its sources and table, of either shape
+/// (`crate::indirect::batch::Shape`; the clamp of one execution has no such
+/// parameter).
+pub fn batch_scratch_param(param: u32) -> bool {
+    use crate::indirect::batch::{MOST_SOURCES, SOURCES};
+    param as usize == SOURCES + 1 || param as usize == MOST_SOURCES + 1
+}
+
 /// A clamp pass of ours found in a list.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clamp {
@@ -200,7 +209,7 @@ pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64, size: &dyn
                 kind: slot::UAV,
                 param,
                 va: Va::At { res, offset: 0 },
-            } if *param as usize == crate::indirect::batch::SOURCES + 1 && psos.contains(&bound) => {
+            } if batch_scratch_param(*param) && psos.contains(&bound) => {
                 batched = Some(*res);
             }
             Cmd::Dispatch { .. } if psos.contains(&bound) && batched.is_some() => {
@@ -357,6 +366,276 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
     out
 }
 
+/// Of a list's batched clamp passes ([`find_clamps`]), the ones a host with
+/// wider batches (`VICTORY_INDIRECT_BATCH_WIDE`: 1,024 jobs from 8 sources,
+/// where 256 from 4) would not have made: its records would have been
+/// clamped by the pass before. A pass is taken as one of those when nothing
+/// of the title between it and the one before can have ended the batch (no
+/// barrier, dispatch, copy, clear or write of its own, and no indirect
+/// dispatch followed by an indirect draw, which waits for it), and the pass
+/// before had a full table (256 executions) or the new one reads a source
+/// the one before did not; and while the joined passes stay within 1,024
+/// executions and 8 sources. (A batch the host ended for a draw whose
+/// shaders store to buffers is not told apart from one it ended for a full
+/// table there.) By their place in `clamps`.
+pub fn joinable_clamps(cmds: &[Cmd], clamps: &[Clamp], psos: &HashSet<u32>, compute: &HashSet<u32>) -> Vec<usize> {
+    use crate::indirect::batch::{JOBS, MOST_SOURCES, WIDE_JOBS};
+    // Per pass: its sources and the executions that read it, and whether
+    // what lies before it (from the pass before) can have ended a batch.
+    let scratches: HashSet<u32> = clamps.iter().map(|c| c.scratch).collect();
+    let names_scratch = |all: &[Barrier]| all.iter().any(|b| matches!(b, Barrier::Transition { res, .. } if scratches.contains(res)));
+    struct Pass {
+        sources: Vec<u32>,
+        runs: u32,
+        ended: bool,
+        /// An indirect dispatch since the pass before and no wait.
+        dispatched: bool,
+        /// The first execution after it is a draw.
+        draws_first: bool,
+    }
+    let mut passes: Vec<Pass> = Vec::with_capacity(clamps.len());
+    let mut bound = NONE;
+    let (mut ended, mut dispatched) = (false, false);
+    // The views the next pass binds: parameter and buffer; the first that
+    // is not a source (the table) is the one before its scratch buffer's.
+    let mut views: Vec<(u32, u32)> = Vec::new();
+    let mut table_param = MOST_SOURCES as u32;
+    let mut next = 0;
+    for (at, c) in cmds.iter().enumerate() {
+        if next < clamps.len() && at == clamps[next].at {
+            let mut sources: Vec<u32> = Vec::new();
+            for (param, res) in std::mem::take(&mut views) {
+                if param < table_param && !sources.contains(&res) {
+                    sources.push(res);
+                }
+            }
+            passes.push(Pass {
+                sources,
+                runs: 0,
+                ended,
+                dispatched,
+                draws_first: false,
+            });
+            (ended, dispatched) = (false, false);
+            next += 1;
+            continue;
+        }
+        match c {
+            Cmd::Pipeline { pso } => bound = *pso,
+            Cmd::RootView {
+                graphics: false,
+                kind,
+                param,
+                va: Va::At { res, .. },
+            } if psos.contains(&bound) => {
+                if *kind == slot::UAV && batch_scratch_param(*param) {
+                    table_param = *param - 1;
+                } else if *kind == slot::SRV {
+                    views.push((*param, *res));
+                }
+            }
+            Cmd::Barriers { all } => {
+                if !names_scratch(all) {
+                    ended = true;
+                }
+            }
+            Cmd::Indirect { args, .. } => {
+                let dispatch = compute.contains(&bound) && !psos.contains(&bound);
+                if let Some(last) = passes.last_mut()
+                    && scratches.contains(args)
+                {
+                    if last.runs == 0 {
+                        last.draws_first = !dispatch;
+                    }
+                    last.runs += 1;
+                }
+                if dispatch {
+                    dispatched = true;
+                }
+            }
+            c if c.works() && !matches!(c, Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. }) => ended = true,
+            Cmd::Enhanced { .. } => ended = true,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    // The pass the joined ones would be part of: its sources and executions.
+    let mut head: Option<(Vec<u32>, u32)> = None;
+    for (k, p) in passes.iter().enumerate() {
+        let prev_full = k > 0 && passes[k - 1].runs >= JOBS;
+        let joins = match &head {
+            Some((have, runs)) if k > 0 && !p.ended && !(p.dispatched && p.draws_first) => {
+                let new_source = p.sources.iter().any(|s| !passes[k - 1].sources.contains(s));
+                let union = have.iter().chain(p.sources.iter().filter(|s| !have.contains(s))).count();
+                (prev_full || new_source) && union <= MOST_SOURCES && runs + p.runs <= WIDE_JOBS
+            }
+            _ => false,
+        };
+        if joins {
+            out.push(k);
+            if let Some((have, runs)) = &mut head {
+                for s in &p.sources {
+                    if !have.contains(s) {
+                        have.push(*s);
+                    }
+                }
+                *runs += p.runs;
+            }
+        } else {
+            head = Some((p.sources.clone(), p.runs));
+        }
+    }
+    out
+}
+
+/// The list without the clamp passes `skip` names (by their place in
+/// `clamps`, [`joinable_clamps`]) and their own barrier calls; what they
+/// bounded is read from the results ([`keep_clamped`]). The others stay.
+pub fn skip_some_clamps(cmds: Vec<Cmd>, clamps: &[Clamp], skip: &[usize]) -> Vec<Cmd> {
+    let skipped: HashSet<usize> = skip.iter().filter_map(|&k| clamps.get(k)).map(|c| c.at).collect();
+    if skipped.is_empty() {
+        return cmds;
+    }
+    // The barrier calls of each skipped pass: the one before it that moves
+    // its scratch buffer to unordered access, the one after that moves it
+    // back to arguments.
+    let mut drop: HashSet<usize> = HashSet::new();
+    for c in clamps.iter().filter(|c| skipped.contains(&c.at)) {
+        let moves = |at: usize, after: i32| {
+            matches!(&cmds[at], Cmd::Barriers { all } if all.iter().any(|b| matches!(b, Barrier::Transition { res, after: a, .. } if *res == c.scratch && *a == after)))
+        };
+        if let Some(before) = (0..c.at).rev().find(|&at| moves(at, UNORDERED_ACCESS)) {
+            drop.insert(before);
+        }
+        if let Some(after) = (c.at + 1..cmds.len()).find(|&at| moves(at, INDIRECT_ARGUMENT)) {
+            drop.insert(after);
+        }
+    }
+    let by_at: HashMap<usize, &Clamp> = clamps.iter().map(|c| (c.at, c)).collect();
+    // Where each scratch buffer's executions read now: the results of a
+    // skipped pass, or the buffer itself.
+    let mut reading: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut out = Vec::with_capacity(cmds.len());
+    for (at, c) in cmds.into_iter().enumerate() {
+        if let Some(clamp) = by_at.get(&at) {
+            let skip = skipped.contains(&at);
+            reading.insert(clamp.scratch, skip.then_some(clamp.result));
+            if skip {
+                continue;
+            }
+        }
+        if drop.contains(&at) {
+            continue;
+        }
+        match c {
+            Cmd::Indirect {
+                signature,
+                most,
+                args,
+                at,
+                count,
+                count_at,
+            } if matches!(reading.get(&args), Some(Some(_))) => {
+                let result = reading.get(&args).copied().flatten().unwrap_or(0);
+                out.push(Cmd::Indirect {
+                    signature,
+                    most,
+                    args: RESULTS,
+                    at: result + at,
+                    count,
+                    count_at,
+                });
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Joins each barrier call of a clamp pass (the one that moves its scratch
+/// buffer to unordered access, with its wait) to the call right before it
+/// if no work lies between them, as the host does when it holds the
+/// clamp's barriers with the title's (`VICTORY_JOIN_CLAMP_BARRIERS`); how
+/// many calls that saved.
+pub fn merge_clamp_barriers(cmds: Vec<Cmd>, clamps: &[Clamp]) -> (Vec<Cmd>, u32) {
+    let scratches: HashSet<u32> = clamps.iter().map(|c| c.scratch).collect();
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    // The last barrier call, if nothing that works came after it.
+    let mut open: Option<usize> = None;
+    let mut saved = 0;
+    for c in cmds {
+        match c {
+            Cmd::Barriers { all } => {
+                let ours = all.iter().any(|b| matches!(b, Barrier::Transition { res, after: UNORDERED_ACCESS, .. } if scratches.contains(res)));
+                if ours
+                    && let Some(i) = open
+                    && let Cmd::Barriers { all: have } = &mut out[i]
+                {
+                    for b in all {
+                        join(have, b);
+                    }
+                    saved += 1;
+                } else {
+                    open = Some(out.len());
+                    out.push(Cmd::Barriers { all });
+                }
+            }
+            c => {
+                if c.works() || matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. } | Cmd::Enhanced { .. }) {
+                    open = None;
+                }
+                out.push(c);
+            }
+        }
+    }
+    (out, saved)
+}
+
+/// The pipeline and root signature lists edited by [`scan_clamps`] name for
+/// the batched clamp of one group (`VICTORY_CLAMP_SCAN`).
+pub const SCAN_CLAMP: u32 = u32::MAX - 5;
+
+/// The list with its batched clamps run by [`SCAN_CLAMP`] (dispatched as one
+/// group); how many passes. The clamps of one execution stay.
+pub fn scan_clamps(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
+    // The clamp pipelines bound with a scratch buffer of a batch.
+    let mut batched = HashSet::new();
+    let mut bound = NONE;
+    for c in &cmds {
+        match c {
+            Cmd::Pipeline { pso } => bound = *pso,
+            Cmd::RootView { graphics: false, kind: slot::UAV, param, .. } if psos.contains(&bound) && batch_scratch_param(*param) => {
+                batched.insert(bound);
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    let mut n = 0;
+    let mut scanning = false;
+    for c in cmds {
+        match c {
+            Cmd::Pipeline { pso } if batched.contains(&pso) => {
+                if let Some(Cmd::RootSignature { graphics: false, root }) = out.last_mut() {
+                    *root = SCAN_CLAMP;
+                }
+                scanning = true;
+                out.push(Cmd::Pipeline { pso: SCAN_CLAMP });
+            }
+            Cmd::Pipeline { pso } => {
+                scanning = false;
+                out.push(Cmd::Pipeline { pso });
+            }
+            Cmd::Dispatch { .. } if scanning => {
+                n += 1;
+                out.push(Cmd::Dispatch { groups: [1, 1, 1] });
+            }
+            c => out.push(c),
+        }
+    }
+    (out, n)
+}
+
 /// The root signature, pipeline and table of the batched clamp
 /// (`crate::indirect::batch`), and the scratch buffer it writes in the
 /// first list of the frame (the next lists' are the ids before it), in lists
@@ -416,7 +695,7 @@ pub fn batch_clamps(
             bound = *pso;
         }
         psos.contains(&bound)
-            && matches!(c, Cmd::RootView { graphics: false, kind: slot::UAV, param, .. } if *param as usize == SOURCES + 1)
+            && matches!(c, Cmd::RootView { graphics: false, kind: slot::UAV, param, .. } if batch_scratch_param(*param))
     });
     if batched {
         return (cmds, done);
@@ -1031,5 +1310,121 @@ mod tests {
         let plain = vec![pso(1), go(), barriers(&[uav(0)])];
         let (out, done) = batch_clamps(plain.clone(), &clamps, &compute, 99, false, &mut Vec::new());
         assert_eq!((out, done), (plain, Batched::default()));
+    }
+
+    /// A batched pass as the host records it: its wait and move, its
+    /// pipeline, sources (`sources`, then the table), scratch buffer 7 and
+    /// budget, the dispatch, the move back.
+    fn batch_pass(sources: &[u32]) -> Vec<Cmd> {
+        let view = |kind, param: usize, res| Cmd::RootView {
+            graphics: false,
+            kind,
+            param: param as u32,
+            va: Va::At { res, offset: 0 },
+        };
+        let mut out = vec![
+            barriers(&[uav(0), moved(7, INDIRECT_ARGUMENT, UNORDERED_ACCESS)]),
+            Cmd::RootSignature { graphics: false, root: 8 },
+            pso(9),
+        ];
+        for i in 0..4 {
+            out.push(view(slot::SRV, i, sources.get(i).copied().unwrap_or(sources[0])));
+        }
+        out.extend([
+            view(slot::SRV, 4, 50),
+            view(slot::UAV, 5, 7),
+            view(slot::UAV, 6, 51),
+            go(),
+            barriers(&[moved(7, UNORDERED_ACCESS, INDIRECT_ARGUMENT)]),
+        ]);
+        out
+    }
+
+    fn run(at: u64) -> Cmd {
+        Cmd::Indirect {
+            signature: 1,
+            most: 1,
+            args: 7,
+            at,
+            count: 0,
+            count_at: 0,
+        }
+    }
+
+    /// The passes wide batches would not make: after a full table or with a
+    /// new source, and nothing of the title's between that ends a batch.
+    #[test]
+    fn joinable_clamps_are_found_and_skipped() {
+        let (psos, compute) = (HashSet::from([9]), HashSet::from([1, 9]));
+        let mut list = vec![pso(2)];
+        // A full table of draws, then another pass of the same source: joins.
+        list.extend(batch_pass(&[70]));
+        list.extend([pso(2)]);
+        list.extend((0..256).map(|i| run(i * 32)));
+        list.extend(batch_pass(&[70]));
+        list.extend([pso(2), run(8192)]);
+        // A new source with draws between: joins.
+        list.extend(batch_pass(&[71, 70]));
+        list.extend([pso(2), run(16384)]);
+        // The title's wait before: does not.
+        list.push(barriers(&[uav(0)]));
+        list.extend(batch_pass(&[72]));
+        list.extend([pso(2), run(24576)]);
+        // Indirect dispatches, then a pass whose first execution is a draw:
+        // does not (the draw waits for them).
+        list.extend([pso(1), run(24576 + 32)]);
+        list.extend(batch_pass(&[73]));
+        list.extend([pso(2), run(32768)]);
+        // Neither full nor new: ended for something else (a draw that
+        // stores to buffers): does not.
+        list.extend(batch_pass(&[73]));
+        list.extend([pso(2), run(40960)]);
+        let mut next = 0;
+        let found = find_clamps(&list, &psos, &mut next, &|_| 256 << 10);
+        assert_eq!(found.len(), 6);
+        assert_eq!(joinable_clamps(&list, &found, &psos, &compute), [1, 2]);
+        let out = skip_some_clamps(list.clone(), &found, &[1, 2]);
+        assert_eq!(out.iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count(), 4);
+        // Their own barrier calls went with them; the others' stayed.
+        let moves = |l: &[Cmd]| l.iter().filter(|c| matches!(c, Cmd::Barriers { all } if all.iter().any(|b| matches!(b, Barrier::Transition { res: 7, .. })))).count();
+        assert_eq!((moves(&list), moves(&out)), (12, 8));
+        // Their executions read the results; the others the scratch buffer.
+        let reads: Vec<(u32, u64)> = out
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Indirect { args, at, .. } => Some((*args, *at)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads[256], (RESULTS, found[1].result + 8192));
+        assert_eq!(reads[257], (RESULTS, found[2].result + 16384));
+        assert_eq!(reads[0], (7, 0));
+        assert_eq!(reads[258], (7, 24576));
+        assert_eq!(skip_some_clamps(list.clone(), &found, &[]), list);
+    }
+
+    /// A clamp's barrier call joins the title's right before it, not one
+    /// with work between; the passes swap to the pass of one group.
+    #[test]
+    fn clamp_barriers_merge_and_passes_swap() {
+        let psos = HashSet::from([9]);
+        let mut list = vec![barriers(&[uav(3)])];
+        list.extend(batch_pass(&[70]));
+        list.extend([pso(2), run(0), go()]);
+        list.extend(batch_pass(&[70]));
+        let mut next = 0;
+        let found = find_clamps(&list, &psos, &mut next, &|_| 1024);
+        let (merged, saved) = merge_clamp_barriers(list.clone(), &found);
+        assert_eq!(saved, 1);
+        assert_eq!(merged[0], barriers(&[uav(0), moved(7, INDIRECT_ARGUMENT, UNORDERED_ACCESS)]));
+        assert_eq!(merged.len(), list.len() - 1);
+        let (swapped, n) = scan_clamps(list.clone(), &psos);
+        assert_eq!(n, 2);
+        assert!(swapped.contains(&Cmd::Pipeline { pso: SCAN_CLAMP }) && !swapped.contains(&pso(9)));
+        assert!(swapped.contains(&Cmd::RootSignature { graphics: false, root: SCAN_CLAMP }));
+        assert_eq!(swapped.iter().filter(|c| **c == Cmd::Dispatch { groups: [1, 1, 1] }).count(), 3);
+        // A clamp of one execution (no scratch buffer of a batch) stays.
+        let one = vec![Cmd::RootSignature { graphics: false, root: 8 }, pso(9), go()];
+        assert_eq!(scan_clamps(one.clone(), &psos), (one, 0));
     }
 }

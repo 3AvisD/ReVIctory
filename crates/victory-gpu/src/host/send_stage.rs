@@ -245,11 +245,7 @@ fn send(host: &super::Host, job: Job) {
     // SAFETY: closed lists; the fence is ours, and its values are given in
     // the order the jobs come.
     let signalled = unsafe {
-        let mut from = 0;
-        for to in cuts.into_iter().chain([lists.len()]) {
-            host.queue.ExecuteCommandLists(&lists[from..to]);
-            from = to;
-        }
+        host.send_parts(&lists, cuts, value);
         host.queue.Signal(&host.fence, value)
     };
     if let Err(e) = signalled {

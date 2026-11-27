@@ -77,6 +77,28 @@ pub struct Options {
     pub batch_clamps: u32,
     pub skip_hash_passes: bool,
     pub one_submit: bool,
+    /// Submissions with no copies of what the CPU wrote before them joined
+    /// to the one before, with a full wait between: as the host sends the
+    /// parts it prepared together (`VICTORY_JOIN_SEND`).
+    pub join_quiet: bool,
+    /// 1: the copies of what the CPU wrote go in the call of the submission
+    /// they come before, as the host's own copies do; more: so many
+    /// submissions in one call, their copies first, a full wait between
+    /// two submissions, as the host sends parts prepared together with
+    /// `VICTORY_JOIN_PARTS` and `VICTORY_JOIN_SEND`. 0: each in a call of
+    /// its own, as recorded.
+    pub join_parts: u32,
+    /// Clamp passes that the host's wide batches would have joined to the
+    /// one before them (`VICTORY_INDIRECT_BATCH_WIDE`) left out, as
+    /// `skip_clamps` does ([`edit::joinable_clamps`]).
+    pub join_clamps: bool,
+    /// The batched clamps run by this build's pass of one group with a
+    /// prefix sum (`VICTORY_CLAMP_SCAN`).
+    pub clamp_scan: bool,
+    /// Barrier calls of the clamps joined to the call right before them
+    /// (`VICTORY_JOIN_CLAMP_BARRIERS`).
+    pub merge_clamp_barriers: bool,
+
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
     pub merge: bool,
@@ -126,6 +148,11 @@ impl Default for Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             one_submit: false,
+            join_quiet: false,
+            join_parts: 0,
+            join_clamps: false,
+            clamp_scan: false,
+            merge_clamp_barriers: false,
             merge: true,
             wait_all: false,
             wait_lists: false,
@@ -151,6 +178,12 @@ impl Options {
             || self.batch_clamps > 0
             || self.skip_hash_passes
             || self.one_submit
+            || self.join_quiet
+            || self.join_parts > 0
+            || self.join_clamps
+            || self.clamp_scan
+            || self.merge_clamp_barriers
+
             || self.wait_all
             || self.wait_lists
             || self.only.is_some()
@@ -166,6 +199,11 @@ impl Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             one_submit: false,
+            join_quiet: false,
+            join_parts: 0,
+            join_clamps: false,
+            clamp_scan: false,
+            merge_clamp_barriers: false,
             wait_all: false,
             wait_lists: false,
             awake: false,
@@ -2240,6 +2278,7 @@ impl Player {
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let (mut joined_clamps, mut clamp_merged, mut scanned) = (0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2263,7 +2302,26 @@ impl Player {
                     && let Some(c) = clamps.get(here as usize)
                 {
                     cmds = edit::skip_clamps(cmds, c);
+                } else if o.join_clamps
+                    && let Some(c) = clamps.get(here as usize)
+                {
+                    let skip = edit::joinable_clamps(&cmds, c, &clamp, &compute);
+                    joined_clamps += skip.len();
+                    cmds = edit::skip_some_clamps(cmds, c, &skip);
                 }
+                if o.merge_clamp_barriers {
+                    let mut next = 0;
+                    let found = edit::find_clamps(&cmds, &clamp, &mut next, &|_| 0);
+                    let n;
+                    (cmds, n) = edit::merge_clamp_barriers(cmds, &found);
+                    clamp_merged += n;
+                }
+                if o.clamp_scan {
+                    let n;
+                    (cmds, n) = edit::scan_clamps(cmds, &clamp);
+                    scanned += n;
+                }
+
                 if o.batch_clamps > 0 {
                     let scratch = edit::BATCH_SCRATCH - here;
                     let done;
@@ -2317,6 +2375,24 @@ impl Player {
                 .notes
                 .push(format!("--skip-shader left out {skipped} commands"));
         }
+        if o.join_clamps {
+            report.notes.push(format!("--join-clamps left out {joined_clamps} clamp passes that wide batches join to the one before"));
+        }
+        if o.merge_clamp_barriers {
+            report.notes.push(format!("--merge-clamp-barriers joined {clamp_merged} barrier calls of clamps to the call before"));
+        }
+        if o.clamp_scan {
+            let shape = crate::indirect::batch::Shape { scan: true, ..crate::indirect::batch::Shape::OLD };
+            match crate::indirect::batch_shaped_for(&self.device, shape) {
+                Ok((root, pso)) => {
+                    self.roots.insert(edit::SCAN_CLAMP, root);
+                    self.pipelines.insert(edit::SCAN_CLAMP, pso);
+                    report.notes.push(format!("--clamp-scan: {scanned} batched clamps run by the pass of one group"));
+                }
+                Err(e) => report.notes.push(format!("--clamp-scan failed: {e}")),
+            }
+        }
+
         if o.skip_hash_passes {
             report
                 .notes
@@ -2503,7 +2579,7 @@ impl Player {
         // Between submissions that are sent as one: everything waits. A list
         // each: one cannot stand twice in a submission.
         let mut joints = Vec::new();
-        if o.one_submit {
+        if o.one_submit || o.join_quiet || o.join_parts > 1 {
             for _ in 0..2 * submits.len() {
                 let open = self.plain_list()?;
                 // SAFETY: an open list.
@@ -3325,19 +3401,65 @@ impl Player {
         // What each list sent is, for `--wait-lists`.
         let mut names: Vec<String> = Vec::new();
         let mut place = 0;
+        // With `join_quiet`: whether the last submission may take the next
+        // one's lists (it is the title's, not copies of ours), and the joints
+        // used so far.
+        let (mut open, mut joint) = (false, 0);
         for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
                 names.push(format!("the copies before submission {i}"));
+                open = false;
             }
+            if lists.is_empty() {
+                continue;
+            }
+            let joins = o.join_quiet && open && !submissions.is_empty() && joint < s.joints.len();
             let mut all = Vec::new();
+            if joins {
+                all.push(cast(&s.joints[joint].1)?);
+                names.push(format!("a full wait before submission {i}"));
+                joint += 1;
+            }
             for l in lists {
                 all.push(cast(&l.list)?);
                 names.push(format!("list {place} (submission {i})"));
                 place += 1;
             }
-            if !all.is_empty() {
-                submissions.push(all);
+            match submissions.last_mut() {
+                Some(last) if joins => last.extend(all),
+                _ => submissions.push(all),
+            }
+            open = true;
+        }
+        if o.join_parts > 0 {
+            // Rebuilt from the steps: per group, each submission's copies and
+            // lists, a full wait before all but the first. (The host puts
+            // the copies of parts prepared together in front of the first;
+            // here they stay where they were, behind the wait: copies moved
+            // ahead of the lists before them would be overwritten by them.)
+            submissions.clear();
+            let mut joint = 0;
+            for group in s.steps.chunks(o.join_parts as usize) {
+                let mut all = Vec::new();
+                for (delta, lists) in group {
+                    if delta.is_none() && lists.is_empty() {
+                        continue;
+                    }
+                    if !all.is_empty() && let Some(j) = s.joints.get(joint) {
+                        all.push(cast(&j.1)?);
+                        joint += 1;
+                    }
+                    if let Some(d) = delta {
+                        all.push(cast(&d.list)?);
+                    }
+                    for l in lists {
+                        all.push(cast(&l.list)?);
+                    }
+                }
+                if !all.is_empty() {
+                    submissions.push(all);
+                }
             }
         }
         if o.one_submit {
@@ -3449,13 +3571,30 @@ impl Player {
             ..Default::default()
         };
         self.set_merging(o.merge)?;
-        let clamps = if o.skip_clamps {
+        let clamps = if o.skip_clamps || o.join_clamps {
             self.clamp_results(&mut report)?
         } else {
             Vec::new()
         };
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        let built = self.build(&submits, o)?;
+        if o.join_quiet {
+            // As `send` joins them.
+            let (mut open, mut joined) = (false, 0);
+            for (delta, lists) in &built.steps {
+                open &= delta.is_none();
+                if lists.is_empty() {
+                    continue;
+                }
+                joined += usize::from(open);
+                open = true;
+            }
+            report.notes.push(format!(
+                "--join-quiet: {joined} of {} submissions joined to the one before (no copies of what the CPU wrote between them)",
+                built.steps.len()
+            ));
+        }
+        Ok((built, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.

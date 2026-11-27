@@ -1851,6 +1851,11 @@ fn a_frame_is_recorded_and_replayed() {
         ..plain.clone()
     };
     check(&mut player, &one, &expected, "one submission");
+    let quiet = Options {
+        join_quiet: true,
+        ..plain.clone()
+    };
+    check(&mut player, &quiet, &expected, "submissions with nothing of the CPU between them joined");
     let hash = Options {
         skip_hash_passes: true,
         ..plain.clone()
