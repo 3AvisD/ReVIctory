@@ -72,6 +72,12 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Count every opcode use by signature (encoding form, operand
+        /// kinds, modifiers: `victory_shader::gfx10::signature`) into this
+        /// file, tab-separated: uses, programs, an example program
+        /// (hash and stage), signature; most used first.
+        #[arg(long)]
+        ops: Option<PathBuf>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -216,7 +222,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            ops,
+        } => shader::run(paths, verbose || disasm, disasm, ops),
         Command::Translate {
             paths,
             validate,
