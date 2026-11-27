@@ -282,6 +282,23 @@ struct Landing {
     linear: Vec<u8>,
 }
 
+/// A texture copied back, tiled into a copy of its title bytes without any
+/// lock: only the check that its memory was not remapped meanwhile and the
+/// write are left, under the mapping lock (`VICTORY_TEXBACK_TILE_FIRST`, on;
+/// `0`: read and tiled under the lock, as before). Held for the whole
+/// landing, the mapping lock held the page copier up (it takes the page lock,
+/// then that one) and the title's threads behind it: holds of status entries
+/// for page-mapping copies of 0.6-1.9 s and gameplay that stood (runs
+/// play-20261127-1716 to -1745).
+struct Tiled {
+    ticket: Arc<Ticket>,
+    /// The tiled bytes; `None`: tiled under the lock ([`tile_first`] off).
+    bytes: Option<Vec<u8>>,
+    /// What tiling under the lock needs ([`tile_first`] off).
+    landing: Option<Landing>,
+}
+
+
 /// Whether a texture copied back is tiled in on a thread of its own when the
 /// runtime is changing a mapping (`VICTORY_TEXBACK_ASIDE`, on; `0`: the relay
 /// waits for the mapping, as before). The relay landed every flight behind
@@ -293,7 +310,7 @@ fn aside() -> bool {
 }
 
 /// Landings waiting for the mapping lock, in order.
-static WAITING: Mutex<std::collections::VecDeque<Landing>> = Mutex::new(std::collections::VecDeque::new());
+static WAITING: Mutex<std::collections::VecDeque<Tiled>> = Mutex::new(std::collections::VecDeque::new());
 static WAITING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// Landings handed to that thread since the start.
 static ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -312,7 +329,7 @@ pub fn waiting_now() -> [u64; 4] {
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    let Some(landing) = take(back) else { return };
+    let Some(landing) = take(back).and_then(tile) else { return };
     if !aside() {
         let asking = std::time::Instant::now();
         let mapping = crate::watch::title_memory_reading();
@@ -403,57 +420,93 @@ fn take(back: &Back) -> Option<Landing> {
     })
 }
 
-/// Tiles `landing` into title memory, the mapping held (`_mapping`).
-fn land_now(landing: &Landing, _mapping: crate::watch::Reading) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
-    let stale = || {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
-    };
-    if !landing.ticket.valid.load(Ordering::Acquire) {
-        return stale();
+
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+/// A copy dropped because its title memory changed.
+fn stale() {
+    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
     }
+}
+
+/// Whether the reading and tiling happen before the mapping lock ([`Tiled`]).
+fn tile_first() -> bool {
+    crate::toggled!("VICTORY_TEXBACK_TILE_FIRST")
+}
+
+/// `landing` tiled into a copy of its title bytes, without any lock; or,
+/// without [`tile_first`], kept to be tiled under the lock.
+fn tile(landing: Landing) -> Option<Tiled> {
+    if !landing.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return None;
+    }
+    let ticket = landing.ticket.clone();
+    if !tile_first() {
+        return Some(Tiled { ticket, bytes: None, landing: Some(landing) });
+    }
+    let bytes = tile_bytes(&landing)?;
+    Some(Tiled { ticket, bytes: Some(bytes), landing: None })
+}
+
+/// Reads the title bytes the subresources do not cover and tiles the
+/// read-back texels over them. (Read without the lock when tiled first: a
+/// remap meanwhile invalidates the ticket, which is looked at again before
+/// the write.)
+fn tile_bytes(landing: &Landing) -> Option<Vec<u8>> {
     let (at, end) = (landing.ticket.at, landing.ticket.end);
-    let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
+    let mut tiled = vec![0u8; end - at];
     if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
+        return None;
     }
     for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
         let (mip, slice) = (i as u32 % landing.mips, i as u32 / landing.mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * rows as usize * f.Depth as usize;
-        let Some(linear) = landing.linear.get(footprint.Offset as usize..footprint.Offset as usize + len) else {
-            return;
-        };
+        let linear = landing.linear.get(footprint.Offset as usize..footprint.Offset as usize + len)?;
         if let Err(e) = landing.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            return;
+            return None;
         }
     }
-    // Looked at again and written under the tickets' lock, which every
-    // invalidation takes: none slips between. (Held from the first look
-    // through the tiling before, it held up the page copier's every change,
-    // `remapped`, for the tiling of a whole texture.)
+    Some(tiled)
+}
+
+/// Writes `tiled` into title memory, the mapping held (`_mapping`): looked at
+/// again and written under the tickets' lock, which every invalidation
+/// takes, so none slips between.
+fn land_now(tiled: &Tiled, _mapping: crate::watch::Reading) {
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    let late;
+    let bytes = match (&tiled.bytes, &tiled.landing) {
+        (Some(bytes), _) => bytes,
+        (None, Some(landing)) => {
+            if !landing.ticket.valid.load(Ordering::Acquire) {
+                return stale();
+            }
+            let Some(bytes) = tile_bytes(landing) else { return };
+            late = bytes;
+            &late
+        }
+        (None, None) => return,
+    };
+    let at = tiled.ticket.at;
     let ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !landing.ticket.valid.load(Ordering::Acquire) {
+    if !tiled.ticket.valid.load(Ordering::Acquire) {
         drop(ticket_guard);
         return stale();
     }
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    crate::host::copy_mapped(at as *mut u8, bytes.as_ptr(), bytes.len(), true);
     drop(ticket_guard);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        tracing::info!(copied, bytes = bytes.len(), "texture readback landed");
     }
 }
-
 
 #[cfg(test)]
 mod tests {
