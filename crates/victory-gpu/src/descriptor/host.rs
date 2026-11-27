@@ -3923,6 +3923,18 @@ impl HostHeap {
         Some(view)
     }
 
+    /// Whether slot `index` is made from the record `words` and stays so, as
+    /// [`HostHeap::mirror`] finds first (when it then does nothing but give
+    /// the view): without looking the view up.
+    pub(crate) fn made_from(&self, index: u32, [tag, i, generation]: [u32; 3]) -> bool {
+        let key = u64::from(generation) << 32 | u64::from(i);
+        tag == VIEW_TAG
+            && quick_mirror()
+            && index < self.count
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && super::record_live(i, generation)
+    }
+
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {

@@ -3934,6 +3934,25 @@ impl State {
         };
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // Made from this record already, as `mirror` would find first, and
+        // gone through by this list with nothing changed since: nothing to
+        // do but say so, without the view (`VICTORY_ENTRY_QUICK`, on; `0`:
+        // the view made each time). Most entries of most draws (105,925 of
+        // 185,417 a frame, play-1127-1026), each a view looked up and copied
+        // for nothing (4 % of the translating threads' time).
+        if !(kept && u.kind == ResourceType::Cbv)
+            && memo_on()
+            && crate::toggled!("VICTORY_ENTRY_QUICK")
+            && host.made_from(index, words)
+            && let Some(texture) = self.entry_done(list, u.kind, handle, words)
+        {
+            if texture {
+                host.texture_slot_tabled(index, true);
+            } else {
+                host.slot_tabled(index);
+            }
+            return;
+        }
         // The host slot is made every time (other threads make and unmake
         // slots too); only what `readable` does is remembered.
         if let Some(view) = host.mirror(index, handle, true) {
@@ -4071,12 +4090,29 @@ impl State {
     /// when ([`MemoStamp`]): the list's epoch after it (what it changed
     /// itself it need not do again; anything else that changes the list
     /// moves the epoch), the tables of copies and the moment before.
+    /// Whether this list went through the record `words` at `handle` for
+    /// the same reader with nothing changed since ([`State::entry_readable`]'s
+    /// memo, counted as found): then whether its view is a texture's.
+    fn entry_done(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3]) -> Option<bool> {
+        let tested = TESTED_DEPTH.get();
+        let key = (handle, words, kind, STORES.get(), tested.0);
+        let &(stamp, depth, texture) = self.entries_ready.get(&key)?;
+        if stamp != MemoStamp::now(list) {
+            return None;
+        }
+        if depth {
+            TESTED_DEPTH.set((tested.0, true));
+        }
+        memo_count(Memo::Entry, true);
+        Some(texture)
+    }
+
     fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
         let tested = TESTED_DEPTH.get();
         let key = (handle, words, kind, STORES.get(), tested.0);
         let now = MemoStamp::now(list);
         if memo_on()
-            && let Some(&(stamp, depth)) = self.entries_ready.get(&key)
+            && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
             && stamp == now
         {
             if depth {
@@ -4094,7 +4130,8 @@ impl State {
         // A record the title rewrote meanwhile may not be the one the view
         // came from: not kept.
         if after == words {
-            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth));
+            let texture = crate::descriptor::host::is_texture_view(view);
+            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
         } else {
             self.entries_ready.remove(&key);
         }
@@ -5277,10 +5314,10 @@ const ROOT_VIEWS_KEPT: usize = 16;
 type EntryKey = (u64, u64, u32, ResourceType, bool, usize);
 
 /// The table entries [`readable`] went through in a list
-/// ([`State::entry_readable`]): when, and whether that read the tested depth
-/// target.
+/// ([`State::entry_readable`]): when, whether that read the tested depth
+/// target, and whether the view was a texture's ([`State::entry_done`]).
 #[derive(Default)]
-struct EntriesReady(std::collections::HashMap<EntryKey, (MemoStamp, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
+struct EntriesReady(std::collections::HashMap<EntryKey, (MemoStamp, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
 
 impl EntriesReady {
     /// Entries kept; past that, all are let go and kept anew.
@@ -5290,11 +5327,11 @@ impl EntriesReady {
         (handle, u64::from(a) << 32 | u64::from(b), c, kind, stores, tested)
     }
 
-    fn get(&self, key: &(u64, [u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool)> {
+    fn get(&self, key: &(u64, [u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool)> {
         self.0.get(&Self::key(*key))
     }
 
-    fn note(&mut self, key: (u64, [u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool)) {
+    fn note(&mut self, key: (u64, [u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool)) {
         let key = Self::key(key);
         if self.0.len() >= Self::MOST && !self.0.contains_key(&key) {
             self.0.clear();
@@ -5412,21 +5449,23 @@ static MEMO_COUNTS: [[AtomicU64; 2]; MEMOS] = [const { [const { AtomicU64::new(0
 thread_local! {
     /// [`MEMO_COUNTS`] of this thread not added yet, and their sum: added
     /// now and then, not by every draw of twelve threads at once.
-    static MEMO_HERE: std::cell::Cell<[u32; 2 * MEMOS + 1]> = const { std::cell::Cell::new([0; 2 * MEMOS + 1]) };
+    /// (Counts of their own: the whole array taken out and put back was 1 %
+    /// of the translating threads' time in a profile while driving.)
+    static MEMO_HERE: [std::cell::Cell<u32>; 2 * MEMOS + 1] = const { [const { std::cell::Cell::new(0) }; 2 * MEMOS + 1] };
 }
 
 fn memo_count(memo: Memo, hit: bool) {
     MEMO_HERE.with(|here| {
-        let mut counts = here.get();
-        counts[memo as usize * 2 + usize::from(!hit)] += 1;
-        counts[2 * MEMOS] += 1;
-        if counts[2 * MEMOS] >= 4096 {
-            for (i, &n) in counts[..2 * MEMOS].iter().enumerate() {
-                MEMO_COUNTS[i / 2][i % 2].fetch_add(u64::from(n), Ordering::Relaxed);
+        let one = &here[memo as usize * 2 + usize::from(!hit)];
+        one.set(one.get() + 1);
+        let all = &here[2 * MEMOS];
+        all.set(all.get() + 1);
+        if all.get() >= 4096 {
+            for (i, n) in here[..2 * MEMOS].iter().enumerate() {
+                MEMO_COUNTS[i / 2][i % 2].fetch_add(u64::from(n.take()), Ordering::Relaxed);
             }
-            counts = [0; 2 * MEMOS + 1];
+            all.set(0);
         }
-        here.set(counts);
     });
 }
 
@@ -6128,8 +6167,8 @@ mod memo_tests {
         let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1 };
         let mut ready = EntriesReady::default();
         let key = (0x4000_0000u64, [5u32, 6, 7], ResourceType::Srv, true, 0usize);
-        ready.note(key, (stamp, true));
-        assert_eq!(ready.get(&key), Some(&(stamp, true)));
+        ready.note(key, (stamp, true, false));
+        assert_eq!(ready.get(&key), Some(&(stamp, true, false)));
         for other in [
             (0x4000_0020, [5, 6, 7], ResourceType::Srv, true, 0),
             (0x4000_0000, [6, 5, 7], ResourceType::Srv, true, 0),
@@ -6143,16 +6182,16 @@ mod memo_tests {
         ready.remove(&key);
         assert_eq!(ready.get(&key), None);
         for handle in 0..EntriesReady::MOST as u64 {
-            ready.note((handle * 32, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, false));
+            ready.note((handle * 32, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, false, true));
         }
         assert_eq!(ready.0.len(), EntriesReady::MOST);
         // One known is noted again in place; a new one past the bound lets
         // the others go.
-        ready.note((0, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, true));
+        ready.note((0, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, true, true));
         assert_eq!(ready.0.len(), EntriesReady::MOST);
-        ready.note(key, (stamp, false));
+        ready.note(key, (stamp, false, true));
         assert_eq!(ready.0.len(), 1);
-        assert_eq!(ready.get(&key), Some(&(stamp, false)));
+        assert_eq!(ready.get(&key), Some(&(stamp, false, true)));
     }
 
     /// A thread's counts reach the frame line once there are enough of them.

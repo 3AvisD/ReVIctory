@@ -1605,6 +1605,21 @@ const GENERATION_CHUNK: usize = 4096;
 const GENERATION_CHUNKS: usize = 4096;
 
 /// Entry `i`'s generation as last published, if it has a cell.
+/// Whether the record of `i` and `generation` still names a view: whether
+/// [`view_at`] finds one, without making it.
+pub(crate) fn record_live(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => generation_of(i) == Some(generation),
+        CONSTANT => true,
+        // (Shapes are never taken out.)
+        PLACED => {
+            let n = shape_number(i, generation);
+            kept_shape(n).is_some() || views_read().shapes.get(n).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn generation_of(i: u32) -> Option<u32> {
     use std::sync::atomic::Ordering::Acquire;
     let chunk = GENERATIONS_SEEN.get(i as usize / GENERATION_CHUNK)?.load(Acquire);
@@ -2264,6 +2279,29 @@ mod tests {
         // SAFETY: as above.
         unsafe { (c as *mut [u32; 3]).write(old) };
         assert_eq!(view(c), None);
+    }
+
+    /// A record is live ([`record_live`]) exactly when [`view_at`] finds its
+    /// view: a table entry's until its resource is released, a constant
+    /// buffer's always.
+    #[test]
+    fn a_record_is_live_while_its_view_is_found() {
+        let slots = [0u64; 3 * 2];
+        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        let texture = 0x777a_0000usize as This;
+        create_srv(std::ptr::null(), texture, std::ptr::null(), a);
+        // SAFETY: the slots are in `slots`.
+        let [_, i, generation] = unsafe { *(a as *const [u32; 3]) };
+        assert!(record_live(i, generation) && view_at(i, generation).is_some());
+        assert!(!record_live(i, generation + 1) && view_at(i, generation + 1).is_none());
+        forget(0x777a_0000);
+        assert!(!record_live(i, generation) && view_at(i, generation).is_none());
+        // A constant buffer view's description: its address (two words) and size.
+        let constant = [0x10_0000u32, 0, 256, 0];
+        create_cbv(std::ptr::null(), &constant, b);
+        // SAFETY: as above.
+        let [_, i, generation] = unsafe { *(b as *const [u32; 3]) };
+        assert!(record_live(i, generation) && view_at(i, generation).is_some());
     }
 
     /// The title places its shader-visible heap in its own memory
