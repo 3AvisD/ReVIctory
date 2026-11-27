@@ -206,11 +206,29 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Blocks made ahead are made by a thread of their own ([`ripener`]),
+    /// not by the taker under the pool's lock; `wants_ahead`: it is to make
+    /// some now.
+    grow_aside: bool,
+    wants_ahead: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            grow_aside: false,
+            wants_ahead: false,
+        }
+    }
+
+    /// Empty blocks it holds.
+    fn empty_blocks(&self) -> usize {
+        self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count()
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -267,11 +285,14 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
-            {
-                self.add(memory, ripe.started);
+            let empty = self.empty_blocks();
+            if empty < ripe.ahead {
+                if self.grow_aside {
+                    // Made beside, with no lock held ([`ripener`]).
+                    self.wants_ahead = true;
+                } else if let Some(memory) = self.grow(now, &mut make) {
+                    self.add(memory, ripe.started);
+                }
             }
         }
         let block = self.blocks[i].as_mut()?;
@@ -639,6 +660,102 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// A new block of texture memory, resident and mapped into the card's address
+/// space; `None` if the host refused.
+fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
+}
+
+/// Whether blocks of textures made ahead are made by a thread of their own
+/// ([`ripener`]; `VICTORY_POOL_RIPENER=0`: by the taker, under the pool's
+/// lock, as before). Making one (64 MiB, made resident, its mapping waited
+/// for) took every thread that wanted a texture meanwhile, while the title
+/// streamed.
+fn ripener_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_RIPENER").is_none_or(|v| v != "0"))
+}
+
+/// The ripener is to make blocks of textures ahead.
+fn ripen(device: &ID3D12Device) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let device = device.clone();
+    STARTED.call_once(move || {
+        if let Err(e) = std::thread::Builder::new().name("victory-ripener".into()).spawn(move || ripener(device)) {
+            tracing::warn!(error = %e, "no thread to make texture blocks ahead");
+        }
+    });
+    let (wanted, woken) = &RIPEN;
+    *lock(wanted) = true;
+    woken.notify_one();
+}
+
+/// Asked to make blocks ahead, and woken when it is.
+static RIPEN: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Makes blocks of textures until as many are empty as [`Ripe`] asks for,
+/// each with no lock held, then put in under the pool's lock.
+fn ripener(device: ID3D12Device) {
+    let (wanted, woken) = &RIPEN;
+    loop {
+        {
+            let mut asked = lock(wanted);
+            while !*asked {
+                asked = woken.wait(asked).unwrap_or_else(|e| e.into_inner());
+            }
+            *asked = false;
+        }
+        loop {
+            let ripe = Ripe::now();
+            {
+                let pool = lock(&TEXTURES);
+                if pool.empty_blocks() >= ripe.ahead || now() < pool.retry_growth_at {
+                    break;
+                }
+            }
+            let block = texture_block(&device);
+            let mut pool = lock(&TEXTURES);
+            match block {
+                // (Made after the submissions begun by now: ripe once they
+                // are done, as for the taker's.)
+                Some(block) => {
+                    pool.add(block, Ripe::now().started);
+                    drop(pool);
+                    let n = RIPENED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!("blocks of textures made ahead beside the takers (VICTORY_POOL_RIPENER): {n}");
+                    }
+                }
+                None => {
+                    pool.retry_growth_at = now().saturating_add(500);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Blocks of textures the ripener made.
+static RIPENED: AtomicU64 = AtomicU64::new(0);
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -668,27 +785,18 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+    let taken = {
+        let mut pool = lock(&TEXTURES);
+        pool.grow_aside = ripener_on();
+        let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || texture_block(device));
+        if std::mem::take(&mut pool.wants_ahead) {
+            drop(pool);
+            ripen(device);
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+        taken
+    };
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
