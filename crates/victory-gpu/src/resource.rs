@@ -405,7 +405,9 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).and_then(|made| made.1)
+    // (The host copy's count is not touched: asked for every texture a draw
+    // reads, from every translating thread, and most have no twin.)
+    hosted_with(this, true, |(_, twin)| twin.clone()).flatten()
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -2622,10 +2624,18 @@ pub(crate) fn is_resource(this: This) -> bool {
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    // (Its twin's count is not touched: `hosted` took and let go of it.)
+    host_copy_with(this, std::sync::Arc::clone)
+}
+
+/// [`host_copy`], with `f` given the copy under the resource's lock instead
+/// of a new reference to it ([`hosted_with`]).
+#[cfg(windows)]
+pub(crate) fn host_copy_with<T>(this: This, f: impl FnOnce(&std::sync::Arc<HostTexture>) -> T) -> Option<T> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    hosted_with(this, true, |(host, _)| f(host))
 }
 
 /// A title texture's host copy if it is made; not made here.
@@ -3268,6 +3278,46 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // Asked by this thread before: the resource is kept for the run, so the
+    // answer stays. Every table entry of a placed texture a draw reads comes
+    // here, from every translating thread, through the one lock of the map
+    // and the one of the filler's (`VICTORY_PLACED_QUICK`, on; `0`: always
+    // through them): 2 % of their time in a profile while driving, most of
+    // it waiting for each other.
+    type Asked = Option<(u64, [u32; 14], usize)>;
+    thread_local! {
+        static ASKED: std::cell::RefCell<Vec<Asked>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const ASKED_MOST: usize = 512;
+    let quick = crate::toggled!("VICTORY_PLACED_QUICK");
+    let at = {
+        let mut h = address.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for w in desc {
+            h = (h ^ u64::from(*w)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h >> 32) as usize % ASKED_MOST
+    };
+    if quick
+        && let Some(found) = ASKED.with(|a| a.borrow().get(at).copied().flatten().filter(|e| e.0 == address && e.1 == *desc))
+    {
+        return Some(found.2 as This);
+    }
+    let found = texture_at_locked(address, desc)?;
+    if quick {
+        ASKED.with(|a| {
+            let mut a = a.borrow_mut();
+            if a.is_empty() {
+                a.resize(ASKED_MOST, None);
+            }
+            a[at] = Some((address, *desc, found as usize));
+        });
+    }
+    Some(found)
+}
+
+/// [`texture_at`] through the maps.
+#[cfg(windows)]
+fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in

@@ -3210,6 +3210,7 @@ pub(crate) fn let_go_idle() {
         let last = ANEW.load(Ordering::Relaxed);
         if now >= last + 2_000 && ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             crate::descriptor::host::mirror_caches_anew();
+            let_go_held_everywhere();
             LET_GO[2].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -3261,6 +3262,7 @@ pub(crate) fn let_go_idle() {
         };
         if !victims.is_empty() {
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
         }
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
@@ -5385,6 +5387,237 @@ fn remember(address: u64, len: u64, changed: Option<(u64, u64)>, shadow: &Arc<Sh
     });
 }
 
+/// Whether this thread keeps the copies it found itself ([`HELD`]): a thread
+/// that translates lists, with `VICTORY_FOUND_HELD` (on; `0`: it remembers
+/// them as every other thread does, [`FOUND`] and [`RECENT`]).
+fn held_here() -> bool {
+    crate::list::thin::translating() && crate::toggled!("VICTORY_FOUND_HELD")
+}
+
+/// Answers a translating thread keeps for [`HELD_FRAMES`] frames at most:
+/// all of them go when that many frames have begun since the first, when
+/// [`HELD_ROUND`] moves, and when the thread has had nothing to do for a
+/// while ([`let_go_held`]).
+const HELD_FRAMES: u64 = 16;
+
+/// Moved when copies held by translating threads must go at their next
+/// lookup ([`let_go_held_everywhere`]).
+static HELD_ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// Moved whenever a window of [`LOOSE`] is taken out of it: a window a thread
+/// holds ([`HeldFound`]) is the one its ask finds while this stays.
+static LOOSE_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// An ask (address, bytes), the counts it was answered at ([`stamp`]),
+/// [`LOOSE_GONE`] then for a window outside buffers ([`HELD_BUFFER`] for a
+/// buffer's copy), and the copy itself while it is not lent out
+/// ([`find_with`]).
+#[derive(Default)]
+struct HeldFound {
+    address: u64,
+    len: u64,
+    at: (u64, u64),
+    gone: u64,
+    shadow: Option<Arc<Shadow>>,
+}
+
+/// [`HeldFound::gone`] of a buffer's copy.
+const HELD_BUFFER: u64 = u64::MAX;
+
+/// [`Recent`] with the copy held.
+struct HeldRecent {
+    start: u64,
+    reach: u64,
+    end: u64,
+    at: (u64, u64),
+    shadow: Option<Arc<Shadow>>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// The frame the answers began in, and [`HELD_ROUND`] then.
+    frame: u64,
+    round: u64,
+    found: Vec<HeldFound>,
+    recent: [Option<HeldRecent>; 8],
+    next: usize,
+    /// Something was kept since the last [`Held::clear`].
+    kept: bool,
+    /// Since the last count into [`HELD_COUNTS`]: answers lent, answers
+    /// handed out as new references, lookups through the maps.
+    counts: [u64; 3],
+}
+
+thread_local! {
+    /// What a translating thread found: [`FOUND`] and [`RECENT`] with the
+    /// copies held instead of weak references to them. Twelve threads
+    /// upgraded the weak references of the same few copies, one shared count
+    /// each, at every lookup, and cloned [`RECENT`]'s (a weak count): in a
+    /// profile while driving, those counts and the maps' locks were a tenth
+    /// of the translating threads' time. A held copy is lent to the caller
+    /// ([`find_with`]) without touching its count; its stamps say whether it
+    /// is still what the ask finds, as they did. A copy held here is not let
+    /// go ([`let_go_idle`] sees it held): hence the answers go every
+    /// [`HELD_FRAMES`] frames.
+    static HELD: std::cell::RefCell<Held> = std::cell::RefCell::new(Held::default());
+}
+
+/// Lent, handed out, looked up ([`Held::counts`]), since the last line.
+static HELD_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+impl Held {
+    /// Lets go of every answer if they are too old or [`HELD_ROUND`] moved.
+    fn fresh(&mut self) {
+        let frame = crate::frame::current();
+        let round = HELD_ROUND.load(Ordering::Relaxed);
+        if self.round != round || frame.wrapping_sub(self.frame) >= HELD_FRAMES {
+            self.clear();
+            self.frame = frame;
+            self.round = round;
+        }
+    }
+
+    fn clear(&mut self) {
+        if !std::mem::take(&mut self.kept) {
+            return;
+        }
+        // (Kept allocated: the next frame fills it again.)
+        for f in &mut self.found {
+            f.shadow = None;
+        }
+        self.recent = Default::default();
+    }
+
+    fn count(&mut self, which: usize) {
+        self.counts[which] += 1;
+        if self.counts.iter().sum::<u64>() >= 4096 {
+            for (total, n) in HELD_COUNTS.iter().zip(&mut self.counts) {
+                total.fetch_add(std::mem::take(n), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The answer kept for an ask, if it still holds: where it is (an entry
+    /// of `found`, or of `recent` past [`FOUND_MOST`]) and the copy, taken
+    /// out (the caller puts it back, [`Held::put_back`]).
+    fn take(&mut self, address: u64, len: u64, any: bool) -> Option<(usize, Arc<Shadow>)> {
+        self.fresh();
+        let end = address.checked_add(len.max(1))?;
+        let i = found_at(address, len);
+        if let Some(f) = self.found.get_mut(i)
+            && f.address == address
+            && f.len == len
+            && f.shadow.is_some()
+            && stamp(address, len) == Some(f.at)
+        {
+            if f.gone == HELD_BUFFER {
+                return Some((i, f.shadow.take()?));
+            }
+            // A window: none went since, and the ask takes the one its range
+            // names (not [`find_any`]'s choice among several).
+            if f.gone == LOOSE_GONE.load(Ordering::SeqCst) && !(any && fine() && len > 1) {
+                let shadow = f.shadow.take()?;
+                noted(&shadow, address, end, len <= 1);
+                return Some((i, shadow));
+            }
+        }
+        let k = self.recent.iter().position(|r| {
+            r.as_ref().is_some_and(|r| r.shadow.is_some() && r.start <= address && address < r.reach && end <= r.end)
+        })?;
+        let r = self.recent[k].as_mut()?;
+        if stamp(r.start, r.reach - r.start) != Some(r.at) {
+            return None;
+        }
+        Some((FOUND_MOST + k, r.shadow.take()?))
+    }
+
+    /// Puts back the copy [`Held::take`] took from `at` for the same ask, if
+    /// nothing was kept there meanwhile.
+    fn put_back(&mut self, at: usize, address: u64, len: u64, shadow: Arc<Shadow>) {
+        match at.checked_sub(FOUND_MOST) {
+            None => {
+                if let Some(f) = self.found.get_mut(at)
+                    && f.address == address
+                    && f.len == len
+                    && f.shadow.is_none()
+                {
+                    f.shadow = Some(shadow);
+                }
+            }
+            Some(k) => {
+                if let Some(Some(r)) = self.recent.get_mut(k)
+                    && r.shadow.is_none()
+                {
+                    r.shadow = Some(shadow);
+                }
+            }
+        }
+    }
+
+    /// Keeps an answer given while `at` (and `gone`) were the counts.
+    fn remember(&mut self, address: u64, len: u64, at: Option<(u64, u64)>, gone: u64, shadow: &Arc<Shadow>) {
+        let Some(at) = at else {
+            return;
+        };
+        self.fresh();
+        if self.found.is_empty() {
+            self.found.resize_with(FOUND_MOST, HeldFound::default);
+        }
+        self.kept = true;
+        let f = &mut self.found[found_at(address, len)];
+        // The same copy again: no new reference.
+        let shadow = match f.shadow.take() {
+            Some(held) if Arc::ptr_eq(&held, shadow) => held,
+            _ => shadow.clone(),
+        };
+        *f = HeldFound { address, len, at, gone, shadow: Some(shadow) };
+    }
+
+    /// [`remember_recent`] for this thread's held answers.
+    fn remember_recent(&mut self, start: u64, reach: u64, end: u64, at: (u64, u64), shadow: &Arc<Shadow>) {
+        self.fresh();
+        self.kept = true;
+        let renewed = HeldRecent { start, reach, end, at, shadow: Some(shadow.clone()) };
+        if let Some(slot) = self.recent.iter_mut().find(|r| r.as_ref().is_some_and(|r| r.start == start)) {
+            *slot = Some(renewed);
+            return;
+        }
+        let next = self.next;
+        self.recent[next] = Some(renewed);
+        self.next = (next + 1) % self.recent.len();
+    }
+}
+
+/// Copies this translating thread holds go now (it has had nothing to do for
+/// a while: what it holds must not keep windows from going).
+pub(crate) fn let_go_held() {
+    let _ = HELD.try_with(|h| {
+        if let Ok(mut h) = h.try_borrow_mut() {
+            h.clear();
+        }
+    });
+}
+
+/// Whether this thread translates lists without holding what it finds
+/// (`VICTORY_FOUND_HELD` turned off while running): what it held goes.
+fn translating_held_left() -> bool {
+    crate::list::thin::translating()
+}
+
+/// Copies every translating thread holds go at its next lookup (memory is
+/// short, or title memory in place is let go).
+pub(crate) fn let_go_held_everywhere() {
+    HELD_ROUND.fetch_add(1, Ordering::Relaxed);
+}
+
+/// For the line of the translating threads, per frame: lookups answered by
+/// a copy held and lent, by a new reference to a held copy, and through the
+/// maps.
+pub(crate) fn held_line(frames: f64) -> String {
+    let [lent, handed, looked] = [0, 1, 2].map(|i| HELD_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    format!("copies found held (VICTORY_FOUND_HELD): {lent:.0} lent, {handed:.0} handed out, {looked:.0} looked up")
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
     if crate::list::thin::translating()
         && let Ok(map) = BUFFERS.try_read()
@@ -5445,6 +5678,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .collect();
         if !keys.is_empty() {
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
         }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
@@ -5459,6 +5693,11 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        // What translating threads hold of it goes at their next lookup: the
+        // memory is about to be given up.
+        let_go_held_everywhere();
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -5513,13 +5752,57 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// [`find`], with `f` given the copy instead of a new reference to it: on a
+/// translating thread, a copy it holds ([`HELD`]) is lent without touching
+/// the count every thread shares.
+pub(crate) fn find_with<T>(address: u64, len: u64, f: impl FnOnce(&Arc<Shadow>) -> T) -> Option<T> {
+    if quick_find() && held_here() {
+        let taken = HELD.with(|h| h.borrow_mut().take(address, len, false));
+        if let Some((at, shadow)) = taken {
+            // (Lent out of the table: `f` may look up more, and keep more.)
+            let out = f(&shadow);
+            HELD.with(|h| {
+                let mut h = h.borrow_mut();
+                h.put_back(at, address, len, shadow);
+                h.count(0);
+            });
+            return Some(out);
+        }
+    }
+    lookup_slow(address, len, false).map(|shadow| f(&shadow))
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    if quick_find() && held_here() {
+        let handed = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let (at, shadow) = h.take(address, len, any)?;
+            let out = shadow.clone();
+            h.put_back(at, address, len, shadow);
+            h.count(1);
+            Some(out)
+        });
+        if handed.is_some() {
+            return handed;
+        }
+    }
+    lookup_slow(address, len, any)
+}
+
+/// [`lookup`] through the maps, after what this thread remembers.
+fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    let held = quick && held_here();
+    if held {
+        HELD.with(|h| h.borrow_mut().count(2));
+    } else if translating_held_left() {
+        let_go_held();
+    }
+    if quick && !held && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    if quick && let Some(shadow) = recent(address, end) {
+    if quick && !held && let Some(shadow) = recent(address, end) {
         return Some(shadow);
     }
     {
@@ -5529,7 +5812,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((key, Entry { shadow: Some(shadow), end: entry_end })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, stamp(address, len), shadow);
+                    if held {
+                        HELD.with(|h| h.borrow_mut().remember(address, len, stamp(address, len), HELD_BUFFER, shadow));
+                    } else {
+                        remember(address, len, stamp(address, len), shadow);
+                    }
                     // Where every ask finds this buffer: up to the next
                     // buffer's start (none sharing its start), within it.
                     let mut after = map.range(*key..);
@@ -5540,14 +5827,25 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                         None => Some(*entry_end),
                     };
                     if let Some(reach) = reach {
-                        remember_recent(key.0, reach, *entry_end, shadow);
+                        if held {
+                            if let Some(at) = stamp(key.0, reach - key.0).filter(|_| recent_on() && reach > key.0) {
+                                HELD.with(|h| h.borrow_mut().remember_recent(key.0, reach, *entry_end, at, shadow));
+                            }
+                        } else {
+                            remember_recent(key.0, reach, *entry_end, shadow);
+                        }
                     }
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
+                // (Counted under the lock: no buffer holds the range now.)
+                let at = stamp(address, len);
                 drop(map);
+                if held {
+                    return loose_held(address, end, len, any, at);
+                }
                 return loose(address, end, len <= 1, any);
             }
         }
@@ -5851,26 +6149,46 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// What [`loose`] notes of a window it hands out for an ask of `[address,
+/// end)`: when it was asked for (what [`let_go_idle`] goes by), the range
+/// ever asked for, asks without a length.
+fn noted(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    // (Read first: the lines are shared by all recording threads.)
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    // (Only whether there were any is read: counted once.)
+    if unsized_ask && shadow.unsized_asks.load(Ordering::Relaxed) == 0 {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`loose`] for a thread that holds what it finds ([`HELD`]): the window
+/// is kept with the ask where its range names it alone (`at`: the counts the
+/// ask was answered at, taken before).
+fn loose_held(address: u64, end: u64, len: u64, any: bool, at: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+    let unsized_ask = len <= 1;
+    let gone = LOOSE_GONE.load(Ordering::SeqCst);
+    let shadow = loose(address, end, unsized_ask, any)?;
+    let named = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
+    if named {
+        HELD.with(|h| h.borrow_mut().remember(address, len, at, gone, &shadow));
+    }
+    Some(shadow)
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| noted(shadow, address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = match LOOSE.try_read() {
@@ -6307,4 +6625,60 @@ fn remember_recent(start: u64, reach: u64, entry_end: u64, shadow: &Arc<Shadow>)
         r.0[next] = Some((start, reach, entry_end, at, Arc::downgrade(shadow)));
         r.1 = (next + 1) % 8;
     });
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::{Arc, HELD, LOOSE_GONE, Ordering, find, find_with, let_go_held, register, unregister};
+
+    /// Lends of this thread so far ([`super::Held::counts`]).
+    fn lent() -> u64 {
+        HELD.with(|h| h.borrow().counts[0])
+    }
+
+    /// Up to three tries (another test's change of a range that shares a
+    /// count with this one's moves it too): whether one was lent `copy`.
+    fn lends(address: u64, len: u64, copy: &Arc<super::Shadow>) -> bool {
+        (0..3).any(|_| {
+            let before = lent();
+            find_with(address, len, |s| Arc::ptr_eq(s, copy)) == Some(true) && lent() == before + 1
+        })
+    }
+
+    /// A translating thread lends the copy it found, the one `find` gives,
+    /// holding it, until what the ask finds may have changed: a buffer let go,
+    /// a window taken out. Letting go of what it holds leaves the copy to the
+    /// tables alone.
+    #[test]
+    fn a_translating_thread_lends_what_it_found_until_it_may_have_changed() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        crate::list::thin::translate_here(true);
+        // Memory of our own, never freed: a buffer's, and memory outside buffers.
+        let base = Box::leak(vec![0u8; 1 << 16].into_boxed_slice()).as_ptr() as u64;
+        register(0x7e1d_0001, base, 1 << 16);
+        let copy = find(base + 256, 64).unwrap();
+        assert!(lends(base + 256, 64, &copy));
+        // Held: the table's reference, this one, and the thread's.
+        assert!(Arc::strong_count(&copy) >= 3);
+        let_go_held();
+        assert_eq!(Arc::strong_count(&copy), 2);
+        // The buffer let go: what the thread held is not lent any more.
+        let _ = find(base + 256, 64);
+        unregister(0x7e1d_0001, base);
+        assert_ne!(find_with(base + 256, 64, |s| Arc::ptr_eq(s, &copy)), Some(true));
+        drop(copy);
+        // A window outside buffers, until one is taken out.
+        let loose = Box::leak(vec![0u8; 1 << 16].into_boxed_slice()).as_ptr() as u64;
+        let window = find(loose + 64, 32).unwrap();
+        assert!(window.window);
+        assert!(lends(loose + 64, 32, &window));
+        LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+        let before = lent();
+        assert_eq!(find_with(loose + 64, 32, |s| Arc::ptr_eq(s, &window)), Some(true));
+        assert_eq!(lent(), before, "looked up again, not lent");
+        let_go_held();
+        crate::list::thin::translate_here(false);
+    }
 }

@@ -1299,7 +1299,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        // The table entries gone through keep their room (`VICTORY_MEMO_ROOM`,
+        // on; `0`: begun empty): begun empty with each recording, the map
+        // grew again draw by draw, each growth rehashing it (2 % of the
+        // translating threads' time in a profile while driving).
+        let mut entries = std::mem::take(&mut self.entries_ready);
         *self = State::default();
+        // (The map holds as much as it did until this reset anyway.)
+        if crate::toggled!("VICTORY_MEMO_ROOM") && entries.0.capacity() <= 2 * EntriesReady::MOST {
+            entries.clear();
+            self.entries_ready = entries;
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -3977,15 +3987,19 @@ impl State {
             let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
                 return Err(Afresh::View);
             };
-            let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) else {
-                return Err(Afresh::NotInPlace);
-            };
-            if !shadow.gpu(address).is_multiple_of(256) {
-                return Err(Afresh::Unaligned);
-            }
-            if !host.shows_or_unmade(index, handle, &shadow.buffer) {
-                return Err(Afresh::Stale);
-            }
+            // (The copy lent, `crate::shadow::find_with`.)
+            let fits = crate::shadow::find_with(address, u64::from(size), |shadow| {
+                if !shadow.in_place() {
+                    Err(Afresh::NotInPlace)
+                } else if !shadow.gpu(address).is_multiple_of(256) {
+                    Err(Afresh::Unaligned)
+                } else if !host.shows_or_unmade(index, handle, &shadow.buffer) {
+                    Err(Afresh::Stale)
+                } else {
+                    Ok(())
+                }
+            });
+            fits.unwrap_or(Err(Afresh::NotInPlace))?;
         }
         Ok(())
     }
@@ -4025,15 +4039,19 @@ impl State {
             let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
                 return Err(Afresh::View);
             };
-            let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) else {
-                return Err(Afresh::NotInPlace);
-            };
-            if !crate::descriptor::host::constant_raw_fits(&shadow.buffer, shadow.gpu(address)) {
-                return Err(Afresh::Unaligned);
-            }
-            if !host.shows_or_unmade(index, handle, &shadow.buffer) {
-                return Err(Afresh::Stale);
-            }
+            // (The copy lent, `crate::shadow::find_with`.)
+            let fits = crate::shadow::find_with(address, u64::from(size), |shadow| {
+                if !shadow.in_place() {
+                    Err(Afresh::NotInPlace)
+                } else if !crate::descriptor::host::constant_raw_fits(&shadow.buffer, shadow.gpu(address)) {
+                    Err(Afresh::Unaligned)
+                } else if !host.shows_or_unmade(index, handle, &shadow.buffer) {
+                    Err(Afresh::Stale)
+                } else {
+                    Ok(())
+                }
+            });
+            fits.unwrap_or(Err(Afresh::NotInPlace))?;
         }
         Ok(())
     }
@@ -5509,14 +5527,16 @@ fn fresh_constant(
     // Renderer port 5: title memory in place is the card's to read where it
     // is; nothing is copied.
     if crate::port_cbv::in_place_on() {
-        match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-            Some(shadow) => {
-                if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
-                    crate::port_cbv::in_place(size);
-                    return;
-                }
-                crate::port_cbv::copied(false);
+        // (The copy lent, `crate::shadow::find_with`.)
+        let made = crate::shadow::find_with(address, u64::from(size), |shadow| {
+            shadow.in_place().then(|| host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size))
+        });
+        match made.flatten() {
+            Some(true) => {
+                crate::port_cbv::in_place(size);
+                return;
             }
+            Some(false) => crate::port_cbv::copied(false),
             None => crate::port_cbv::copied(true),
         }
     }
@@ -5589,7 +5609,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    // (The copy lent where this thread holds it: a new reference to the same
+    // few copies from every translating thread was one shared count.)
+    let _ = crate::descriptor::host::buffer_copy_with(view, |shadow, address, len| {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -5606,7 +5628,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 }
             }
         }
-    }
+    });
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
@@ -5614,10 +5636,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
-                && t.flags() & 0x7 == 0
-            {
+            // (Its flags looked at under the resource's lock, without a new
+            // reference to the copy.)
+            if !aliased && crate::resource::host_copy_with(*resource as This, |t| t.flags() & 0x7 == 0) == Some(true) {
                 // (A texture the title writes: no target, depth or unordered
                 // access, `crate::texture::title_written`.)
                 // Of a texture the title placed, the levels the view shows.

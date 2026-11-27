@@ -78,14 +78,32 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
-    [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
+/// Each part on lines of its own: side by side, five parts shared two lines,
+/// and every thread's push took the line from the threads that pushed into
+/// the parts beside its own (2 % of the translating threads' time in a
+/// profile while driving, at the lock of a part no other thread used).
+static RETIRED: [RetiredPart; 32] = [const { RetiredPart(Mutex::new(std::collections::VecDeque::new())) }; 32];
 
-/// The calling thread's part of [`RETIRED`].
+#[repr(align(128))]
+struct RetiredPart(Mutex<std::collections::VecDeque<(u64, Retired)>>);
+
+impl std::ops::Deref for RetiredPart {
+    type Target = Mutex<std::collections::VecDeque<(u64, Retired)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// The calling thread's part of [`RETIRED`]: a translating thread has one of
+/// its own (by its lane), the others share the rest in turns.
 fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Retired)>> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const LANES: usize = 16;
     thread_local! {
-        static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
+        static PART: usize = match crate::list::thin::lane() {
+            0 => LANES + NEXT.fetch_add(1, Ordering::Relaxed) % (RETIRED.len() - LANES),
+            lane => (lane - 1) % LANES,
+        };
     }
     // (A thread that ends may come here after its locals are gone.)
     let part = PART.try_with(|p| *p).unwrap_or(0);
@@ -7021,6 +7039,35 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        // The copy looked at under the resource's lock: a new reference is
+        // taken only when the list's states do not hold it yet (a draw's
+        // textures were each taken and let go again by every translating
+        // thread, one count shared by all of them).
+        // (`VICTORY_TRANSITION_LOOK`, on; `0`: a reference taken each time.)
+        if crate::toggled!("VICTORY_TRANSITION_LOOK") {
+            let (at, texture, flags) = crate::resource::host_copy_with(resource, |copy| {
+                // SAFETY: as in `crate::resource::host_resource`; used only
+                // where the list's states hold this copy (below).
+                let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+                (std::sync::Arc::as_ptr(copy) as usize, texture, copy.flags())
+            })?;
+            let legal = legal_for(flags, wanted);
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            // Held there under the same address: the same copy, alive.
+            if let Some(held) = states.get_mut(&at) {
+                let before = std::mem::replace(&mut held.1, legal);
+                if before != legal {
+                    self.changed_something();
+                }
+                return (before != legal).then_some((texture, before));
+            }
+        }
+        self.transition_held(resource, wanted)
+    }
+
+    /// [`HostList::transition`] with a reference to the copy taken, for the
+    /// list's states to hold.
+    fn transition_held(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.

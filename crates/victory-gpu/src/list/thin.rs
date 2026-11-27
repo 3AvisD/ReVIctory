@@ -250,6 +250,12 @@ pub(crate) fn translating() -> bool {
     TRANSLATOR.get()
 }
 
+/// Tests: this thread is taken for one that translates lists.
+#[cfg(test)]
+pub(crate) fn translate_here(on: bool) {
+    TRANSLATOR.set(on);
+}
+
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
     const NAMES: [&str; 5] = ["textures made", "buffers made", "staging", "mapped waits (inside those)", "buffer-map lock waits"];
@@ -269,6 +275,9 @@ fn costs_line(frames: f64) -> String {
     out
 }
 static WORK: Condvar = Condvar::new();
+/// How long a translating thread waits for work before it lets go of what it
+/// holds and waits again.
+const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -448,7 +457,18 @@ fn start() {
                         }
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => {
+                                let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                                ready = r;
+                                // Nothing to do for a while: the copies this
+                                // thread holds (`crate::shadow::let_go_held`)
+                                // must not keep windows from going.
+                                if waited.timed_out() {
+                                    drop(ready);
+                                    crate::shadow::let_go_held();
+                                    ready = held(&READY);
+                                }
+                            }
                         }
                     }
                 };
@@ -497,7 +517,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
          submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
-         on these threads (all of them, per frame): {}",
+         on these threads (all of them, per frame): {}; {}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -508,7 +528,8 @@ pub(crate) fn line(frames: f64) {
         late[2] as f64 / 1000.0,
         HURRIED.swap(0, Relaxed) as f64 / frames,
         crate::draw::memo_line(frames),
-        costs_line(frames)
+        costs_line(frames),
+        crate::shadow::held_line(frames)
     );
 }
 

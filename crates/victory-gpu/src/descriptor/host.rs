@@ -97,16 +97,35 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
+    /// The locks, every `spread`th of them used.
     locks: Box<[Mutex<()>]>,
+    /// log2 of the locks used.
+    bits: u32,
+    spread: usize,
 }
 
 impl Made {
-    const LOCKS: usize = 1 << 14;
+    const LOCKS: u32 = 14;
+    /// Locks on lines of their own, at most (fewer for a heap of fewer slots).
+    const PADDED: u32 = 12;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+        // Each lock on lines of its own (`VICTORY_MADE_PADDED`, on; `0`:
+        // 16,384 locks of two bytes side by side, as before). Packed, 32
+        // locks shared a line: in a profile while driving, taking and letting
+        // go of them was 4 % of the translating threads' time, the line taken
+        // away while the lock was held (a slot is made under it) by threads
+        // taking its neighbours. 128 bytes apart: the cores fetch lines in
+        // pairs.
+        let (bits, spread) = if crate::toggled!("VICTORY_MADE_PADDED") {
+            (count.next_power_of_two().trailing_zeros().clamp(6, Self::PADDED), 128 / size_of::<Mutex<()>>().max(1))
+        } else {
+            (Self::LOCKS, 1)
+        };
+        let locks = (0..(1usize << bits) * spread).map(|_| Mutex::new(())).collect();
+        Made { keys, locks, bits, spread }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones,
@@ -114,8 +133,8 @@ impl Made {
     /// step are at (with one of 512 by the slot's lowest bits, they stood 2 to
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits);
+        self.locks[lock * self.spread].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -1590,17 +1609,16 @@ fn view_bytes() -> bool {
 
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
+/// `None`: `shadow` itself, as nearly always.
 fn view_home(
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
     start: u64,
     len: u64,
     (stride, raw, format): (u32, bool, u32),
-) -> std::sync::Arc<crate::shadow::Shadow> {
-    let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
-        return shadow;
-    };
+) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    let offset = shadow.offset_in(start).map(|_| shadow.offset(start))?;
     if !view_bytes() {
-        return shadow;
+        return None;
     }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
     // Pick the same copy when creating the descriptor and when refreshing it,
@@ -1610,9 +1628,9 @@ fn view_home(
     }
     let has_raw_twins = victory_shader::emit::raw_views() != 0;
     if !off_elements(offset, stride, raw, element, has_raw_twins) {
-        return shadow;
+        return None;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    crate::shadow::exact(start, len).filter(|exact| !std::sync::Arc::ptr_eq(exact, shadow))
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -3881,19 +3899,23 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
-            } else {
-                made_view(key, &view, self.at(index), self.twin(index))
-            };
-            if kept.is_none() && !self.sampler {
+            // (What the slot keeps, kept as soon as it is made: lent by this
+            // thread's cache of made views where it can be, `keep_lent`.)
+            let made = !later
+                && made_view_keep(key, &view, self.at(index), self.twin(index), |kept| match kept {
+                    KeepIt::Owned(kept) => self.keep(index, kept),
+                    KeepIt::Lent(kept) => self.keep_ref(index, kept),
+                });
+            if !made && !self.sampler {
                 null_for(&view, self.at(index));
             }
-            if kept.is_some() || !self.sampler {
+            if made || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.twin_made(index, made && twinned(&view));
+            if !made {
+                self.keep(index, None);
+            }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4235,21 +4257,39 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_with(view, |shadow, address, len| (shadow.clone(), address, len))
+}
+
+/// [`buffer_copy`], with `f` given the copy (lent where the thread holds it,
+/// `crate::shadow::find_with`) and the range.
+pub(crate) fn buffer_copy_with<T>(
+    view: &View,
+    f: impl FnOnce(&std::sync::Arc<crate::shadow::Shadow>, u64, u64) -> T,
+) -> Option<T> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
+    let kind = view_elements(view)?;
+    let mut f = Some(f);
+    // The copy the view is made on (its own bytes', or the one found).
+    let mut at_home = |shadow: &std::sync::Arc<crate::shadow::Shadow>| {
+        let f = f.take()?;
+        Some(match view_home(shadow, address, len, kind) {
+            Some(own) => f(&own, address, len),
+            None => f(shadow, address, len),
+        })
+    };
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(out) = crate::shadow::find_with(base, width, &mut at_home)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        return out;
     }
-    let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+    crate::shadow::find_with(address, len, at_home).flatten()
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4398,23 +4438,39 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
 fn buffer_srv(
     address: u64,
     len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    // (The copy lent where this thread holds it, `crate::shadow::find_with`.)
+    crate::shadow::find_with(address, len, |found| {
+        let mut desc = desc;
+        let unit = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { &mut desc.Anonymous.Buffer };
+        let start = address + own.FirstElement * unit;
+        let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+        match view_home(found, start, u64::from(own.NumElements) * unit, kind) {
+            // Its own bytes: it begins where they do.
+            Some(home) => {
+                own.FirstElement = 0;
+                buffer_srv_on(&home, 0, desc, at, twin)
+            }
+            None => buffer_srv_on(found, found.offset(address), desc, at, twin),
+        }
+    })
+    .flatten()
+}
+
+/// [`buffer_srv`] on the copy `shadow`, where the view's memory begins
+/// `offset` bytes in.
+fn buffer_srv_on(
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    offset: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let mut offset = shadow.offset(address);
-    let unit = element_size(&desc);
-    // SAFETY: a buffer view's union member.
-    let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
-        // Its own bytes: it begins where they do.
-        (shadow, offset) = (home, 0);
-        own.FirstElement = 0;
-    }
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
@@ -4434,7 +4490,7 @@ fn buffer_srv(
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
-        if element == 0 || offset % element != 0 {
+        if element == 0 || !offset.is_multiple_of(element) {
             once!(
                 offset,
                 element,
@@ -4505,33 +4561,48 @@ fn buffer_srv(
 fn buffer_uav(
     address: u64,
     len: u64,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    // (The copy lent where this thread holds it, `crate::shadow::find_with`.)
+    crate::shadow::find_with(address, len, |found| {
+        let mut desc = desc;
+        let unit = {
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { desc.Anonymous.Buffer };
+            if b.StructureByteStride > 0 {
+                u64::from(b.StructureByteStride)
+            } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+                4
+            } else {
+                crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+            }
+        };
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { &mut desc.Anonymous.Buffer };
+        let start = address + own.FirstElement * unit;
+        let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+        match view_home(found, start, u64::from(own.NumElements) * unit, kind) {
+            // Its own bytes: it begins where they do.
+            Some(home) => {
+                own.FirstElement = 0;
+                buffer_uav_on(&home, start, desc, at, twin)
+            }
+            None => buffer_uav_on(found, address, desc, at, twin),
+        }
+    })
+    .flatten()
+}
+
+/// [`buffer_uav`] on the copy `shadow`, of memory at `address`.
+fn buffer_uav_on(
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let unit = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        }
-    };
-    // SAFETY: a buffer view's union member.
-    let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
-    let mut address = address;
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
-        // Its own bytes: it begins where they do.
-        (shadow, address) = (home, start);
-        own.FirstElement = 0;
-    }
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -4558,7 +4629,7 @@ fn buffer_uav(
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
-        if element == 0 || offset % element != 0 {
+        if element == 0 || !offset.is_multiple_of(element) {
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
@@ -4843,8 +4914,8 @@ fn make_twinned(
     let host = host()?;
     let device = &host.device;
     match view {
-        &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
+        // (The copy lent where this thread holds it, `crate::shadow::find_with`.)
+        &View::Constant(address, size) => crate::shadow::find_with(address, u64::from(size), |shadow| {
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
                 // Renderer port 5: shaders read constant buffers as raw bytes
@@ -4871,7 +4942,8 @@ fn make_twinned(
                 }
             }
             Some(Some(shadow.buffer.clone()))
-        }
+        })
+        .flatten(),
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
@@ -7610,19 +7682,77 @@ fn mirror_cache_on() -> bool {
     crate::toggled!("VICTORY_MIRROR_CACHE")
 }
 
+/// What a slot made by [`made_view`] is to keep: the host resource it views,
+/// as [`make_twinned`] gave it, or lent by this thread's [`MirrorCache`].
+enum KeepIt<'a> {
+    Owned(Kept),
+    Lent(Option<&'a ID3D12Resource>),
+}
+
+/// Whether a slot made from this thread's [`MirrorCache`] keeps the
+/// resource the cache holds without a reference of its own when it keeps
+/// that one already (`VICTORY_KEEP_LENT`, on; `0`: a new reference handed
+/// out each time, let go again at once when the slot held the same). The
+/// title's per-draw views lie in a few big buffers: the slot held the same
+/// buffer nearly always, and taking and letting go of a reference to it from
+/// every translating thread was one count all of them shared (3 % of their
+/// time in a profile while driving).
+fn keep_lent() -> bool {
+    crate::toggled!("VICTORY_KEEP_LENT")
+}
+
+/// [`made_view`], with what the slot is to keep handed to `keep` (lent where
+/// it can be, [`keep_lent`]) instead of returned. False: not made.
+fn made_view_keep(
+    key: u64,
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    keep: impl FnOnce(KeepIt<'_>),
+) -> bool {
+    if !keep_lent() {
+        return made_view(key, view, at, twin).map(|kept| keep(KeepIt::Owned(kept))).is_some();
+    }
+    let mut keep = Some(keep);
+    made_view_with(key, view, at, twin, &mut |kept| {
+        if let Some(keep) = keep.take() {
+            keep(kept);
+        }
+    })
+}
+
 /// [`make_twinned`] for a title slot made from record `key`, from this
 /// thread's [`MirrorCache`] when it holds the view made at the same counts.
 fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<Kept> {
+    let mut out = None;
+    made_view_with(key, view, at, twin, &mut |kept| {
+        out = Some(match kept {
+            KeepIt::Owned(kept) => kept,
+            KeepIt::Lent(kept) => kept.cloned(),
+        });
+    });
+    out
+}
+
+/// [`made_view`], what the slot keeps handed to `keep` (once, if made).
+fn made_view_with(
+    key: u64,
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    keep: &mut dyn FnMut(KeepIt<'_>),
+) -> bool {
+    let owned = |kept: Option<Kept>, keep: &mut dyn FnMut(KeepIt<'_>)| kept.map(|kept| keep(KeepIt::Owned(kept))).is_some();
     if !mirror_cache_on() || !view.is_buffer() || matches!(view, View::Constant(..) | View::Placed(..)) {
-        return make_twinned(view, at, twin);
+        return owned(make_twinned(view, at, twin), keep);
     }
     let Some((address, len)) = buffer_range(view) else {
-        return make_twinned(view, at, twin);
+        return owned(make_twinned(view, at, twin), keep);
     };
     let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
-        return make_twinned(view, at, twin);
+        return owned(make_twinned(view, at, twin), keep);
     };
-    let Some(host) = host() else { return None };
+    let Some(host) = host() else { return false };
     let copy = |from: D3D12_CPU_DESCRIPTOR_HANDLE, to: D3D12_CPU_DESCRIPTOR_HANDLE| {
         // SAFETY: a slot of a heap the card does not see, and one of ours.
         unsafe { host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -7633,7 +7763,7 @@ fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Optio
             *cache = MirrorCache::new();
         }
         let Some(cache) = cache.as_mut() else {
-            return make_twinned(view, at, twin);
+            return owned(make_twinned(view, at, twin), keep);
         };
         // Memory short ([`mirror_caches_anew`]): begun anew first.
         let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
@@ -7657,7 +7787,8 @@ fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Optio
                 }
             }
             MIRROR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(kept.clone());
+            keep(KeepIt::Lent(kept.as_ref()));
+            return true;
         }
         // Full, or old: begun anew (what it kept goes with it, let go on the
         // thread of things let go later).
@@ -7670,7 +7801,9 @@ fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Optio
             }
         }
         let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
-        let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
+        let Some(kept) = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1))) else {
+            return false;
+        };
         let twinned = twinned(view);
         copy(cache.slot(place), at);
         if let Some(twin) = twin {
@@ -7680,8 +7813,10 @@ fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Optio
                 null_buffer_view(twin);
             }
         }
-        cache.made.insert(key, (place, twinned, stamp, kept.clone()));
-        Some(kept)
+        // (The cache keeps the reference made; the slot is lent it.)
+        let entry = cache.made.entry(key).insert_entry((place, twinned, stamp, kept)).into_mut();
+        keep(KeepIt::Lent(entry.3.as_ref()));
+        true
     })
 }
 
