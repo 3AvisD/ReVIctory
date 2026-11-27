@@ -276,6 +276,17 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
     }
+    // The overlay's menu may change those levels the title's own way
+    // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update
+    // calls ours first, on its thread.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn(*mut u8) = victory_hle::title_settings_update_hook;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hook is a function of ours of that signature.
+        unsafe { victory_loader::settings_hook::apply_asked(image.base(), size, hook as usize) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]

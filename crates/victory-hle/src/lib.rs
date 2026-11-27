@@ -17,6 +17,10 @@ mod image_watch;
 mod title_stream;
 #[cfg(windows)]
 mod title_settings;
+/// What the title's settings update calls first when the overlay's menu may
+/// change its quality levels (`victory_loader::settings_hook`).
+#[cfg(windows)]
+pub use title_settings::update_hook as title_settings_update_hook;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;

@@ -837,7 +837,7 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState) {
         if let Err(why) = &settings.edit {
             note(ui, why, AMBER);
         } else {
-            ui.label(RichText::new("The game's own levels; applied through its settings request, as its menu would. Changed values are pink.").size(11.5).color(FAINT));
+            ui.label(RichText::new("The game's own levels, applied by the game itself (its settings request); it remakes what depends on them, a short hitch. Changed values are pink.").size(11.5).color(FAINT));
         }
         ui.add_space(2.0);
         for k in &settings.knobs {

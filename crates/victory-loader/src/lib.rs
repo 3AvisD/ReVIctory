@@ -33,6 +33,7 @@ pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
 pub mod stream_limits;
+pub mod settings_hook;
 pub mod stream_pump;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]

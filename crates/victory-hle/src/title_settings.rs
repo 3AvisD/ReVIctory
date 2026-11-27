@@ -1,7 +1,14 @@
 //! The title's live quality levels as its settings object holds them
 //! (`VICTORY_TITLE_SETTINGS_PROBE`, on unless `0`): a line when they are
-//! first there and whenever one changes, from a look every 5 s. Reads only;
-//! nothing of the title is changed.
+//! first there and whenever one changes, from a look every second, which
+//! the overlay's menu also shows (`victory_gpu::overlay::feed`).
+//!
+//! With `VICTORY_TITLE_SETTINGS_EDIT` (on unless `0`) the menu can change them: the
+//! title's settings update calls [`update_hook`] first
+//! (`victory_loader::settings_hook`), which hands a copy of the current
+//! settings with the levels chosen to the title's own request function, on
+//! the title's thread; the update right after applies it as the title's
+//! menu would. Otherwise this reads only.
 //!
 //! The enum members of the title's settings (`directionalShadowQuality`,
 //! `volumetricsQuality`, ...) are not in `settings.xml`, so the log is the
@@ -15,6 +22,8 @@
 
 use std::time::Duration;
 
+use victory_gpu::overlay::feed::TitleKnob;
+use victory_loader::settings_hook;
 use victory_loader::title_quality::{KNOBS, TITLE};
 
 /// The manager's global and the virtual function the getter expects.
@@ -80,15 +89,24 @@ fn run(base: usize) {
         return;
     }
     let mut last: Option<Vec<u32>> = None;
+    let mut start: Option<Vec<u32>> = None;
     loop {
-        std::thread::sleep(Duration::from_secs(5));
+        // Once a second, for the overlay's menu.
+        std::thread::sleep(Duration::from_secs(1));
         let Some(now) = collection(base).and_then(levels) else { continue };
-        // The overlay's menu shows them as they are now.
-        let rows = KNOBS.iter().zip(&now).map(|(k, v)| (k.name.to_owned(), v.to_string())).collect();
-        victory_gpu::overlay::feed::publish("Title quality levels (VICTORY_TITLE_QUALITY can set them)", rows);
         // Before the settings are loaded the object is all zeros but for
-        // what the constructor set: wait for the first apply's values to
-        // hold still over two looks.
+        // what the constructor set: the first values that are not all zero
+        // and hold still over two looks are the run's start.
+        if start.is_none() && last.as_ref() == Some(&now) && now.iter().any(|&v| v != 0) {
+            start = Some(now.clone());
+        }
+        let at_start = start.as_deref().unwrap_or(&now);
+        let knobs = KNOBS
+            .iter()
+            .zip(now.iter().zip(at_start))
+            .map(|(k, (&value, &start))| TitleKnob { name: k.name, value, start, max: k.max })
+            .collect();
+        victory_gpu::overlay::feed::publish_title_settings(knobs, editable());
         if last.as_ref() != Some(&now) {
             if last.is_some() || now.iter().any(|&v| v != 0) {
                 tracing::info!(levels = %describe(&now), "title settings: the live quality levels (VICTORY_TITLE_QUALITY can set them)");
@@ -96,6 +114,93 @@ fn run(base: usize) {
             last = Some(now);
         }
     }
+}
+
+/// Whether the overlay's menu can change the levels, or why not.
+fn editable() -> Result<(), String> {
+    match settings_hook::hooked() {
+        Some(Ok(())) => Ok(()),
+        Some(Err(why)) => Err(format!("Read-only: {why}.")),
+        None => Err("Read-only: VICTORY_TITLE_SETTINGS_EDIT=0 at launch. Start the game without it to change these here (the game applies them itself).".to_owned()),
+    }
+}
+
+/// The title's settings update calls this first, on the title's thread,
+/// once a frame (`victory_loader::settings_hook`, with
+/// `VICTORY_TITLE_SETTINGS_EDIT`, on unless `0`): when the overlay's menu has asked for
+/// levels, a copy of the current settings with them goes to the title's
+/// own request function, which the update right after applies (and its
+/// listeners remake what depends on them).
+pub extern "system" fn update_hook(manager: *mut u8) {
+    if !victory_gpu::overlay::feed::title_settings_pending() {
+        return;
+    }
+    // (A panic must not unwind into the title's code.)
+    let Some(changes) = victory_gpu::overlay::feed::take_title_settings_request() else {
+        return;
+    };
+    let done = std::panic::catch_unwind(|| {
+        let base = crate::runtime::main_image().ok_or("no title image")?;
+        request(base, manager, &changes)
+    })
+    .unwrap_or_else(|_| Err("a panic in our code".to_owned()));
+    let what = match done {
+        Ok(what) => what,
+        Err(why) => {
+            tracing::warn!(why, "title settings: the menu's levels not asked of the title");
+            format!("Not applied: {why}.")
+        }
+    };
+    victory_gpu::overlay::feed::title_settings_done(what);
+}
+
+/// The settings wrapper as the title's request takes it.
+#[repr(C, align(16))]
+struct Wrapper([u8; settings_hook::WRAPPER_LEN.next_multiple_of(16)]);
+
+/// Asks the title of the image at `base` for `changes` through the request
+/// of `manager`, on the thread of its settings update.
+fn request(base: usize, manager: *mut u8, changes: &[(&'static str, u32)]) -> Result<String, String> {
+    // The manager is the one the request belongs to: its vtable's slot holds
+    // the request's thunk (compared at load with the request itself).
+    let vtable = peek(manager as usize, 8).ok_or("the manager cannot be read")? as usize;
+    if vtable != base + settings_hook::VTABLE_AT
+        || peek(vtable + settings_hook::REQUEST_SLOT, 8) != Some((base + settings_hook::TITLE.thunk_at) as u64)
+    {
+        return Err("the settings manager is not the one expected".to_owned());
+    }
+    let mut wrapper = Box::new(Wrapper([0; settings_hook::WRAPPER_LEN.next_multiple_of(16)]));
+    let mut said = Vec::new();
+    // SAFETY: the title's current settings wrapper, on the title's thread
+    // inside its own settings update (nothing changes it meanwhile); our
+    // copy is as long; each level is a 4-byte member inside it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(manager.add(settings_hook::CURRENT), wrapper.0.as_mut_ptr(), settings_hook::WRAPPER_LEN);
+        for (name, value) in changes {
+            let Some(knob) = KNOBS.iter().find(|k| k.name == *name) else { continue };
+            if *value > knob.max {
+                continue;
+            }
+            let at = settings_hook::COLLECTION + knob.offset;
+            let was = wrapper.0.as_ptr().add(at).cast::<u32>().read();
+            wrapper.0.as_mut_ptr().add(at).cast::<u32>().write(*value);
+            said.push(format!("{name} {was} -> {value}"));
+        }
+    }
+    if said.is_empty() {
+        return Ok("Nothing to apply.".to_owned());
+    }
+    type Request = unsafe extern "system" fn(*mut u8, *const u8) -> u8;
+    // SAFETY: the title's request function (its bytes compared at load), as
+    // its vtable calls it: the manager and a settings wrapper, on the thread
+    // that updates the settings. It copies what it needs (by value).
+    let changed = unsafe {
+        let request: Request = std::mem::transmute::<usize, Request>(base + settings_hook::TITLE.request_at);
+        request(manager, wrapper.0.as_ptr()) & 1 != 0
+    };
+    let what = said.join(", ");
+    tracing::info!(levels = %what, took = changed, "menu: the title's quality levels asked of its settings request (applied by its update now)");
+    Ok(if changed { format!("Applied: {what}.") } else { format!("The game saw no change: {what}.") })
 }
 
 #[cfg(test)]
@@ -108,5 +213,58 @@ mod tests {
         let line = describe(&levels);
         assert!(line.starts_with("ambientLightingQuality=0, directionalShadowQuality=1"));
         assert_eq!(line.matches('=').count(), KNOBS.len());
+    }
+
+    /// The request goes to the title's function with the manager and a copy
+    /// of the current settings holding the levels asked for, the current
+    /// ones untouched; a manager of another vtable is refused. On a fake
+    /// image: a "request" at the request's place that keeps what it got.
+    #[test]
+    fn the_request_gets_a_changed_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let shadow = KNOBS.iter().find(|k| k.name == "directionalShadowQuality").unwrap().offset;
+        let tiles = KNOBS.iter().find(|k| k.name == "localShadowQuality").unwrap().offset;
+        let at = |o: usize| (settings_hook::COLLECTION + o) as u32;
+        // mov eax, [rdx+shadow] ; mov [rcx+10h], eax ; mov eax, [rdx+tiles] ;
+        // mov [rcx+14h], eax ; mov [rcx+18h], rdx ; mov al, 1 ; ret
+        let mut code = vec![0x8b, 0x82];
+        code.extend(at(shadow).to_le_bytes());
+        code.extend([0x89, 0x41, 0x10, 0x8b, 0x82]);
+        code.extend(at(tiles).to_le_bytes());
+        code.extend([0x89, 0x41, 0x14, 0x48, 0x89, 0x51, 0x18, 0xb0, 0x01, 0xc3]);
+        // SAFETY: memory of our own: reserved, the pages used committed,
+        // written and run inside it.
+        unsafe {
+            let size = settings_hook::VTABLE_AT + 0x1000;
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            let request_page = (base + settings_hook::TITLE.request_at) & !0xfff;
+            assert_ne!(VirtualAlloc(request_page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE), std::ptr::null_mut());
+            let vtable = base + settings_hook::VTABLE_AT;
+            assert_ne!(VirtualAlloc(vtable as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE), std::ptr::null_mut());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (base + settings_hook::TITLE.request_at) as *mut u8, code.len());
+            ((vtable + settings_hook::REQUEST_SLOT) as *mut usize).write(base + settings_hook::TITLE.thunk_at);
+            let mut manager = vec![0u8; 0x3000];
+            let m = manager.as_mut_ptr();
+            (m as *mut usize).write(vtable);
+            let current = m.add(settings_hook::CURRENT + settings_hook::COLLECTION);
+            current.add(shadow).cast::<u32>().write(0);
+            current.add(tiles).cast::<u32>().write(2);
+            let said = request(base, m, &[("directionalShadowQuality", 3), ("noSuchLevel", 1), ("localShadowQuality", 9)]).unwrap();
+            assert_eq!(said, "Applied: directionalShadowQuality 0 -> 3.");
+            // The copy had the new level and the old one where the value was
+            // refused; the current settings are as they were.
+            assert_eq!(m.add(0x10).cast::<u32>().read(), 3);
+            assert_eq!(m.add(0x14).cast::<u32>().read(), 2);
+            assert_ne!(m.add(0x18).cast::<usize>().read(), m as usize + settings_hook::CURRENT);
+            assert_eq!(m.add(0x18).cast::<usize>().read() % 16, 0);
+            assert_eq!(current.add(shadow).cast::<u32>().read(), 0);
+            // Another object: refused, nothing called.
+            m.add(0x10).cast::<u32>().write(0);
+            (m as *mut usize).write(vtable + 8);
+            assert!(request(base, m, &[("directionalShadowQuality", 3)]).is_err());
+            assert_eq!(m.add(0x10).cast::<u32>().read(), 0);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

@@ -209,8 +209,15 @@ for one look in the menu (and the settings probe's log line after changing it).
   not joaat hashes anywhere in the executable, so it cannot be found by them; and since the
   data settles the question, a probe would only confirm it.
 - No hotkey to switch settings live: the user asked not to lower settings for frame rate now.
-  If it is wanted later, section 3 is the mechanism (call `+0x2244bf0` on the title's thread with
-  a modified copy; byte-verify the function's entry before using it).
+  The overlay's menu (F1, "Game settings") now changes them when the user picks levels there
+  (`VICTORY_TITLE_SETTINGS_EDIT`, on unless `0`), through section 3's mechanism: the update
+  `+0xcab420` calls ours first (`victory_loader::settings_hook`; its first 5 bytes, `push rsi ;
+  sub rsp, 20h`, become a jump), which copies manager+0x848 (0x6f8 bytes), sets the levels in
+  the copy's collection (+0x450) and calls `+0x2244bf0(manager, copy)` on that thread, right
+  before the update looks at +0x2488. The copy function (`+0x1d70750`) copies field by field and
+  the one string (+0x668, `+0x47eb00`) by value, so a byte copy of the current wrapper is a valid
+  argument and can be freed after. The update's, the thunk's and the request's bytes are
+  compared at load, the manager's vtable slot +0xb0 before each call.
 - If in-game graphics control is wanted later, the realistic routes are the console's own
   graphics-mode slider (section 5) and, beyond it, a layer-side switch built on the request
   function (section 3) with the levels `VICTORY_TITLE_QUALITY` already knows.
