@@ -13,6 +13,8 @@ pub fn set_main_image(base: usize) {
     crate::image_watch::start(base);
     #[cfg(windows)]
     crate::title_stream::start(base);
+    #[cfg(windows)]
+    crate::title_settings::start(base);
 }
 
 pub fn main_image() -> Option<usize> {

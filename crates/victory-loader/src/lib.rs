@@ -34,6 +34,7 @@ pub mod resolution;
 pub mod resolve;
 pub mod stream_limits;
 pub mod stream_pump;
+pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
