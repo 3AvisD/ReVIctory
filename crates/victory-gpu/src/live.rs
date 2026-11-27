@@ -187,13 +187,17 @@ pub(crate) static OVERLAY_SCALE: LiveF32 = LiveF32::new("VICTORY_OVERLAY_SCALE",
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
-    /// With its range and the decimals shown.
-    Number { value: &'static LiveF32, min: f32, max: f32, decimals: usize },
+    /// With its range, the decimals shown and its unit ("ms", "×", "m"; ""
+    /// for none).
+    Number { value: &'static LiveF32, min: f32, max: f32, decimals: usize, unit: &'static str },
 }
 
 /// A switch the menu can change.
 pub(crate) struct Entry {
     pub(crate) group: &'static str,
+    /// What the menu calls it.
+    pub(crate) label: &'static str,
+    /// One or two sentences, shown when the pointer rests on it.
     pub(crate) description: &'static str,
     pub(crate) kind: Kind,
     /// Run after a change (makes it take effect where a read alone does not).
@@ -232,85 +236,102 @@ fn frame_interval_changed() {
     crate::frame::interval_changed();
 }
 
+const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, unit: &'static str) -> Kind {
+    Kind::Number { value, min, max, decimals, unit }
+}
+
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
     static ENTRIES: [Entry; 13] = [
         Entry {
             group: "Lighting",
-            description: "The indirect light's stand-in: the estimate's share, or the constant (0: the title's own output). Only with VICTORY_AMBIENT set at the start. F6/F7 step it.",
-            kind: Kind::Number { value: &AMBIENT_LEVEL, min: 0.0, max: 3.0, decimals: 2 },
+            label: "Indirect light",
+            description: "The stand-in for the traced indirect light: the estimate's share, or the constant. 0 leaves the title's own output. F6 / F7 step it.",
+            kind: number(&AMBIENT_LEVEL, 0.0, 3.0, 2, "×"),
             apply: None,
         },
         Entry {
             group: "Lighting",
-            description: "Shade the stand-in's light in creases (F8).",
+            label: "Crease shading",
+            description: "Darken the stand-in's light in corners and creases, from the scene's depth (F8).",
             kind: Kind::Bool(&AMBIENT_SHADED),
             apply: None,
         },
         Entry {
             group: "Lighting",
+            label: "Crease strength",
             description: "How dark creases get.",
-            kind: Kind::Number { value: &AMBIENT_STRENGTH, min: 0.0, max: 3.0, decimals: 2 },
+            kind: number(&AMBIENT_STRENGTH, 0.0, 3.0, 2, "×"),
             apply: None,
         },
         Entry {
             group: "Lighting",
-            description: "How far around a point creases are looked for, in metres.",
-            kind: Kind::Number { value: &AMBIENT_RADIUS, min: 0.05, max: 3.0, decimals: 2 },
+            label: "Crease radius",
+            description: "How far around a point creases are looked for.",
+            kind: number(&AMBIENT_RADIUS, 0.05, 3.0, 2, "m"),
             apply: None,
         },
         Entry {
             group: "Lighting",
-            description: "The most the air scatters, as a multiple of the light around (0: what the title has).",
-            kind: Kind::Number { value: &AMBIENT_AIR, min: 0.0, max: 8.0, decimals: 2 },
+            label: "Air glow limit",
+            description: "The most the air scatters, as a multiple of the light around (the brown veil at sunset). 0 keeps the title's.",
+            kind: number(&AMBIENT_AIR, 0.0, 8.0, 2, "×"),
             apply: None,
         },
         Entry {
             group: "Lighting",
-            description: "How fast the slow mean of the light around follows, time constant in ms (0: 0.04 of the way a frame).",
-            kind: Kind::Number { value: &AMBIENT_SETTLE_MS, min: 0.0, max: 5000.0, decimals: 0 },
+            label: "Light settle time",
+            description: "How fast the light around follows when you walk in or out. 0: a fixed share a frame, as before.",
+            kind: number(&AMBIENT_SETTLE_MS, 0.0, 5000.0, 0, "ms"),
             apply: None,
         },
         Entry {
             group: "Lighting",
-            description: "A change of the light around by more than this factor is taken at once (0: never).",
-            kind: Kind::Number { value: &AMBIENT_JUMP, min: 0.0, max: 20.0, decimals: 1 },
+            label: "Snap above",
+            description: "A change of the light around by more than this factor is taken at once, as a new room is. 0: never.",
+            kind: number(&AMBIENT_JUMP, 0.0, 20.0, 1, "×"),
             apply: None,
         },
         Entry {
             group: "Frame pacing",
-            description: "Our frame clock ticks at the interval below in place of the title's. Without VICTORY_FRAME_INTERVAL_MS at the start the title's own limiter stays at its rate: a shorter interval than the title's then gains nothing.",
+            label: "Frame rate cap",
+            description: "Our frame clock ticks at the interval below in place of the title's. Without VICTORY_FRAME_INTERVAL_MS at launch the title's own limiter stays at its rate, so only slowing down works.",
             kind: Kind::Bool(&FRAME_INTERVAL_SET),
             apply: Some(frame_interval_changed),
         },
         Entry {
             group: "Frame pacing",
-            description: "Our frame clock's interval in ms (16.667: 60 a second; 0: no wait).",
-            kind: Kind::Number { value: &FRAME_INTERVAL_MS, min: 0.0, max: 200.0, decimals: 3 },
+            label: "Frame interval",
+            description: "Our frame clock's interval: 16.667 ms is 60 fps, 33.333 is 30, 0 does not wait.",
+            kind: number(&FRAME_INTERVAL_MS, 0.0, 100.0, 2, "ms"),
             apply: Some(frame_interval_changed),
         },
         Entry {
             group: "Pipelines",
-            description: "How long a title frame may wait for host pipelines being made, in ms over all threads.",
-            kind: Kind::Number { value: &PIPELINE_WAIT_MS, min: 0.0, max: 10000.0, decimals: 0 },
+            label: "Pipeline wait",
+            description: "How long a title frame may wait for host pipelines being made (all threads together); past it the draw is skipped this frame.",
+            kind: number(&PIPELINE_WAIT_MS, 0.0, 10000.0, 0, "ms"),
             apply: None,
         },
         Entry {
             group: "Textures",
-            description: "A texture refresh that finds the runtime remapping title memory reads through the kernel instead of waiting.",
+            label: "Don't wait for remaps",
+            description: "A texture refresh that finds the runtime remapping memory reads through the kernel instead of waiting; such a texture may show a frame later.",
             kind: Kind::Bool(&TEXTURE_NO_WAIT),
             apply: None,
         },
         Entry {
             group: "Textures",
-            description: "Hash textures written through other views every check for a while (videos, loading screens), not every eighth frame.",
+            label: "Hot textures",
+            description: "Textures written through other views (videos, loading screens) are checked every frame for a while, not every eighth.",
             kind: Kind::Bool(&TEXTURE_HOT),
             apply: None,
         },
         Entry {
             group: "Overlay",
-            description: "The overlay's size.",
-            kind: Kind::Number { value: &OVERLAY_SCALE, min: 0.5, max: 3.0, decimals: 2 },
+            label: "Overlay size",
+            description: "The HUD's and the menu's size (it also follows the picture's height).",
+            kind: number(&OVERLAY_SCALE, 0.5, 3.0, 2, "×"),
             apply: None,
         },
     ];

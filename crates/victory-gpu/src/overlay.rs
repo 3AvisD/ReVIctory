@@ -20,6 +20,8 @@
 pub mod feed;
 pub mod input;
 pub(crate) mod paint;
+#[cfg(all(test, feature = "diagnostics"))]
+mod shots;
 pub(crate) mod ui;
 
 use std::sync::OnceLock;

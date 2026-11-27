@@ -434,8 +434,7 @@ impl Panel {
     fn run(&mut self, host: &Host, list: &HostList, size: (u32, u32), pixels_per_point: f32, menu: bool, hud: bool) {
         let ctx = self.ctx.get_or_insert_with(|| {
             let ctx = egui::Context::default();
-            ctx.set_visuals(egui::Visuals::dark());
-            ctx.style_mut(|s| s.visuals.window_fill = egui::Color32::from_rgba_unmultiplied(20, 22, 28, 242));
+            ui::apply_style(&ctx);
             ctx
         });
         let points = egui::vec2(size.0 as f32 / pixels_per_point, size.1 as f32 / pixels_per_point);
