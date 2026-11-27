@@ -384,7 +384,7 @@ pub(crate) fn line(frames: f64) {
     let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
-         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms",
+         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms; per-draw work found done (VICTORY_DRAW_MEMO): {}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -393,6 +393,7 @@ pub(crate) fn line(frames: f64) {
         late[0] as f64 / frames,
         late[1] as f64 / 1000.0 / frames,
         late[2] as f64 / 1000.0,
+        crate::draw::memo_line(frames)
     );
 }
 
