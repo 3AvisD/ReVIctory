@@ -58,13 +58,20 @@
 #               -Exe is not needed with it.
 # -WarmAll      as -Warm, for every pipeline the runs ever recorded (VICTORY_PIPELINE_BOOK=1), drawn
 #               with or not: what new areas will ask for. Long the first time (an hour or so); it
-#               goes on where it was stopped.
+#               goes on where it was stopped. Run it once more after updating to the warm that keeps
+#               to 8 processes: earlier warms started 21, and AMD's driver keeps what only 10
+#               processes of one executable compile at a time where the runs read it. What earlier
+#               warms made is made again; most of it comes from the driver's cache in a few ms
+#               (2,000 in 3 s), the rest is what the runs would have compiled.
+#               Do not play while a warm runs: with 10 victory.exe processes or more, the run
+#               neither finds nor keeps what the driver compiled before.
 # -Shaders      instead of playing, translate every shader into the cache ("victory shaders") with
 #               the very settings the same switches play with: needed before -Warm with -Cbv.
 #               -Exe is not needed with it.
-# -Jobs N       with -Warm/-WarmAll: N compile processes at once (default: two thirds of the
-#               logical cores); with -Shaders: N translating threads (default: every core). Run "victory shaders" first after a translator change, so the
-#               processes do not each translate the shaders they need.
+# -Jobs N       with -Warm/-WarmAll: N pipelines made at once (default: two thirds of the logical
+#               cores), on threads of at most 8 processes (VICTORY_WARM_PROCESSES); with -Shaders:
+#               N translating threads (default: every core). Run "victory shaders" first after a
+#               translator change, so the processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(

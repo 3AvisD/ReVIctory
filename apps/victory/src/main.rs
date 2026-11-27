@@ -135,7 +135,10 @@ enum Command {
     /// for this invocation.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Pipelines made at once (default: two thirds of the logical cores),
+        /// on threads of at most 8 processes: AMD's driver keeps what only 10
+        /// processes of one executable compile at a time where the runs read
+        /// it (`VICTORY_WARM_PROCESSES` sets the processes).
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -150,6 +153,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (Threads such a process makes them on.)
+        #[arg(long, hide = true, default_value_t = 1)]
+        threads: usize,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -248,7 +254,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, threads } => warm::run(jobs, limit, again, used, these, threads),
         Command::Run {
             exe,
             unimplemented,

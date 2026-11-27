@@ -83,6 +83,42 @@ The refusals were written down as made, so no warm made them again and runs
 compiled them at their first draw; warm now makes such a pipeline again alone
 (commit "Warm: a pipeline the host refuses...").
 
+## Where compiled pipelines are kept (2026-11-27)
+
+AMD's driver keeps compiled pipelines in `%LOCALAPPDATA%\AMD\DxcCache`, a cache
+for each executable file name (`<hash>.9cec24b6.71efbc0e.14e5ca64.<n>.parc`,
+with a smaller `a4a986a3` file beside each part), in ten parts. No size limit
+was found (nothing in the driver's registry keys; victory.exe's ten parts hold
+9.6 GB and still grow). A process takes the first part no other process of the
+executable holds, and reads all ten. **The eleventh process at a time gets a
+cache of other names (`…dfbc5524…1ca2d36e…`) that it alone reads**: it compiles
+everything, and nothing it compiles is found by the others. Measured with a
+test executable (one 750 ms compute pipeline per process): of eleven processes
+holding the cache and a twelfth beside them, the first ten's pipelines came
+back alone in 0.6 ms, the eleventh's and twelfth's were compiled again (680,
+780 ms); an eleventh process beside ten compiled one the ten held (560 ms).
+
+The warm started two thirds of the logical cores' processes, 21 on the 9950X3D:
+4.5 GB of victory.exe's cache is in such other files (created at the start of
+a full warm). Of 117 pipelines the runs had found slow and that are not on the
+early list, 20 were compiled again in a process of their own (0.2 to 3.9 s
+each); of 297 at random, 2. The warm now keeps to 8 processes (fewer when other
+victory.exe processes run), each making pipelines on several threads, and marks
+what it made `<fingerprint>/kept` in `warm-done.txt`: the first warm after it
+makes everything again, most of it from the driver's cache (2,000 in 3 s,
+against 9 s for the earlier warm at 8 processes of one thread).
+
+The host's pipeline library holds no compiled code on this driver: 964 bytes
+for a pipeline whose compile took 790 ms (`GetCachedBlob`: 954 bytes), and a
+load from a library made by an executable of another name (whose cache the
+driver keeps apart) succeeds after compiling the pipeline again (790 ms; the
+same with the cached blob). A library or blob store of ours cannot outlast the
+driver's cache; what it gives is a quicker look-up (0.2 ms against 0.6 to
+0.9 ms for a creation the driver's cache answers). The runs now log where each
+pipeline's code came from, told apart by time (`VICTORY_PIPELINE_CACHED_MS`,
+100): from our library, from our library but compiled again, from the driver's
+cache, compiled fresh.
+
 ## Instruction coverage
 
 `victory shader-info --ops` over shaders.rpf: 26,698 programs, 44.4 M

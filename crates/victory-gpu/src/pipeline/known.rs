@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -325,23 +325,89 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
+/// The parts AMD's driver (RX 9070 XT, 32.0.32029) keeps its disk cache of
+/// compiled pipelines in, for each executable (by its file name, under
+/// `%LOCALAPPDATA%\AMD\DxcCache`, `<name hash>.<…>.<n>.parc`, n = 0 to 9).
+/// A process takes the first part no other process holds and keeps it while
+/// it lives; it reads all ten. The eleventh process of one executable at a
+/// time gets a cache of other names (another second word in the file
+/// names), which no process that has one of the ten reads, and it does not
+/// read the ten: it compiles every pipeline, and what it compiles is compiled
+/// again by the runs. Measured (2026-11-27): eleven processes
+/// of one executable holding the cache and a twelfth started beside them,
+/// each compiling a pipeline of its own (500 to 800 ms); afterwards, alone,
+/// the first ten's came from the cache in 0.6 ms, the eleventh's and the
+/// twelfth's were compiled again (680 and 780 ms); and an eleventh process
+/// beside ten compiled one the ten parts held (560 ms, against 0.6 alone). A warm of 21 processes
+/// left 4.5 GB in such a cache beside the 9.6 GB of the ten parts, and 20 of
+/// 117 pipelines the runs had found slow (outside the early list) were
+/// compiled again in a process of its own (0.2 to 3.9 s each), against 2
+/// of 297 at random.
+pub const DRIVER_CACHE_PARTS: usize = 10;
+
+/// How many other processes of this executable (by file name) run now:
+/// each holds one of the driver's cache parts ([`DRIVER_CACHE_PARTS`]).
+pub fn others_of_this_executable() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let Some(name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+    else {
+        return 0;
+    };
+    let me = std::process::id();
+    let mut count = 0;
+    // SAFETY: a snapshot we close; entries of the size the calls ask for.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            if exe == name && entry.th32ProcessID != me {
+                count += 1;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    count
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file) on
+/// `threads` threads, and lets each go again: the driver's cache on disk
+/// keeps them. `each` is told the number before, and what came of it after:
+/// milliseconds and whether there is one (from any of the threads, one at a
+/// time).
 ///
-/// Returns the number of a pipeline the host refused while others were still
-/// to come, at which it stopped without telling `each` how it went: in many
-/// processes at once, AMD's driver (RX 9070 XT, 32.0.32029) refuses some
-/// pipelines it makes alone, now with "out of memory", now with its device
-/// removed, after which it refuses every one (44 of 10,000 in one warm, at
-/// 21 processes; all 10 tried alone were made). The caller makes it again
-/// alone and the rest in a process of its own.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) -> Option<usize> {
+/// Returns the numbers of pipelines the host refused while others were still
+/// to come, at which the threads stopped (each finishing the one it was
+/// making) without telling `each` how they went: in many processes at once,
+/// AMD's driver (RX 9070 XT, 32.0.32029) refuses some pipelines it makes
+/// alone, now with "out of memory", now with its device removed, after
+/// which it refuses every one (44 of 10,000 in one warm, at 21 processes;
+/// all 10 tried alone were made). The caller makes them again alone and the
+/// rest in a process of their own.
+pub fn make(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    each: impl FnMut(usize, Option<(f64, bool)>) + Send,
+) -> Vec<usize> {
+    use std::os::windows::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     fault_log::start();
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return None };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -349,35 +415,76 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+    // A shader several pipelines share is read and translated once.
+    let shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>> = Mutex::new(HashMap::new());
+    let shader = |stage: &'static str, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+        if let Some(s) = shaders.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
+            return Some(s.clone());
+        }
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
-    for (at, n) in which.iter().enumerate() {
-        let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
-        fault_log::making(*n);
-        let began = std::time::Instant::now();
-        let parsed = parse(entry, &mut read);
-        let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
-        if !made {
-            fault_log::refused(*n);
-            if parsed.is_some() && at + 1 < which.len() {
-                return Some(*n);
+        let mut done = 0;
+        while done < bytes.len() {
+            match file.seek_read(&mut bytes[done..], at + done as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => done += n,
             }
         }
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let s = super::shader(stage, &bytes);
+        shaders.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
+        Some(s)
+    };
+    let each = Mutex::new(each);
+    let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let refused = Mutex::new(Vec::new());
+    // one: returns after one pipeline.
+    let work = |one: bool| {
+        while !stop.load(Ordering::Relaxed) {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&n) = which.get(at) else { return };
+            let Some(entry) = entries.get(&n) else { continue };
+            tell(n, None);
+            fault_log::making(n);
+            let began = std::time::Instant::now();
+            let parsed = parse(entry, &shader);
+            let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
+            if !made {
+                fault_log::refused(n);
+                // Others still to come, here or on another thread.
+                if parsed.is_some() && (at + 1 < which.len() || threads > 1) {
+                    stop.store(true, Ordering::Relaxed);
+                    refused.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                    return;
+                }
+            }
+            tell(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+            if one {
+                return;
+            }
+        }
+    };
+    let threads = threads.clamp(1, which.len().max(1));
+    if threads == 1 {
+        work(false);
+    } else {
+        // The first alone: the driver opens its cache with it (some 400 ms,
+        // in which the other threads would wait for it, and each count as slow).
+        work(true);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| work(false));
+            }
+        });
     }
-    None
+    refused.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    shader: &impl Fn(&'static str, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -388,7 +495,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(shader(STAGES.get(usize::from(head[0]))?, &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -555,22 +662,27 @@ mod fault_log {
 
     static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
     static BEGAN: OnceLock<Instant> = OnceLock::new();
-    static MAKING: AtomicUsize = AtomicUsize::new(usize::MAX);
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    static MAKER: AtomicU32 = AtomicU32::new(0);
+    /// The threads making pipelines and the pipeline each is making.
+    static MAKERS: [(AtomicU32, AtomicUsize); 64] = [const { (AtomicU32::new(0), AtomicUsize::new(usize::MAX)) }; 64];
 
     pub(super) fn start() {
         use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
-        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         let Some(path) = std::env::var_os("VICTORY_WARM_FAULTS") else { return };
         if FILE.set(path.into()).is_err() {
             return;
         }
         let _ = BEGAN.set(Instant::now());
-        // SAFETY: a plain query.
-        MAKER.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
         // SAFETY: a handler that lives as long as the process.
         unsafe { AddVectoredExceptionHandler(1, Some(fault)) };
+    }
+
+    /// The pipeline thread `thread` is making, if it makes them.
+    fn made_by(thread: u32) -> Option<usize> {
+        MAKERS
+            .iter()
+            .find(|(t, _)| t.load(Ordering::Relaxed) == thread)
+            .map(|(_, n)| n.load(Ordering::Relaxed))
     }
 
     /// Pipeline `n` has no host pipeline (the reason is in the process's log).
@@ -584,8 +696,18 @@ mod fault_log {
     }
 
     pub(super) fn making(n: usize) {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         if FILE.get().is_some() {
-            MAKING.store(n, Ordering::Relaxed);
+            // SAFETY: a plain query.
+            let thread = unsafe { GetCurrentThreadId() };
+            let slot = MAKERS.iter().find(|(t, _)| t.load(Ordering::Relaxed) == thread).or_else(|| {
+                MAKERS
+                    .iter()
+                    .find(|(t, _)| t.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+            });
+            if let Some((_, making)) = slot {
+                making.store(n, Ordering::Relaxed);
+            }
             COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -622,13 +744,14 @@ mod fault_log {
         };
         // SAFETY: a plain query.
         let thread = unsafe { GetCurrentThreadId() };
+        let making = made_by(thread);
         let line = format!(
             "pipeline {} (number {} in this process) at {:.0} ms: thread {} ({}, library call {}), {} address {:#x}, at {place}\n",
-            MAKING.load(Ordering::Relaxed),
+            making.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
             COUNT.load(Ordering::Relaxed),
             BEGAN.get().map_or(0.0, |b| b.elapsed().as_secs_f64() * 1e3),
             thread,
-            if thread == MAKER.load(Ordering::Relaxed) { "the one making pipelines" } else { "another" },
+            if making.is_some() { "one making pipelines" } else { "another" },
             super::super::library::call_of(thread).unwrap_or("none"),
             if record.ExceptionInformation[0] == 0 { "reading" } else { "writing" },
             record.ExceptionInformation[1],
