@@ -169,7 +169,11 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    ///
+    /// Lock-free since the views threads and translators made slots side by
+    /// side (`keep` and `kept_in` a tenth of the views threads' time, 2026-11-27):
+    /// each slot holds one reference, as a raw pointer.
+    kept: Box<[std::sync::atomic::AtomicPtr<std::ffi::c_void>]>,
     /// Where the search for free dynamic slots starts, per lane (the
     /// threads that translate lists each have their own, [`lane`]; every
     /// other thread the first), and which are taken (by lists not yet reset).
@@ -1638,6 +1642,20 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+impl Drop for HostHeap {
+    /// The references its slots held ([`HostHeap::keep`]).
+    fn drop(&mut self) {
+        use windows::core::Interface;
+        for slot in self.kept.iter() {
+            let raw = slot.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+            if !raw.is_null() {
+                // SAFETY: the slot owned this reference.
+                drop(unsafe { ID3D12Resource::from_raw(raw) });
+            }
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1762,7 +1780,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: (0..count + extra).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
             next: Mutex::new(([u32::MAX; LANES], vec![false; extra as usize])),
             chunk_out: (0..extra.div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             lane_chunks: (0..LANES).map(|_| LaneChunk(Mutex::new((u32::MAX, 0)))).collect(),
@@ -2293,7 +2311,7 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && self.keeps(index)
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -3072,22 +3090,22 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
+        // The same again: nothing to retire.
+        let raw = resource.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw);
+        if slot.load(Acquire) == raw {
+            return;
+        }
+        let old = slot.swap(resource.map_or(std::ptr::null_mut(), Interface::into_raw), AcqRel);
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        if !old.is_null() {
+            // SAFETY: the slot owned this reference.
+            crate::host::retire_resource(unsafe { ID3D12Resource::from_raw(old) });
         }
     }
 
@@ -3096,25 +3114,29 @@ impl HostHeap {
     /// it go again touched the resource's count from every translating
     /// thread at once.)
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource.cloned())
-        };
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        if slot.load(std::sync::atomic::Ordering::Acquire) == resource.map_or(std::ptr::null_mut(), Interface::as_raw) {
+            return;
         }
+        self.keep(index, resource.cloned());
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        use windows::core::Interface;
+        let raw = self.kept.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: a reference the slot held when read; one it let go since
+        // is retired, alive until the submissions running then have finished
+        // (`crate::host::retire_resource`), so another may be taken now.
+        unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()
+    }
+
+    /// Whether slot `index` holds a resource.
+    fn keeps(&self, index: u32) -> bool {
+        self.kept.get(index as usize).is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -6423,14 +6445,13 @@ mod tests {
 pub(crate) type Held = std::collections::HashMap<usize, ID3D12Resource, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// Whether a list's dynamic slots are made null views before they are
-/// given back (`VICTORY_NULL_RELEASED`, off; `1`: on). Each list's ranges
-/// were copied over with nulls on the thread that lands flights: a fifth of
-/// its time in a profile while driving, the title's fences waiting behind
-/// it. Without it a slot given back keeps showing a view of what its list
-/// held until another list takes it; no list that ran reads it again (the
-/// held resources go once the submissions running have finished).
+/// given back (`VICTORY_NULL_RELEASED`, on; `0`: not). Done on
+/// `victory-later`, before the slots are given back (`crate::draw::State`):
+/// on the thread that lands flights it was a fifth of that thread's time.
+/// Without it a slot given back shows what its list held, freed later, to a
+/// shader that picks a slot by a wrong index (session n02).
 pub(crate) fn null_released() -> bool {
-    std::env::var_os("VICTORY_NULL_RELEASED").is_some_and(|v| v == "1")
+    crate::toggled!("VICTORY_NULL_RELEASED")
 }
 
 /// Whether lists hold what their tables show ([`Held`]).

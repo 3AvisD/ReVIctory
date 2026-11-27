@@ -416,10 +416,9 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    hosted_with(this, true, |(_, twin)| twin.as_ref().map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })).flatten()
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -1620,6 +1619,16 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_with(this, make, Made::clone)
+}
+
+/// [`hosted`], with `f` given the host side under the resource's lock instead
+/// of a new reference to it: callers that only look (its texture, its state)
+/// took and let go of the shared count of the same few textures from every
+/// translating thread at once (with the lock, a twentieth of their time in a
+/// profile while driving).
+#[cfg(windows)]
+fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1751,7 +1760,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    made.clone()
+    made.as_ref().map(f)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -1763,9 +1772,8 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
     // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    hosted_with(this, false, |(host, _)| unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
@@ -2474,11 +2482,11 @@ pub(crate) fn placed_textures() -> u64 {
 #[cfg(windows)]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
-    let (host, _) = hosted(this, true)?;
-    let before = host
-        .state
-        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
-    (before != wanted).then(|| (host.texture.as_raw(), before))
+    hosted_with(this, true, |(host, _)| {
+        let before = host.state.swap(wanted, std::sync::atomic::Ordering::Relaxed);
+        (before != wanted).then(|| (host.texture.as_raw(), before))
+    })
+    .flatten()
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2491,13 +2499,12 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
     // `let_go_idle` takes it: only from a texture the title fills, that no
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    hosted_with(this, true, |(host, _)| unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
 /// Whether `this` is a valid title resource created by this runtime.

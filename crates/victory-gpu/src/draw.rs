@@ -487,9 +487,6 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         self.let_go_held();
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
     }
 }
 
@@ -497,15 +494,44 @@ impl State {
     /// Before its dynamic slots are given back: those its tables made so are
     /// made null, and what they showed is let go once the submissions
     /// running now have finished (`crate::descriptor::host::Held`).
+    ///
+    /// Then its dynamic slots are given back. With slots to make null, all
+    /// of it goes to `victory-later` in that order (nulls, slots given back,
+    /// what they showed retired): on the landing thread it was a fifth of
+    /// that thread's time, and without the nulls a slot given back showed
+    /// freed memory to a shader that picks a slot by a wrong index (the
+    /// device loss of session n02, `HostHeap::constant_at`).
     fn let_go_held(&mut self) {
         crate::descriptor::host::list_views_done(self.recording);
         let started = std::time::Instant::now();
         let had = !self.nulled.is_empty() || !self.held.is_empty();
-        for (heap, first, n) in self.nulled.drain(..) {
-            crate::descriptor::null_dynamic(heap, first, n);
-        }
-        if !self.held.is_empty() {
-            crate::host::retire(std::mem::take(&mut self.held));
+        let nulled = std::mem::take(&mut self.nulled);
+        let dynamic = std::mem::take(&mut self.dynamic);
+        let held = std::mem::take(&mut self.held);
+        if nulled.is_empty() {
+            for (heap, first, n) in dynamic {
+                crate::descriptor::release_dynamic(heap, first, n);
+            }
+            if !held.is_empty() {
+                crate::host::retire(held);
+            }
+        } else {
+            struct Sent(crate::descriptor::host::Held);
+            // SAFETY: D3D12 objects are free-threaded; each is let go once.
+            unsafe impl Send for Sent {}
+            let held = Sent(held);
+            crate::host::later(move || {
+                let held = held;
+                for (heap, first, n) in nulled {
+                    crate::descriptor::null_dynamic(heap, first, n);
+                }
+                for (heap, first, n) in dynamic {
+                    crate::descriptor::release_dynamic(heap, first, n);
+                }
+                if !held.0.is_empty() {
+                    crate::host::retire(held.0);
+                }
+            });
         }
         if had {
             LET_GO_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -554,9 +580,6 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         self.let_go_held();
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
         // (Freed on `victory-later`: a frame's tables freed one by one were a
         // tenth of the landing thread's time.)
         let room = self.fresh_tables.len();
