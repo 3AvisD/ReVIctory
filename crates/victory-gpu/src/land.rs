@@ -115,7 +115,10 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Of the pages with a new byte, those in write-combined title memory
+    /// (`crate::watch::write_combined`).
+    pub(crate) const NEW_PAGES_WC: usize = 26;
+    pub(crate) const COUNT: usize = 27;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -173,8 +176,8 @@ pub(crate) fn log(frames: f64) {
         ms(stat::REST),
     );
     tracing::info!(
-        "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
-         {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
+        "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB; \
+         {:.0} of them in write-combined memory, {:.1} MB), {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
          (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
          held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
         s[stat::PIECES],
@@ -182,6 +185,8 @@ pub(crate) fn log(frames: f64) {
         s[stat::PAGES],
         s[stat::NEW_PAGES],
         mb(s[stat::NEW_PAGES] * PAGE as f64),
+        s[stat::NEW_PAGES_WC],
+        mb(s[stat::NEW_PAGES_WC] * PAGE as f64),
         mb(s[stat::NEW_BLOCKS] * 32.0),
         mb(s[stat::DWORDS] * 4.0),
         s[stat::BESIDE],
@@ -617,6 +622,7 @@ unsafe fn piece_at(
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
+    let mut new_pages_wc = 0u64;
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
@@ -650,6 +656,7 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            new_pages_wc += u64::from(crate::watch::write_combined(title + from, title + from + n));
             if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
@@ -671,6 +678,7 @@ unsafe fn piece_at(
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
     count(stat::NEW_PAGES, new_pages);
+    count(stat::NEW_PAGES_WC, new_pages_wc);
     count(stat::NEW_BLOCKS, blocks);
     count(stat::DWORDS, dwords);
     count(stat::MISSING, missing);

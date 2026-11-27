@@ -1722,6 +1722,26 @@ fn gpu_only_freed(at: usize, len: usize) {
     }
 }
 
+/// Title memory the title asked to be write-combined (its protection's
+/// 0x400): memory its CPU writes and seldom reads. Only counted for now
+/// (`crate::land`'s line): the title's CPU does read some of it (readback
+/// rings, the water maps), so nothing is left out for it.
+static WRITE_COMBINED: Bits = Bits::new();
+static ANY_WRITE_COMBINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title reserved or committed `[at, at + len)` write-combined.
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
+        WRITE_COMBINED.set(block);
+    }
+    ANY_WRITE_COMBINED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether `[start, end)` lies in write-combined title memory (by blocks).
+pub(crate) fn write_combined(start: usize, end: usize) -> bool {
+    ANY_WRITE_COMBINED.load(std::sync::atomic::Ordering::Acquire) && WRITE_COMBINED.all(start / BLOCK, end.div_ceil(BLOCK))
+}
+
 /// A bit per block of the address space, in pieces made when first needed
 /// and never let go.
 struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);

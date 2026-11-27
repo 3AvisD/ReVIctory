@@ -197,6 +197,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked == GPU_ONLY_PROTECTION && asked_kind == GPU_ONLY_KIND && flags == GPU_ONLY_FLAGS {
         victory_gpu::title_memory_gpu_only(at as usize, size);
     }
+    // Write-combined memory (counted: how much of what is put back lies in
+    // it, `victory_gpu::title_memory_write_combined`).
+    if !at.is_null() && asked & WRITE_COMBINED != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -206,6 +211,8 @@ pub extern "system" fn XMemVirtualAlloc(
 const GPU_ONLY_PROTECTION: u32 = 0x2404;
 const GPU_ONLY_KIND: u32 = 0x2040_2000;
 const GPU_ONLY_FLAGS: u64 = 0x23;
+/// The console protection's bit for memory the CPU reaches write-combined.
+const WRITE_COMBINED: u32 = 0x400;
 
 /// What the title asks its memory to be (the console's protection, with the
 /// bits that say how each processor reaches it: 0x200 uncached, 0x400
