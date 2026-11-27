@@ -200,11 +200,11 @@ for one look in the menu (and the settings probe's log line after changing it).
 
 ## Not done, and why
 
-- No load-time patch (`VICTORY_TITLE_MENUS`): nothing in the executable cleanly enables a
+- No load-time patch (a "title menus" switch was considered): nothing in the executable cleanly enables a
   menu (no menu flag byte, no platform compare, no argument that opens one), and the Graphics
   page's texts are not in the data, so letting the category through would show an untitled,
   unlabeled page.
-- No settings-menu probe (`VICTORY_TITLE_MENU_PROBE`): the data provider that builds the
+- No settings-menu probe (a "menu probe" switch was considered): the data provider that builds the
   categories was not located. Its binding names (`settings_menu`, `Categories`, item kinds) are
   not joaat hashes anywhere in the executable, so it cannot be found by them; and since the
   data settles the question, a probe would only confirm it.
