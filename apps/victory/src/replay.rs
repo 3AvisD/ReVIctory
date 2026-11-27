@@ -473,6 +473,30 @@ fn names(folder: &std::path::Path, known: &std::path::Path) -> Result<()> {
             lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(container)));
         }
     }
+    // The others (the title's mesh programs are not in that file) from the
+    // title's files, as `--retranslate` finds them.
+    if lines.len() < wanted.len() {
+        println!("{} of {} shaders are looked for in the title's files", wanted.len() - lines.len(), wanted.len());
+        for root in crate::default_paths(Vec::new()).unwrap_or_default() {
+            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
+                let size = entry.metadata().map_or(0, |m| m.len());
+                if lines.len() == wanted.len() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
+                    continue;
+                }
+                let Ok(data) = std::fs::read(entry.path()) else { continue };
+                for source in crate::shader::sources(&data) {
+                    let Some(bytes) = source.bytes() else { continue };
+                    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                    if let Some(stage) = wanted.get(&hash)
+                        && !lines.contains_key(&hash)
+                    {
+                        let traces = if traces_rays(&bytes) { " traces" } else { "" };
+                        lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(&bytes)));
+                    }
+                }
+            }
+        }
+    }
     let path = play::find(folder)?.join("names.txt");
     let text: Vec<&String> = lines.values().collect();
     std::fs::write(&path, text.iter().map(|l| format!("{l}\n")).collect::<String>())?;
@@ -583,5 +607,13 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    #[test]
+    fn program_names() {
+        assert_eq!(super::program_name(b"\0\x01CS_TraceRays_Mixed_a911b49c_Wrapped\0"), "CS_TraceRays_Mixed");
+        assert_eq!(super::program_name(b"x PS_Clear_Wrapped y"), "PS_Clear");
+        assert_eq!(super::program_name(b"nothing here"), "unnamed");
+        assert!(!super::traces_rays(b"not a container"));
     }
 }

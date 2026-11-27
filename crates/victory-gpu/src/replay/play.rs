@@ -1739,7 +1739,46 @@ impl Player {
                 self.delta_parts[i].push((d, total - later.last().map_or(0, |l| l.1)));
             }
         }
-        if total > 0 {
+        // Where the card has no room for them (capture-2: 1.5 GB of 16, with
+        // the copies to restore from over the budget), they stay in the PC's
+        // memory, written there directly: the card reads them from there, as
+        // it reads what the CPU writes in the title.
+        // (The copies to restore from are made after this, at most the size
+        // of the contents.)
+        let masters: u64 = self.frame.contents.iter().map(|c| c.len).sum();
+        if total > 0 && self.room().is_some_and(|room| room < total + masters + (1 << 30)) {
+            let (buffer, map) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_FLAG_NONE)?;
+            let map = map as usize;
+            let next = AtomicUsize::new(0);
+            let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        while let Some(((to, _), len, from)) = later.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            // SAFETY: this part's own bytes of the mapping.
+                            let into = unsafe { std::slice::from_raw_parts_mut((map + *to as usize) as *mut u8, *len as usize) };
+                            let done = if *from == ZERO {
+                                into.fill(0);
+                                Ok(())
+                            } else {
+                                read_at(&file, into, *from)
+                            };
+                            if let Err(e) = done {
+                                failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e).context("the capture's changes by the CPU");
+            }
+            self.deltas = Some(buffer);
+            self.notes.push(format!(
+                "the CPU's changes ({} MB) are read from the PC's memory: the card has no room for them",
+                total >> 20
+            ));
+        } else if total > 0 {
             let (buffer, _) = gpu::buffer(
                 &self.device,
                 D3D12_HEAP_TYPE_DEFAULT,
@@ -3259,13 +3298,19 @@ impl Player {
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
-        for (delta, lists) in &s.steps {
+        // What each list sent is, for `--wait-lists`.
+        let mut names: Vec<String> = Vec::new();
+        let mut place = 0;
+        for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
+                names.push(format!("the copies before submission {i}"));
             }
             let mut all = Vec::new();
             for l in lists {
                 all.push(cast(&l.list)?);
+                names.push(format!("list {place} (submission {i})"));
+                place += 1;
             }
             if !all.is_empty() {
                 submissions.push(all);
@@ -3290,8 +3335,17 @@ impl Player {
         // does that too, and it hangs nothing. Said, and the rest goes on.
         let errors = |player: &Player| {
             let said = player.info.as_ref().map(debug_messages).unwrap_or_default();
-            let (tolerated, fatal): (Vec<String>, Vec<String>) =
-                said.into_iter().partition(|m| m.contains("GPU-BASED VALIDATION") && m.contains("Incompatible"));
+            // So do shaders that use a view of the one kind as the other
+            // (a view of a buffer or texture either way: the same memory).
+            let views = |m: &str| {
+                m.contains("Descriptor type doesn't match")
+                    && ["D3D12_DESCRIPTOR_RANGE_TYPE_SRV", "D3D12_DESCRIPTOR_RANGE_TYPE_UAV"]
+                        .iter()
+                        .all(|k| m.contains(k))
+            };
+            let (tolerated, fatal): (Vec<String>, Vec<String>) = said
+                .into_iter()
+                .partition(|m| m.contains("GPU-BASED VALIDATION") && (m.contains("Incompatible") || views(m)));
             for m in tolerated {
                 tracing::warn!("{m}");
             }
@@ -3318,12 +3372,12 @@ impl Player {
                 for l in all {
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
                     if let Err(e) = self.worker.idle() {
-                        return Err(anyhow!(e).context(format!("the card was lost in list {sent} sent{}", self.lost())));
+                        return Err(anyhow!(e).context(format!("the card was lost in {}{}", names.get(sent).map_or("a list", String::as_str), self.lost())));
                     }
                     // (Errors found as it was sent: the rest is not sent.)
                     let said = errors(self);
                     if !said.is_empty() {
-                        bail!("the debug layer found errors sending list {sent}, so the rest was not sent: {}", said.join("; "));
+                        bail!("the debug layer found errors sending {}, so the rest was not sent: {}", names.get(sent).map_or("a list", String::as_str), said.join("; "));
                     }
                     sent += 1;
                 }
@@ -3841,6 +3895,14 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_named() {
+        let names = read_names("0873f80dd84a3c5c compute CS_RaytraceShadows_Mixed traces\nab mesh MS_Ped\n\nbad\n");
+        assert_eq!(names["0873f80dd84a3c5c"], "CS_RaytraceShadows_Mixed (traces)");
+        assert_eq!(names["ab"], "MS_Ped");
+        assert_eq!(names.len(), 2);
+    }
 
     #[test]
     fn memory_is_made_resident() {
