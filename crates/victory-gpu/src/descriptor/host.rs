@@ -1092,10 +1092,15 @@ impl TextureQueue {
         )
     }
 
-    /// When slot `index` began to wait, whether it waited for its memory, and
-    /// when a look last found that away.
-    fn since(&self, index: u32) -> Option<(u64, bool, u64)> {
-        self.slots.get(&index).map(|w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away))
+    /// When slot `index` began to wait, whether it waited for its memory,
+    /// when a look last found that away, and whether this look is a timed
+    /// one ([`TextureQueue::later`]) rather than one news of the slot
+    /// asked for (a write, [`TextureQueue::changed`]; both start the looks
+    /// again from 0) or a look again after an upload.
+    fn since(&self, index: u32) -> Option<(u64, bool, u64, bool)> {
+        self.slots.get(&index).map(|w| {
+            (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.looks > 0 && w.checked.2 == 0)
+        })
     }
 
     fn remove(&mut self, index: u32) {
@@ -2101,7 +2106,7 @@ impl HostHeap {
     /// was brought up to date: due again from frame `again` (uploaded with
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
-    pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64)> {
+    pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64, bool)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).since(index)
     }
 
@@ -5966,6 +5971,26 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot whose look found its memory away is looked at next by the
+    /// clock (a timed look, for `crate::texlate`'s count of what only such
+    /// looks find), until news of it (memory mapped under it, a write)
+    /// makes the next look one that news asked for.
+    #[test]
+    fn a_look_after_one_that_found_the_memory_away_is_a_timed_one_until_news() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let (_, waited, _, looked) = q.since(7).unwrap();
+        assert!(!waited && !looked, "the first look is the write's");
+        let write = q.due(1, 8)[0].1;
+        q.later(7, write, 1, 16);
+        let (_, waited, _, looked) = q.since(7).unwrap();
+        assert!(waited && looked);
+        // Memory mapped under it: woken, still counted as having waited.
+        q.changed(7, 2, 3);
+        let (_, waited, _, looked) = q.since(7).unwrap();
+        assert!(waited && !looked);
     }
 
     /// Textures of which only the smallest levels are held, packed into

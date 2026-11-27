@@ -28,9 +28,16 @@ pub(crate) enum Kind {
     /// The last look that found a slot's memory away to its upload: how
     /// late its memory's arrival was noticed, at most.
     Noticed = 5,
+    /// The same, for the slots found there by a timed look (their memory
+    /// came with no news of it: no write of the slot, nothing mapped under
+    /// it that the runtime told of), not woken by such news: what the
+    /// looks' cadence (`VICTORY_TEXTURE_LOOK_MS`, `VICTORY_TEXTURE_LOOK_CAP`)
+    /// costs. Their count, set against the waited ones', is the share of
+    /// arrivals only a look finds.
+    Looked = 6,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 /// Upper bounds of the buckets, in ms (the last is open).
 const BOUNDS: [u64; 14] = [16, 33, 66, 100, 166, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, u64::MAX];
 
@@ -112,6 +119,7 @@ pub(crate) fn line() -> String {
         "upload to a new texture shown",
         "first viewed in part to shown whole",
         "last look that found the memory away to the upload",
+        "the same, found by a timed look (no news of the memory)",
     ];
     let mut parts = Vec::new();
     for (k, name) in NAMES.iter().enumerate() {

@@ -2758,10 +2758,13 @@ impl State {
                 served = false;
                 break;
             }
-            if let Some((since, waited, away)) = host.texture_slot_since(index) {
+            if let Some((since, waited, away, looked)) = host.texture_slot_since(index) {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                if looked {
+                    note(Kind::Looked, away);
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -5301,19 +5304,52 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 /// The longest wait, in milliseconds, between two looks at a texture slot
-/// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset: about
-/// four seconds counted in passes, as before). The looks back off 1, 2, 4,
-/// ... frames up to it. Measured (run light-22, `crate::texlate`): from
-/// the last look that found a slot's memory away to its upload, half under
-/// 0.5 s but nine in ten under 32 s: the memory had come long before.
+/// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset:
+/// [`LOOK_CAP_MS`], or with `VICTORY_TEXTURE_LOOK_CAP=0` about four seconds
+/// counted in passes, as before). The looks back off 1, 2, 4, ... frames up
+/// to it. Measured (run light-22, `crate::texlate`): from the last look
+/// that found a slot's memory away to its upload, half under 0.5 s but nine
+/// in ten under 32 s: the memory had come long before.
 fn look_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
+    let asked = *MS.get_or_init(|| {
         let ms = std::env::var("VICTORY_TEXTURE_LOOK_MS").ok()?.trim().parse::<u64>().ok().filter(|&ms| ms > 0)?;
         tracing::info!(ms, "texture slots waiting for their memory are looked at at least this often (VICTORY_TEXTURE_LOOK_MS)");
         Some(ms)
+    });
+    // (Asked each pass: an A/B run turns the switch on and off.)
+    asked.or_else(|| {
+        if !crate::toggled!("VICTORY_TEXTURE_LOOK_CAP") {
+            return None;
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                ms = LOOK_CAP_MS,
+                "texture slots waiting for their memory are looked at at least this often (VICTORY_TEXTURE_LOOK_CAP; 0: up to 256 frames apart, as before)"
+            )
+        });
+        Some(LOOK_CAP_MS)
     })
 }
+
+/// [`look_ms`] by default (`VICTORY_TEXTURE_LOOK_CAP`, on unless 0).
+/// "Four seconds counted in passes" was 256 frames: the pass runs several
+/// times a frame, so the time since the last one is a few milliseconds.
+/// That is 8.5 s at the world's 30 frames a second and 17-21 s at its 12-15
+/// (play-20261127-013509: "the last look that found the memory away to the
+/// upload" a mean of 2.6 s, nine in ten under 8 s; waited for memory, a
+/// mean of 6.7 s, where DirectStorage's requests take 4 ms and their status
+/// entries are written 5 ms after they are enqueued, stream-20261126-224848).
+/// Most slots that waited are found by such a look, not woken by news of
+/// their memory (31,000 slots made due by mapped ranges for 108,000 that
+/// waited). A look at a slot whose memory is away is a lookup in the
+/// runtime's record of its views and costs no bytes: the world's 10,000-15,000
+/// such slots are some 1,000 looks a frame at 15 frames a second, where
+/// the pass found 1,000-13,000 away every five seconds (and spent 1-3 ms
+/// a frame on its uploads); "passed over unmapped" in the frame line counts
+/// them.
+const LOOK_CAP_MS: u64 = 1000;
 
 /// The milliseconds of a frame lately (a mean over the last frames), from
 /// the pass's frame number and clock.
