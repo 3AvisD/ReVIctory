@@ -3084,14 +3084,15 @@ mod stale_tests {
 }
 
 /// Copies of windows outside buffers let go since the start, and their
-/// bytes.
-static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// bytes; and how often the caches of made views were begun anew for want
+/// of memory ([`let_go_idle`]).
+static LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn windows() -> [u64; 3] {
+pub(crate) fn windows() -> [u64; 4] {
     let asked: u64 = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         loose
@@ -3103,7 +3104,7 @@ pub(crate) fn windows() -> [u64; 3] {
             })
             .sum()
     };
-    [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
+    [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked, LET_GO[2].load(Ordering::Relaxed)]
 }
 
 /// For the memory line, of the windows alive: the bytes of their pages
@@ -3199,7 +3200,19 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_ram());
+    // Under 4 GiB left (free memory or commit): what the translating threads'
+    // caches of made views keep goes too, every 2 s at most, so the windows
+    // only those caches hold can go at the next sweeps.
+    if idle_ms < 10_000 {
+        static ANEW: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = ANEW.load(Ordering::Relaxed);
+        if now >= last + 2_000 && ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            crate::descriptor::host::mirror_caches_anew();
+            LET_GO[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()

@@ -7542,6 +7542,21 @@ struct MirrorCache {
     made: std::collections::HashMap<u64, (u32, bool, (u64, u64), Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The frame it was last begun anew in.
     begun: u64,
+    /// [`MIRROR_ROUND`] when it was begun anew.
+    round: u64,
+}
+
+/// Moved on when the PC's memory runs short ([`mirror_caches_anew`]): every
+/// thread's [`MirrorCache`] then begins anew at its next use.
+static MIRROR_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Has every thread's [`MirrorCache`] begin anew at its next use, letting go
+/// of the host copies its views keep. Each of the twelve translating threads
+/// keeps up to 32,768 views for up to 240 frames (10 s), and a window of
+/// title memory one of them keeps is not let go (`crate::shadow::let_go_idle`
+/// sees it held): with the commit running out, that is 10 s more of windows.
+pub(crate) fn mirror_caches_anew() {
+    MIRROR_ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl MirrorCache {
@@ -7570,7 +7585,14 @@ impl MirrorCache {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(MirrorCache { heap, start, step, made: Default::default(), begun: crate::frame::current() })
+            Some(MirrorCache {
+                heap,
+                start,
+                step,
+                made: Default::default(),
+                begun: crate::frame::current(),
+                round: MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed),
+            })
         }
     }
 
@@ -7613,6 +7635,16 @@ fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Optio
         let Some(cache) = cache.as_mut() else {
             return make_twinned(view, at, twin);
         };
+        // Memory short ([`mirror_caches_anew`]): begun anew first.
+        let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+        if cache.round != round {
+            cache.round = round;
+            cache.begun = crate::frame::current();
+            let old = std::mem::take(&mut cache.made);
+            if !old.is_empty() {
+                crate::host::later(move || drop(old));
+            }
+        }
         if let Some((place, twinned, made_at, kept)) = cache.made.get(&key)
             && *made_at == stamp
         {
