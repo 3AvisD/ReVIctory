@@ -74,13 +74,26 @@ with the presented one.
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
-| `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
-| `--debug-layer` | D3D12's debug layer; its errors in the report |
+| `--breadcrumbs` | the system's breadcrumbs and page-fault data (device-removed data) |
+| `--debug-layer` | D3D12's debug layer; its errors in the report. Lists it finds wrong as they are made are not sent; `VICTORY_REPLAY_GBV=1` adds GPU-based validation (very slow) |
+| `--load-only` | makes the objects and puts their contents back (copies alone), and stops |
+| `--names <known-shaders.bin>` | only writes `names.txt` in the capture: each title shader's program name from its container (the cache's `pipelines\known-shaders.bin`, then the title's files, `VICTORY_GAME_DIR`), and `traces` for those that run the ray-tracing node test. Reports then name pipelines by it, detailed timing lists the costliest lists, and `--skip-shader` takes the names (`"(traces)"`: every program that traces rays) |
 
 Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
+
+**A capture not replayed before**: the RX 9070 XT does not recover from a page
+fault (a hang of the whole machine is possible). First `--load-only
+--debug-layer --breadcrumbs`, then `--debug-layer --breadcrumbs --wait-lists`
+with `VICTORY_REPLAY_GBV=1` (and `--only` for a few lists at a time): each
+list is sent alone and waited for, and the run stops at the first list the
+validation finds wrong (shaders that read a texture in another layout, or a
+view of one kind as the other, are only said). Loading waits for each stage;
+a card lost says the stage or list, the debug layer's errors and, with
+`--breadcrumbs`, the fault's address with the resources there (by capture id)
+and where the lists stopped.
 
 ## What draws a pixel
 
@@ -136,9 +149,15 @@ The `--diverge` family runs the recorded copies without the merge.
 ## Limits
 
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,
-  ray tracing, render passes, enhanced barriers, predication, stream output,
+  ray tracing, render passes, predication, stream output,
   `ClearUnorderedAccessView`, shading rate, newer creation methods
   (`CreateCommittedResource1` and on).
+- Enhanced barriers (`ID3D12GraphicsCommandList7::Barrier`; the host layer
+  makes global ones) are recorded and replayed as they were; layouts they give
+  textures are not followed as states are. Captures made before this have
+  them under "not recorded"; such a capture replays without those waits.
+- Memory the host made not resident (`VICTORY_WAIT_RESIDENT`) is made
+  resident.
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB; resources of other queues' work.
 - Texture states come from the barriers seen. A resource that overlaps the
