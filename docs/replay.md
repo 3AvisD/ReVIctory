@@ -79,7 +79,11 @@ with the presented one.
 | `--load-only` | makes the objects and puts their contents back (copies alone), and stops |
 | `--names <known-shaders.bin>` | only writes `names.txt` in the capture: each title shader's program name from its container (the cache's `pipelines\known-shaders.bin`, then the title's files, `VICTORY_GAME_DIR`), and `traces` for those that run the ray-tracing node test. Reports then name pipelines by it, detailed timing lists the costliest lists, and `--skip-shader` takes the names (`"(traces)"`: every program that traces rays) |
 
-Use the median of several loops; the first is slower. An experiment that
+Use the median of several loops (9), with `--awake`: without it the card's
+clocks fall between runs (capture-2: 49-51 ms instead of 33.9, with loops from
+43 to 56 ms), and the first loops are slower anyway. Watch the note on the
+card's memory: over the budget, the system moves memory and single passes
+become 20-30 times slower (docs/card-time.md). An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.

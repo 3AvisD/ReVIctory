@@ -1,0 +1,195 @@
+# Where the card's time goes (capture-2)
+
+Measured on 2026-11-27 by replaying `C:\victory-captures\capture-2` (one frame
+of the dorm, recorded with `VICTORY_RECORD_ALWAYS=1`, `-Fast -Stream`,
+`VICTORY_PRECISE_BARRIERS=0`) on the RX 9070 XT (RDNA4, 16 GB, driver
+32.0.32029.2010), game closed. `victory replay` (docs/replay.md), `diag`
+build, program names from `--names`. The title's lists of other queues (1,145
+relay copies) are not in the capture.
+
+## How to measure
+
+    victory replay <capture> --names <cache>\pipelines\known-shaders.bin   # once
+    victory replay <capture> --awake --loops 9 --timing detailed --top 40
+    victory replay <capture> --awake --loops 9 --compare <experiment>
+
+**`--awake` is needed.** Without it the card's clocks fall between the
+replay's runs and submissions: the same frame took 49-51 ms (loops from 43 to
+56 ms) instead of 33.9 ms, and differences of a few ms were noise. The first
+two or three loops are still slow (50, 41, 36 ms); use the median of 9.
+
+**The card's memory budget must not be exceeded.** With its copies to
+restore from on the card the replay used 14.4 GB of a 13.3 GB budget; the
+system then moved memory to the PC's, and one dispatch of the title,
+`CS_ScreenProbes_ActivateRays`, took 22.8 ms instead of 0.8 (frame 74-83 ms).
+The copies lie in the PC's memory now (11.7 GB used). The report says when it
+is over the budget: such times are not the card's.
+
+## The frame
+
+| | ms |
+|---|---:|
+| frame on the card, first list's start to last list's end (median of 9, `--awake`) | **33.9** |
+| lists of the frame running | 29.3 |
+| copies that stand for what the CPU wrote between submissions (the replay's) | 2.6 |
+| card idle between the 50 submissions | 2.1 |
+
+The game's own figure for these settings is ~30 ms (34 ms busy median in the
+smoothest runs of 2026-11-27 with precise barriers); the replay agrees.
+
+By kind of command (detailed timing, a command's time from the end of the one
+before; timestamps add a little):
+
+| kind | ms | commands |
+|---|---:|---:|
+| dispatches | 7.92 | 1,713 |
+| indirect mesh draws | 6.68 | 6,673 |
+| indirect dispatches | 3.52 | 1,239 |
+| draws | 3.40 | 2,564 |
+| indirect draws | 2.02 | 1,064 |
+| barriers | 1.58 | 2,507 |
+| argument clamps (ours) | 1.26 | 218 |
+| copies of textures, card to card | 1.16 | 266 |
+| hash and compare passes (ours) | 0.58 | 50 |
+| clears, other copies, our lists' barriers and copies | 0.8 | |
+
+By group of programs (sums over all 1,633 pipelines the frame runs):
+
+| group | ms | commands |
+|---|---:|---:|
+| title compute (all `CS_*`) | 10.84 | 2,947 |
+| mesh pipelines | 8.69 | 8,394 |
+| vertex pipelines | 3.49 | 1,905 |
+| shadows (cascades, paraboloid, tiled) | 2.09 | 2,687 |
+| ray-traced lighting that does not trace (screen probes, irradiance cache, ray and shader binning, ray-miss shading) | 2.59 | 969 |
+| ours (clamps, compare passes) | 1.83 | 268 |
+| post (TAA, temporal, bloom, blur, composite) | 1.80 | 60 |
+| final gather, raymarched lights | 1.41 | 68 |
+| tiled lighting | 1.09 | 192 |
+| culling | 0.86 | 190 |
+| `PedTransform` mesh programs | 0.48 | 304 |
+| compute skinning | 0.28 | 227 |
+| programs that trace rays (13) | 0.12 | 17 |
+
+No single pass dominates. The costliest pipelines:
+
+| ms | commands | pipeline |
+|---:|---:|---|
+| 1.26 | 218 | victory: argument clamp (ours) |
+| 0.73 | 1 | `CS_ScreenProbes_ActivateRays` (compute 39f0e9aeb156a61c, DXIL b89d09bf82c48e70) |
+| 0.60 | 38 | `MS_VS_TransformLit` + `PS_TexturedDeferred` (mesh da22b2adfd4f76d3) |
+| 0.58 | 50 | victory: card compare (ours) |
+| 0.48 | 342 | `MSR_VS_TransformSkinD_DetailMapsOff_NoDeform` + `PS_VehicleLiveryOffDetailMapsOffDeferred_NoDeform` |
+| 0.46 | 1 | `CS_Gather_Classified_1` (compute bc6ca78d5425c179) |
+| 0.43 | 1 | `CS_FinalGather_0_1_1_0` (compute 2dc364df5d3278b8) |
+| 0.41 | 1 | `CS_TAA2_Resolve` (compute df11dcd012cd7382) |
+| 0.40 | 1 | `VS_TiledLighting` + `TL_PS_PBR_MATERIAL_TERRAIN_GLINTS` |
+| 0.35 | 127 | `VS_draw_screen_space` + `PS_draw_screen_space` |
+| 0.35 | 1 | `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` |
+| 0.30 | 1 | `CS_FinalGather_1_1_1_0` |
+| 0.25 | 1 | `CS_ScreenProbes_RadianceSpatialFilter` |
+| 0.25 | 7 | `CS_GenerateShaderBinOffsets` |
+
+The costliest lists (place in the frame): 203 (2.14 ms: `ActivateRays`,
+`GenerateMaterialMasks`), 87 (2.07: vehicles, G-buffer), 215 (1.74: final
+gather, probe resolve), 212 (1.35: probe filter, ray miss), 276 (1.31: gather
+classified), 163 (1.27: skinned cascade shadows), 235 (1.26: tiled lighting).
+
+## Experiments
+
+Each `--compare --awake --loops 9`: the frame unchanged and changed, turn by
+turn. Saving = median frame unchanged minus changed (lists busy in brackets).
+The replay's loops differ by about 0.3 ms.
+
+| experiment | saving, ms | what it says |
+|---|---:|---|
+| `--skip-clamps` (218 batched clamp passes and their scratch barriers left out; draws read arguments kept from a first run; same picture) | **1.96** (2.0) | our argument clamps cost 2 ms: 1.3 ms of passes and the full waits before them |
+| `--one-submit` (the 50 submissions as one) | **1.80** (0.1) | idle between submissions: 1.96 ms down to 0.33 |
+| `--merge-barriers` (943 barrier calls joined to the one before) | 0.85 (0.6) | barrier calls with no work between them, even with `VICTORY_JOIN_BARRIERS=1` in the capture |
+| `--no-barriers` (1,124 unordered-access barriers out; upper bound, another picture) | 0.84 (1.0) | waits for shader writes cost at most 1 ms (with legacy barriers; precise barriers already cut drains in game) |
+| `--skip-hash-passes` (50 compare/rehash dispatches out) | 0.64 (0.6) | our compare passes |
+| `--skip-shader PedTransform` (304 ped draws out; upper bound) | 1.01 (0.67) | all of the peds' mesh work, so the mesh split's 4x groups cost less than 0.7 ms |
+| `--skip-shader "(traces)"` (the 13 programs that trace rays; 17 dispatches) | 0.35 (0.35) | the trace passes cost almost nothing with the structure builder off |
+| `--buffers vram` (all buffers on the card) | not measurable | 21 GB on a 13 GB budget: 63.5 ms, the system's moves |
+| `--buffers vram --only-buffers seen=Combined` (1.9 GB) | not measurable | 13.5 GB on a 12.9 GB budget: 59 ms (dispatches 30.5 ms) |
+| `--batch-clamps` | does not apply | the host batches its clamps already (`VICTORY_INDIRECT_BATCH` default); before this fix the replay batched them again into passes that clamped nothing (picture 19.7 dB, 7 ms "saved") |
+
+What the card reads from the PC's memory could not be isolated: the frame
+does not fit in the card's budget with the title's buffers moved there (7.3 GB
+of buffers the CPU sees as cached, 1.9 GB write-combined). The budget is the
+limit: over it by 0.5-1 GB, single passes become 20-30x slower.
+
+## The ray-trace passes (structure builder off)
+
+With `VICTORY_BVH_BUILDER` unset every ray misses, yet the title dispatches its
+trace programs every frame. In capture-2 the 13 programs that run the node
+test (`--names` marks them; `CS_ScreenProbes_TraceRays_*`,
+`CS_RaytraceVBuffer_*`, `CS_RTDistantShadowTrace*`, `CS_RaytraceShadows_Mixed`,
+`CS_*GatherVBuffer_WithFar`, `CS_IrradianceCache_ShadowTrace_WithFar`,
+`CS_TraceShadowRays_Checkerboard`, `CS_LaserLightShadowRaytracing`) take
+**0.12 ms in 17 dispatches**, and leaving them all out saves 0.35 ms. Their
+indirect dispatches are sized by the title's ray budgets and end at the first
+node. Skipping them in the renderer is not worth it (where it would go:
+`pipeline.rs`'s builder rule and the dispatch in `draw.rs`, writing what a
+miss writes).
+
+The passes around them, which do not trace (screen probes, irradiance cache,
+ray and shader binning, `CS_ScreenProbe_RayMiss`, `CS_RayMiss`), take 2.6 ms,
+and final gather and raymarched lights 1.4 ms more. Their results are the
+lighting (with misses: the sky's light, and `VICTORY_AMBIENT`'s estimate built
+after `CS_ScreenProbes_TemporalResolve_*`), so they matter for the picture.
+With the builder off, what can be dropped without a change: nothing measurable.
+
+## What to change in the renderer, by what it saves
+
+1. **Keep the card's clocks up in game** (`VICTORY_CARD_AWAKE=1`,
+   `crates/victory-gpu/src/host/awake.rs`; off by default). In the replay the
+   same frame is 49-51 ms without and 33.9 ms with it. The title leaves the card
+   idle part of every frame; measure in game whether it lowers busy time there
+   as it did here (the replay idles more between its runs than the game does).
+2. **Argument clamps: 2.0 ms** (`crates/victory-gpu/src/indirect.rs`,
+   `indirect/batch.rs`, `draw.rs` `batches()`). 218 batched passes per frame,
+   each behind a full unordered-access wait. Try `VICTORY_INDIRECT_BATCH=2`
+   (a dispatch does not end a batch before the title waits) in game; skip the
+   wait before a batch when nothing wrote arguments since the last one; leave
+   out clamps of records only the title's own culling passes write once those
+   passes are known to translate.
+3. **Idle between submissions: 1.8 ms** (50 submissions a frame,
+   `crates/victory-gpu/src/host/send_stage.rs`, `queue/behind.rs`): fewer,
+   larger `ExecuteCommandLists` where the title's submissions follow each other
+   without a wait, or item 1 to keep the card busy meanwhile.
+4. **Barriers: 0.85 ms joined, 1 ms at most for all unordered-access waits**
+   (`crates/victory-gpu/src/host/rec.rs`, `list/groups.rs`). Joining across the
+   boundaries `VICTORY_JOIN_BARRIERS` keeps (our own commands between title
+   barriers) saves 0.85 ms with legacy barriers; with
+   `VICTORY_PRECISE_BARRIERS=1` (as `-Fast` plays) less is left. A capture with
+   precise barriers now replays them (enhanced barriers are recorded).
+5. **Compare/rehash passes: 0.64 ms** (`crates/victory-gpu/src/host.rs`,
+   `CARD_COMPARE`, 50 dispatches): run them only for buffers the frame's
+   shaders may have written, or less often.
+6. **Mesh split of ped programs: under 0.7 ms** (`draw.rs` `mesh_split`,
+   `victory_shader::emit::USER_MESH_SPLIT`): leaving out all ped mesh work
+   saves 0.67 ms of busy time; the 4x groups are a part of that. Low priority.
+7. **Ray-trace passes with the builder off: 0.1-0.35 ms.** Not worth it.
+8. **Card memory**: stay well under the budget. Over it by 1 GB, single passes
+   became 28x slower in the replay; the host's VRAM policy
+   (`crates/victory-gpu/src/vram.rs`, `VICTORY_VRAM_TARGET_PERCENT`) is what
+   keeps the game there.
+
+Our own work in the frame is ~5.5 ms of 33.9 (clamps 2.0, gaps 1.8, extra
+barrier calls 0.85, compare passes 0.64, our lists' copies and barriers 0.3);
+the rest is the title's (~24 ms of lists), led by its compute (10.8 ms) and
+mesh draws (8.7 ms).
+
+## The hang that blocked these measurements
+
+Every replay of capture-2 lost the card while loading, before a line was
+printed. The host layer makes its memory with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`
+and makes it resident on a queue of its own (`VICTORY_WAIT_RESIDENT`,
+`host.rs` `not_resident`); the replay made 712 of the capture's committed
+textures with the recorded flags and never resident, so the first copy of the
+capture's contents into one (texture 17, 3840x2160) was a page fault, which
+hangs this card. The replay now drops the flag (`play.rs` `heap_flags`).
+Loading waits for each stage, and a lost card is reported with the stage, the
+debug layer's errors and the device-removed data (fault address, resources
+there by capture id, where lists stopped).

@@ -513,6 +513,9 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             None => HashMap::new(),
         };
         let mut b = player.prepare(options)?;
+        // (Without, the card's clocks fall between runs: capture-2 took
+        // 49 ms a frame instead of 34, with loops from 43 to 56.)
+        let _awake = if options.awake { crate::host::awake::start(&player.device, || true) } else { None };
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
         for _ in 0..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
@@ -568,6 +571,8 @@ pub struct Player {
     masters: Vec<(u32, ID3D12Resource)>,
     /// Textures whose copy is a buffer of their subresources ([`master_copy`]).
     flat_masters: HashSet<u32>,
+    /// What the debug layer said as lists ran, for the report.
+    said: Vec<String>,
     /// What the CPU wrote between submissions, and for each submission
     /// where in it.
     deltas: Option<ID3D12Resource>,
@@ -666,6 +671,7 @@ impl Player {
             _target_heaps: Vec::new(),
             masters: Vec::new(),
             flat_masters: HashSet::new(),
+            said: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
             start: HashMap::new(),
@@ -3415,6 +3421,12 @@ impl Player {
         if let Err(e) = self.worker.idle() {
             return Err(anyhow!(e).context(format!("the card was lost running the frame{}", self.lost())));
         }
+        // What the debug layer said as the lists ran (states it checks when
+        // they are sent) goes to the report, not to the next run's check.
+        if let Some(q) = &self.info {
+            let said = debug_messages(q);
+            self.said.extend(said);
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3495,6 +3507,7 @@ impl Player {
         }
         self.picture(o, &mut report)?;
         if let Some(q) = &self.info {
+            report.notes.extend(std::mem::take(&mut self.said));
             report.notes.extend(debug_messages(q));
         }
         Ok(report)
