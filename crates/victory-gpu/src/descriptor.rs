@@ -890,6 +890,19 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Makes dynamic slots of the host heap behind the title heap at `heap` null
+/// views ([`host::Held`]), if that heap still exists.
+#[cfg(windows)]
+pub(crate) fn null_dynamic(heap: usize, first: u32, n: u32) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        host.null_range(first, n);
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

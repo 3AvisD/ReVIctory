@@ -2834,7 +2834,7 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32, held: Option<&mut Held>) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -2874,7 +2874,11 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep_ref(index, made.kept.as_ref());
+            match held {
+                // The list holds what its slots show ([`Held`]).
+                Some(held) => hold(held, made.kept.as_ref()),
+                None => self.keep_ref(index, made.kept.as_ref()),
+            }
             Some(made.listed)
         })
     }
@@ -6225,6 +6229,99 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+}
+
+/// The resources a list's fresh tables show, one reference each, held by the
+/// list until it has run (`crate::draw::State`, `VICTORY_LIST_HOLDS`, on; `0`:
+/// each dynamic slot keeps its own, [`HostHeap::keep`]). A slot keeping its
+/// own took a lock, a reference and a retirement for every entry of every
+/// table made afresh, the references to the same few resources from every
+/// translating thread at once: in a profile while moving, a fifth of those
+/// threads' time. The list's slots are made null before they are given back
+/// ([`HostHeap::null_range`]), so that none shows what the list let go of.
+/// (A slot made so keeps whatever it kept before until made otherwise.)
+pub(crate) type Held = std::collections::HashMap<usize, ID3D12Resource, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// Whether lists hold what their tables show ([`Held`]).
+pub(crate) fn list_holds() -> bool {
+    crate::toggled!("VICTORY_LIST_HOLDS")
+}
+
+/// `resource` held by `held`, a reference taken the first time.
+fn hold(held: &mut Held, resource: Option<&ID3D12Resource>) {
+    if let Some(r) = resource {
+        held.entry(windows::core::Interface::as_raw(r) as usize).or_insert_with(|| r.clone());
+    }
+}
+
+/// A block of null buffer views in a heap the card does not see, copied over
+/// ranges of slots ([`HostHeap::null_range`]).
+fn nulls() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, u32)> {
+    const N: u32 = 4096;
+    struct Block {
+        _heap: ID3D12DescriptorHeap,
+        start: usize,
+    }
+    // SAFETY: descriptor heaps are free-threaded; the block is only read.
+    unsafe impl Send for Block {}
+    // SAFETY: as above.
+    unsafe impl Sync for Block {}
+    static BLOCK: std::sync::OnceLock<Option<Block>> = std::sync::OnceLock::new();
+    let block = BLOCK.get_or_init(|| {
+        let host = host()?;
+        // SAFETY: plain object creation; views made in its own slots.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: N,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            for i in 0..N as usize {
+                null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step });
+            }
+            Some(Block { _heap: heap, start })
+        }
+    });
+    block.as_ref().map(|b| (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: b.start }, N))
+}
+
+impl HostHeap {
+    /// Slots `first..first + n` and their raw twins are null views (a
+    /// list's, before they are given back: [`Held`]).
+    pub(crate) fn null_range(&self, first: u32, n: u32) {
+        if self.sampler {
+            return;
+        }
+        let (Some(host), Some((nulls, most))) = (host(), nulls()) else {
+            return;
+        };
+        let copy = |to: u32, count: u32| {
+            let mut done = 0;
+            while done < count {
+                let k = (count - done).min(most);
+                // SAFETY: slots of our heap, and null views of a heap the
+                // card does not see.
+                unsafe {
+                    host.device
+                        .CopyDescriptorsSimple(k, self.cpu(to + done), nulls, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                };
+                done += k;
+            }
+        };
+        copy(first, n);
+        let end = (first + n).min(self.twins.len() as u32);
+        if first < end {
+            for made in &self.twins[first as usize..end as usize] {
+                made.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            copy(self.raw + first, end - first);
+        }
     }
 }
 

@@ -459,15 +459,45 @@ pub(crate) struct State {
     /// What the host list holds in each root parameter of our root
     /// signatures, graphics and compute ([`HostArgs`]).
     host_args: [HostArgs; 2],
+    /// The resources its fresh tables show (`crate::descriptor::host::Held`).
+    held: crate::descriptor::host::Held,
+    /// Its dynamic slots made so: made null before they are given back.
+    nulled: Vec<(usize, u32, u32)>,
+    /// Tables made afresh in it, and found made already.
+    table_counts: [u64; 2],
 }
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.let_go_held();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
     }
 }
+
+impl State {
+    /// Before its dynamic slots are given back: those its tables made so are
+    /// made null, and what they showed is let go once the submissions
+    /// running now have finished (`crate::descriptor::host::Held`).
+    fn let_go_held(&mut self) {
+        for (heap, first, n) in self.nulled.drain(..) {
+            crate::descriptor::null_dynamic(heap, first, n);
+        }
+        if !self.held.is_empty() {
+            crate::host::retire(std::mem::take(&mut self.held));
+        }
+        let [made, again] = std::mem::take(&mut self.table_counts);
+        if made + again > 0 {
+            TABLE_COUNTS[0].fetch_add(made, Ordering::Relaxed);
+            TABLE_COUNTS[1].fetch_add(again, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tables made afresh, and found made already in their list, since the last
+/// line ([`State::let_go_held`], [`memo_line`]).
+static TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl State {
     /// The list's submission has run (submissions are waited for): the
@@ -485,6 +515,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
+        self.let_go_held();
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3697,6 +3728,7 @@ impl State {
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                self.table_counts[1] += 1;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
@@ -3755,6 +3787,11 @@ impl State {
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.table_counts[0] += 1;
+            let holds = crate::descriptor::host::list_holds();
+            if holds {
+                self.nulled.push((std::ptr::from_ref(heap) as usize, first, n));
+            }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3780,7 +3817,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, holds.then_some(&mut self.held))
                 {
                     let kind = group
                         .entry(k)
@@ -4788,7 +4825,15 @@ pub(crate) fn memo_line(frames: f64) -> String {
             format!("{name} {:.0} of {:.0}", hits / frames, (hits + misses) / frames)
         })
         .collect();
-    format!("{}{}", parts.join(", "), if memo_on() { "" } else { " (off: all done again)" })
+    let tables = [TABLE_COUNTS[0].swap(0, Ordering::Relaxed), TABLE_COUNTS[1].swap(0, Ordering::Relaxed)];
+    format!(
+        "{}{}; tables made afresh {:.0}, found made in their list {:.0} (lists holding what they show, VICTORY_LIST_HOLDS: {})",
+        parts.join(", "),
+        if memo_on() { "" } else { " (off: all done again)" },
+        tables[0] as f64 / frames,
+        tables[1] as f64 / frames,
+        if crate::descriptor::host::list_holds() { "on" } else { "off" }
+    )
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
