@@ -77,7 +77,8 @@ in that order of size:
   code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
   is left to gain from shader code was guessed at under 1 ms.
 - An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
-  costs some, so it is off and F3 shows it.
+  costs some, so it is off and F3 shows it. It is now egui's (`VICTORY_OVERLAY`), with a
+  menu on F1 that changes some switches while playing.
 
 ## What is next
 

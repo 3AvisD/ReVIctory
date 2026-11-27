@@ -1,0 +1,360 @@
+//! Switches that can change while the title runs: each starts from its
+//! `VICTORY_*` variable (read on first use, as before) and is then an
+//! atomic the code reads where it acts, which the overlay's menu sets
+//! ([`entries`]; each change logs "menu: NAME = VALUE"). The other switches
+//! are read once at the start and the menu only shows them.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+
+/// An on/off switch.
+pub(crate) struct LiveBool {
+    pub(crate) name: &'static str,
+    init: fn() -> bool,
+    /// 0: not read yet; 1: off; 2: on.
+    state: AtomicU8,
+    /// 0: not read yet; 1: off; 2: on.
+    start: AtomicU8,
+}
+
+impl LiveBool {
+    pub(crate) const fn new(name: &'static str, init: fn() -> bool) -> LiveBool {
+        LiveBool { name, init, state: AtomicU8::new(0), start: AtomicU8::new(0) }
+    }
+
+    fn begin(&self) -> u8 {
+        let at_start = 1 + u8::from((self.init)());
+        let _ = self.start.compare_exchange(0, at_start, Relaxed, Relaxed);
+        let _ = self.state.compare_exchange(0, at_start, Relaxed, Relaxed);
+        self.state.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> bool {
+        match self.state.load(Relaxed) {
+            0 => self.begin() == 2,
+            s => s == 2,
+        }
+    }
+
+    /// What the run started with.
+    pub(crate) fn start(&self) -> bool {
+        self.get();
+        self.start.load(Relaxed) == 2
+    }
+
+    /// Sets it without a line (a hotkey that says its own).
+    pub(crate) fn store(&self, on: bool) {
+        self.get();
+        self.state.store(1 + u8::from(on), Relaxed);
+    }
+
+    /// Sets it from the menu.
+    pub(crate) fn set(&self, on: bool) {
+        if self.get() != on {
+            self.store(on);
+            tracing::info!("menu: {} = {}", self.name, u8::from(on));
+        }
+    }
+}
+
+/// A number.
+pub(crate) struct LiveF32 {
+    pub(crate) name: &'static str,
+    init: fn() -> f32,
+    /// The f32's bits; above `u32::MAX`: not read yet.
+    bits: AtomicU64,
+    start: AtomicU64,
+}
+
+const UNREAD: u64 = u64::MAX;
+
+impl LiveF32 {
+    pub(crate) const fn new(name: &'static str, init: fn() -> f32) -> LiveF32 {
+        LiveF32 { name, init, bits: AtomicU64::new(UNREAD), start: AtomicU64::new(UNREAD) }
+    }
+
+    fn begin(&self) -> u64 {
+        let at_start = u64::from((self.init)().to_bits());
+        let _ = self.start.compare_exchange(UNREAD, at_start, Relaxed, Relaxed);
+        let _ = self.bits.compare_exchange(UNREAD, at_start, Relaxed, Relaxed);
+        self.bits.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> f32 {
+        let bits = match self.bits.load(Relaxed) {
+            UNREAD => self.begin(),
+            bits => bits,
+        };
+        f32::from_bits(bits as u32)
+    }
+
+    pub(crate) fn start(&self) -> f32 {
+        self.get();
+        f32::from_bits(self.start.load(Relaxed) as u32)
+    }
+
+    pub(crate) fn store(&self, v: f32) {
+        self.get();
+        self.bits.store(u64::from(v.to_bits()), Relaxed);
+    }
+
+    pub(crate) fn set(&self, v: f32) {
+        if self.get() != v {
+            self.store(v);
+            tracing::info!("menu: {} = {}", self.name, v);
+        }
+    }
+}
+
+fn env_f32(name: &str) -> Option<f32> {
+    std::env::var(name).ok()?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// The stand-in's level for the indirect light (`crate::ambient`): the
+/// estimate's share or the constant, whichever `VICTORY_AMBIENT` set.
+pub(crate) static AMBIENT_LEVEL: LiveF32 = LiveF32::new("VICTORY_AMBIENT", ambient_at_start);
+
+#[cfg(windows)]
+fn ambient_at_start() -> f32 {
+    crate::ambient::level_at_start()
+}
+
+#[cfg(not(windows))]
+fn ambient_at_start() -> f32 {
+    0.0
+}
+
+/// The creases' shade is on.
+pub(crate) static AMBIENT_SHADED: LiveBool = LiveBool::new("VICTORY_AMBIENT_SHADE on", || true);
+/// The creases' shade: strength and radius in metres (`VICTORY_AMBIENT_SHADE`).
+pub(crate) static AMBIENT_STRENGTH: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SHADE strength", || shade_set()[0]);
+pub(crate) static AMBIENT_RADIUS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SHADE radius", || shade_set()[1]);
+/// The most the air scatters, as a multiple of the light around (0: what the
+/// title has; `VICTORY_AMBIENT_AIR`).
+pub(crate) static AMBIENT_AIR: LiveF32 =
+    LiveF32::new("VICTORY_AMBIENT_AIR", || env_f32("VICTORY_AMBIENT_AIR").filter(|v| *v > 0.0).unwrap_or(0.0));
+/// How fast the slow mean of the light around follows (time constant in ms;
+/// 0: 0.04 of the way a frame) and the factor of a change taken at once
+/// (`VICTORY_AMBIENT_SETTLE=<ms>,<jump>`).
+pub(crate) static AMBIENT_SETTLE_MS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE ms", || settle_set()[0]);
+pub(crate) static AMBIENT_JUMP: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE jump", || settle_set()[1]);
+
+fn shade_set() -> [f32; 2] {
+    let mut shade = [1.0, 0.6];
+    let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
+    for (to, v) in shade.iter_mut().zip(set.split(',')) {
+        if let Ok(v) = v.trim().parse() {
+            *to = v;
+        }
+    }
+    shade
+}
+
+fn settle_set() -> [f32; 2] {
+    let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3".to_owned());
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
+    [ms, jump]
+}
+
+/// Our frame clock's interval in place of the title's (`crate::frame`,
+/// `VICTORY_FRAME_INTERVAL_MS`): whether it is used, and the milliseconds.
+pub(crate) static FRAME_INTERVAL_SET: LiveBool =
+    LiveBool::new("VICTORY_FRAME_INTERVAL_MS set", || crate::frame::asked().is_some());
+pub(crate) static FRAME_INTERVAL_MS: LiveF32 = LiveF32::new("VICTORY_FRAME_INTERVAL_MS", || {
+    crate::frame::asked().map_or(33.333, |d| d.as_secs_f32() * 1000.0)
+});
+/// The waiting for host pipelines allowed per title frame
+/// (`crate::pipeline` make, `VICTORY_PIPELINE_WAIT_MS`).
+pub(crate) static PIPELINE_WAIT_MS: LiveF32 = LiveF32::new("VICTORY_PIPELINE_WAIT_MS", || {
+    let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(500);
+    tracing::info!(millis, "host pipeline wait budget per frame");
+    millis as f32
+});
+/// Texture refreshes (`crate::texture`): not waiting for the runtime's
+/// remapping, and hot textures.
+pub(crate) static TEXTURE_NO_WAIT: LiveBool =
+    LiveBool::new("VICTORY_TEXTURE_NO_WAIT", || std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"));
+pub(crate) static TEXTURE_HOT: LiveBool =
+    LiveBool::new("VICTORY_TEXTURE_HOT", || std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"));
+/// The overlay's size (`VICTORY_OVERLAY_SCALE`).
+pub(crate) static OVERLAY_SCALE: LiveF32 = LiveF32::new("VICTORY_OVERLAY_SCALE", || {
+    env_f32("VICTORY_OVERLAY_SCALE").filter(|v| (0.25..=4.0).contains(v)).unwrap_or(1.0)
+});
+
+/// What kind of value an entry has.
+pub(crate) enum Kind {
+    Bool(&'static LiveBool),
+    /// With its range and the decimals shown.
+    Number { value: &'static LiveF32, min: f32, max: f32, decimals: usize },
+}
+
+/// A switch the menu can change.
+pub(crate) struct Entry {
+    pub(crate) group: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) kind: Kind,
+    /// Run after a change (makes it take effect where a read alone does not).
+    pub(crate) apply: Option<fn()>,
+}
+
+impl Entry {
+    pub(crate) fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Bool(b) => b.name,
+            Kind::Number { value, .. } => value.name,
+        }
+    }
+
+    /// Back to what the run started with.
+    pub(crate) fn reset(&self) {
+        match self.kind {
+            Kind::Bool(b) => b.set(b.start()),
+            Kind::Number { value, .. } => value.set(value.start()),
+        }
+        if let Some(apply) = self.apply {
+            apply();
+        }
+    }
+
+    /// Whether it differs from what the run started with.
+    pub(crate) fn changed(&self) -> bool {
+        match self.kind {
+            Kind::Bool(b) => b.get() != b.start(),
+            Kind::Number { value, .. } => value.get() != value.start(),
+        }
+    }
+}
+
+fn frame_interval_changed() {
+    crate::frame::interval_changed();
+}
+
+/// The switches the menu can change, in the order shown.
+pub(crate) fn entries() -> &'static [Entry] {
+    static ENTRIES: [Entry; 13] = [
+        Entry {
+            group: "Lighting",
+            description: "The indirect light's stand-in: the estimate's share, or the constant (0: the title's own output). Only with VICTORY_AMBIENT set at the start. F6/F7 step it.",
+            kind: Kind::Number { value: &AMBIENT_LEVEL, min: 0.0, max: 3.0, decimals: 2 },
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            description: "Shade the stand-in's light in creases (F8).",
+            kind: Kind::Bool(&AMBIENT_SHADED),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            description: "How dark creases get.",
+            kind: Kind::Number { value: &AMBIENT_STRENGTH, min: 0.0, max: 3.0, decimals: 2 },
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            description: "How far around a point creases are looked for, in metres.",
+            kind: Kind::Number { value: &AMBIENT_RADIUS, min: 0.05, max: 3.0, decimals: 2 },
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            description: "The most the air scatters, as a multiple of the light around (0: what the title has).",
+            kind: Kind::Number { value: &AMBIENT_AIR, min: 0.0, max: 8.0, decimals: 2 },
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            description: "How fast the slow mean of the light around follows, time constant in ms (0: 0.04 of the way a frame).",
+            kind: Kind::Number { value: &AMBIENT_SETTLE_MS, min: 0.0, max: 5000.0, decimals: 0 },
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            description: "A change of the light around by more than this factor is taken at once (0: never).",
+            kind: Kind::Number { value: &AMBIENT_JUMP, min: 0.0, max: 20.0, decimals: 1 },
+            apply: None,
+        },
+        Entry {
+            group: "Frame pacing",
+            description: "Our frame clock ticks at the interval below in place of the title's. Without VICTORY_FRAME_INTERVAL_MS at the start the title's own limiter stays at its rate: a shorter interval than the title's then gains nothing.",
+            kind: Kind::Bool(&FRAME_INTERVAL_SET),
+            apply: Some(frame_interval_changed),
+        },
+        Entry {
+            group: "Frame pacing",
+            description: "Our frame clock's interval in ms (16.667: 60 a second; 0: no wait).",
+            kind: Kind::Number { value: &FRAME_INTERVAL_MS, min: 0.0, max: 200.0, decimals: 3 },
+            apply: Some(frame_interval_changed),
+        },
+        Entry {
+            group: "Pipelines",
+            description: "How long a title frame may wait for host pipelines being made, in ms over all threads.",
+            kind: Kind::Number { value: &PIPELINE_WAIT_MS, min: 0.0, max: 10000.0, decimals: 0 },
+            apply: None,
+        },
+        Entry {
+            group: "Textures",
+            description: "A texture refresh that finds the runtime remapping title memory reads through the kernel instead of waiting.",
+            kind: Kind::Bool(&TEXTURE_NO_WAIT),
+            apply: None,
+        },
+        Entry {
+            group: "Textures",
+            description: "Hash textures written through other views every check for a while (videos, loading screens), not every eighth frame.",
+            kind: Kind::Bool(&TEXTURE_HOT),
+            apply: None,
+        },
+        Entry {
+            group: "Overlay",
+            description: "The overlay's size.",
+            kind: Kind::Number { value: &OVERLAY_SCALE, min: 0.5, max: 3.0, decimals: 2 },
+            apply: None,
+        },
+    ];
+    &ENTRIES
+}
+
+/// The `VICTORY_*` variables of the environment, which the menu shows as
+/// they were at the start (the ones read once).
+pub(crate) fn environment() -> &'static [(String, String)] {
+    static ENV: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut all: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
+            .filter(|(k, _)| k.starts_with("VICTORY_"))
+            .collect();
+        all.sort();
+        all
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_starts_from_its_variable_and_changes() {
+        static B: LiveBool = LiveBool::new("TEST_B", || true);
+        static F: LiveF32 = LiveF32::new("TEST_F", || 1.5);
+        assert!(B.get());
+        B.set(false);
+        assert!(!B.get());
+        assert!(B.start());
+        assert_eq!(F.get(), 1.5);
+        F.set(0.25);
+        assert_eq!((F.get(), F.start()), (0.25, 1.5));
+        F.set(F.start());
+        assert_eq!(F.get(), 1.5);
+    }
+
+    #[test]
+    fn entries_have_names() {
+        for e in entries() {
+            assert!(e.name().starts_with("VICTORY_"), "{}", e.name());
+            assert!(!e.description.is_empty());
+        }
+    }
+}

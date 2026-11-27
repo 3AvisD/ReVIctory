@@ -325,6 +325,12 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// the submitting thread can have stood waiting for us (the card's line
 /// counts it as the title not having submitted).
 static LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the overlay: [`STATS`] and [`LATE`] as they stand (the line takes
+/// them every second); `None` when the line is not made.
+pub(crate) fn peek() -> Option<([u64; 4], [u64; 3])> {
+    (wanted() && on()).then(|| (STATS.each_ref().map(|s| s.load(Relaxed)), LATE.each_ref().map(|s| s.load(Relaxed))))
+}
 /// The clock of [`Recording::submitted_at`].
 static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
 

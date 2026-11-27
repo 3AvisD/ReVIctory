@@ -782,6 +782,17 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// For the overlay: host pipelines made, loaded and started early since the
+/// start, and by where they came from (count, us in all, longest us).
+#[cfg(windows)]
+pub(crate) fn library_counts() -> ([u64; 3], [[u64; 3]; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), library::EARLY.load(Relaxed)],
+        library::PATHS.each_ref().map(|p| p.each_ref().map(|v| v.load(Relaxed))),
+    )
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
