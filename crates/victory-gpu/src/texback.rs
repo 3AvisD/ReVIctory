@@ -226,54 +226,148 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
+/// What a texture copied back needs to be tiled into title memory, taken out
+/// of the read-back buffer.
+struct Landing {
+    ticket: Arc<Ticket>,
+    layout: victory_formats::texture::Layout,
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    rows: Vec<u32>,
+    mips: u32,
+    /// The read-back buffer's bytes, as far as the footprints reach.
+    linear: Vec<u8>,
+}
+
+/// Whether a texture copied back is tiled in on a thread of its own when the
+/// runtime is changing a mapping (`VICTORY_TEXBACK_ASIDE`, on; `0`: the relay
+/// waits for the mapping, as before). The relay landed every flight behind
+/// that wait: in a frame of 9.4 fps it stood 3.4 s of 5 s in it, the
+/// submitting thread waited for the relay and the card ran dry (profile of
+/// 2026-11-27 16:37, run play-20261127-163312).
+fn aside() -> bool {
+    crate::toggled!("VICTORY_TEXBACK_ASIDE")
+}
+
+/// Landings waiting for the mapping lock, in order.
+static WAITING: Mutex<std::collections::VecDeque<Landing>> = Mutex::new(std::collections::VecDeque::new());
+static WAITING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// Landings handed to that thread since the start.
+static ASIDE: AtomicU64 = AtomicU64::new(0);
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    let Some(landing) = take(back) else { return };
+    if !aside() {
+        let asking = std::time::Instant::now();
+        let mapping = crate::watch::title_memory_reading();
+        crate::land::count(crate::land::stat::TEXBACK_WAIT_US, asking.elapsed().as_micros() as u64);
+        return land_now(&landing, mapping);
+    }
+    // In order: none goes ahead of those already waiting.
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if waiting.is_empty()
+        && let Some(mapping) = crate::watch::title_memory_reading_now()
+    {
+        drop(waiting);
+        return land_now(&landing, mapping);
+    }
+    waiting.push_back(landing);
+    drop(waiting);
+    WAITING_MOVED.notify_one();
+    let n = ASIDE.fetch_add(1, Ordering::Relaxed) + 1;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-texback".into()).spawn(lander);
+    });
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(
+            aside = n,
+            "texture readbacks tiled in by a thread of their own while a mapping changes (VICTORY_TEXBACK_ASIDE)"
+        );
+    }
+}
+
+/// The thread that lands what waited for a mapping change.
+fn lander() {
+    loop {
+        let landing = {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(landing) = waiting.pop_front() {
+                    break landing;
+                }
+                waiting = WAITING_MOVED.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let asking = std::time::Instant::now();
+        let mapping = crate::watch::title_memory_reading();
+        crate::land::count(crate::land::stat::TEXBACK_WAIT_US, asking.elapsed().as_micros() as u64);
+        land_now(&landing, mapping);
+    }
+}
+
+/// The bytes of `back` taken out of its read-back buffer (ours: no lock).
+fn take(back: &Back) -> Option<Landing> {
+    let reach = back
+        .footprints
+        .iter()
+        .zip(&back.rows)
+        .map(|(f, &rows)| f.Offset as usize + f.Footprint.RowPitch as usize * rows as usize * f.Footprint.Depth as usize)
+        .max()?;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: our read-back buffer, written by the list that has run; the
+    // footprints lie in it (checked when the copy was recorded).
+    let linear = unsafe {
+        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            return None;
+        }
+        let linear = std::slice::from_raw_parts(data.cast::<u8>(), reach).to_vec();
+        back.buffer.Unmap(0, None);
+        linear
+    };
+    Some(Landing {
+        ticket: back.ticket.clone(),
+        layout: back.layout.clone(),
+        footprints: back.footprints.clone(),
+        rows: back.rows.clone(),
+        mips: back.mips,
+        linear,
+    })
+}
+
+/// Tiles `landing` into title memory, the mapping held (`_mapping`).
+fn land_now(landing: &Landing, _mapping: crate::watch::Reading) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let asking = std::time::Instant::now();
-    let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    // (The relay's: a mapping change of the runtime's, or a ticket taken by
-    // a recording thread, holds it up.)
-    crate::land::count(crate::land::stat::TEXBACK_WAIT_US, asking.elapsed().as_micros() as u64);
-    if !back.ticket.valid.load(Ordering::Acquire) {
+    if !landing.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
         return;
     }
-    let (at, end) = back.range();
+    let (at, end) = (landing.ticket.at, landing.ticket.end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
-    }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+    for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
+        let (mip, slice) = (i as u32 % landing.mips, i as u32 / landing.mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        let Some(linear) = landing.linear.get(footprint.Offset as usize..footprint.Offset as usize + len) else {
+            return;
+        };
+        if let Err(e) = landing.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
             return;
         }
     }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
