@@ -3398,6 +3398,22 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
+    UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    stale_of(spans)
+}
+
+/// [`stale_under_flights`] from the span of everything the lists refresh of
+/// each copy, in the order of their first refreshes ([`join_whole`]).
+fn stale_under_flights_of(whole: &[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let scanning = std::time::Instant::now();
+    let spans = whole.iter().filter(|w| w.0.writes_pending()).map(|&(shadow, from, to)| (shadow.clone(), from, to)).collect();
+    UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    stale_of(spans)
+}
+
+/// The rest of [`stale_under_flights`]: of `spans` (copies shaders may be
+/// writing), those whose title bytes are still to be put in.
+fn stale_of(mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -3406,7 +3422,6 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
     }
@@ -5924,6 +5939,7 @@ impl Host {
         &self,
         submitted: &mut u64,
         runs: &[&HostList],
+        whole: Option<&[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)]>,
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
     ) {
@@ -5933,7 +5949,10 @@ impl Host {
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
-                stale = stale_under_flights(runs);
+                stale = match whole {
+                    Some(whole) => stale_under_flights_of(whole),
+                    None => stale_under_flights(runs),
+                };
                 if stale.is_empty() {
                     return;
                 }
@@ -5969,6 +5988,9 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // The lists folded per copy on the threads beside meanwhile
+        // ([`plan_ahead`]).
+        let mut plan = plan_ahead().then(|| Plan::start(runs));
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -6071,23 +6093,34 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // The lists' folds made beside ([`plan_ahead`]), our own list's here.
+        let mut folded: Option<Vec<ListFront>> = None;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
-                }
+            if let Some(plan) = plan.as_mut() {
+                folded = Some(plan.take(runs));
             }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let whole = folded.as_deref().map(join_whole);
+            let ranges: Vec<(usize, usize)> = match &whole {
+                Some(whole) => whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)).collect(),
+                None => {
+                    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                    for list in runs {
+                        for step in &list.deferred().copies {
+                            if let Step::Refresh(shadow, address, len) = step
+                                && shadow.asked_ahead()
+                            {
+                                let span = spans
+                                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                    .or_insert((*address, *address + *len));
+                                *span = (span.0.min(*address), span.1.max(*address + *len));
+                            }
+                        }
+                    }
+                    spans.into_values().collect()
+                }
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -6105,10 +6138,14 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = match (behind, &whole) {
+                (false, _) => Vec::new(),
+                (true, Some(whole)) => stale_under_flights_of(whole),
+                (true, None) => stale_under_flights(runs),
+            };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, runs, whole.as_deref(), stale, &ranges);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
@@ -6122,7 +6159,8 @@ impl Host {
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
-            batch.refresh_front(runs, &parts);
+            let folded = folded.or_else(|| plan.as_mut().map(|plan| plan.take(runs)));
+            batch.refresh_front(runs, &parts, folded);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
@@ -8258,6 +8296,7 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let p: Vec<f64> = PLANNED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
@@ -8294,7 +8333,8 @@ fn split_line(frames: f64) {
         "of the lists' steps per frame, the submitting thread: {:.2} ms planning the refreshes in front (before their threads), \
          {:.2} going through {:.0} steps (noting refreshes, fills and textures; {:.0} ns a step), {:.2} our own steps and those before \
          shader writes (with the refreshes they flush), {:.2} the lists' textures brought up to date and taken for their uploads, \
-         {:.2} the lists' preludes made",
+         {:.2} the lists' preludes made; the lists folded per copy beside while the submission waits and asks (VICTORY_PLAN_AHEAD): \
+         {:.1} submissions, {:.1} lists, {:.1} folded where taken, {:.2} ms waited for the folds",
         ms[16],
         ms[19],
         ms[21] * 1e6,
@@ -8302,6 +8342,10 @@ fn split_line(frames: f64) {
         ms[20],
         ms[18],
         ms[17],
+        p[0],
+        p[1],
+        p[2],
+        p[3] / 1e6,
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -8522,8 +8566,11 @@ struct ListFront {
     /// shaders (`usize::MAX, 0`: none) and whether it writes it: what
     /// [`join_fronts`] takes.
     copies: Vec<(usize, usize, usize, bool)>,
-    /// A copy the list refreshes, by address.
-    shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    /// Each copy the list refreshes, in the order of its first refresh, with
+    /// the span of all its refreshes (written by shaders or not): what the
+    /// submission's asking and the look under flights' writes take
+    /// ([`join_whole`]).
+    whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// The textures to bring up to date, in order.
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
@@ -8531,15 +8578,25 @@ struct ListFront {
 /// A list's steps as [`front_spans`] takes them, folded per copy
 /// ([`ListFront`]).
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
-    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
+    let mut whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
+    let mut refreshed: ByCopy<usize> = ByCopy::default();
+    let mut last = usize::MAX;
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
-            }
+            // (Most come several times on end.)
+            let i = if whole.get(last).is_some_and(|w| std::sync::Arc::as_ptr(&w.0) as usize == key) {
+                last
+            } else {
+                *refreshed.entry(key).or_insert_with(|| {
+                    whole.push((shadow.clone(), usize::MAX, 0));
+                    whole.len() - 1
+                })
+            };
+            last = i;
+            let w = &mut whole[i];
+            (w.1, w.2) = (w.1.min(*from), w.2.max(*from + *len));
             Some(Touch::Refresh(key, *from, *from + *len))
         }
         Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
@@ -8550,7 +8607,143 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
         _ => None,
     });
     let copies = fold_touches(touches);
-    ListFront { copies, shadows, textures: staged }
+    ListFront { copies, whole, textures: staged }
+}
+
+/// Per copy the span of everything `fronts` refresh, in the order of the
+/// copies' first refreshes: what going over all the lists' steps found
+/// before (the asking's ranges, the copies under flights' writes).
+fn join_whole(fronts: &[ListFront]) -> Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let most = fronts.iter().map(|f| f.whole.len()).sum();
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(most, Default::default());
+    let mut out: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(most);
+    for front in fronts {
+        for (shadow, from, to) in &front.whole {
+            match at.entry(std::sync::Arc::as_ptr(shadow) as usize) {
+                std::collections::hash_map::Entry::Occupied(i) => {
+                    let s = &mut out[*i.get()];
+                    (s.1, s.2) = (s.1.min(*from), s.2.max(*to));
+                }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(out.len());
+                    out.push((shadow, *from, *to));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a submission's lists are folded per copy ([`list_front`]) on the
+/// threads beside as soon as it holds the submission lock, while the
+/// submitting thread plans the card's steps, waits for flights and asks the
+/// write watch (`VICTORY_PLAN_AHEAD=0`: where each is needed, as before).
+/// The asking's ranges and the copies under flights' writes are then taken
+/// from the folds too, not from another two walks over all the steps.
+///
+/// The submitting thread spent ~3 ms a frame on these: 1.6 ms planning the
+/// refreshes in front, 0.4-0.5 finding what to ask, 0.7 finding copies in
+/// the lists' refreshes (run 102650). What is read is the same: a list's
+/// steps do not change between the submission lock and its refreshes (each
+/// fold is checked against its list's steps when taken, and made again if
+/// they changed), and a fold another thread could not have at once (the
+/// list's lock held) is made where it is taken.
+fn plan_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLAN_AHEAD").is_none_or(|v| v != "0")) && refresh_front()
+}
+
+/// Since the last frame-rate line ([`plan_ahead`]): submissions planned
+/// ahead, lists folded beside, folds made where taken (the list's lock was
+/// held, its steps changed, or it was our own list), nanoseconds waited for
+/// the folds beside.
+static PLANNED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A list's steps as they were folded: how many, and where they lay.
+fn steps_mark(steps: &[Step]) -> (usize, usize) {
+    (steps.len(), steps.as_ptr() as usize)
+}
+
+/// The folds of a submission's lists made beside ([`plan_ahead`]).
+struct Plan {
+    /// The lists, by address.
+    lists: Vec<usize>,
+    folds: std::sync::Arc<Vec<std::sync::Mutex<Option<(ListFront, (usize, usize))>>>>,
+    /// The jobs: waited for before the lists may go (on drop at the latest).
+    spawned: Option<crate::shadow::Spawned>,
+}
+
+impl Plan {
+    /// Begins folding `runs` beside, the longest first. Few steps are folded
+    /// where they are taken.
+    fn start(runs: &[&HostList]) -> Plan {
+        let lists: Vec<usize> = runs.iter().map(|&l| std::ptr::from_ref(l) as usize).collect();
+        let folds: std::sync::Arc<Vec<std::sync::Mutex<Option<(ListFront, (usize, usize))>>>> =
+            std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
+        let lens: Vec<usize> = runs.iter().map(|l| l.deferred().copies.len()).collect();
+        if runs.len() < 2 || lens.iter().sum::<usize>() < WIDE_PLAN_STEPS {
+            return Plan { lists, folds, spawned: None };
+        }
+        PLANNED[0].fetch_add(1, Ordering::Relaxed);
+        let mut order: Vec<usize> = (0..runs.len()).collect();
+        order.sort_by_key(|&n| std::cmp::Reverse(lens[n]));
+        let textures = wide_textures();
+        let jobs: Vec<crate::shadow::Job> = order
+            .into_iter()
+            .map(|n| {
+                let (list, folds) = (lists[n], folds.clone());
+                Box::new(move || {
+                    // SAFETY: the list outlives the plan, which waits for its
+                    // jobs before it is dropped ([`crate::shadow::Spawned`]).
+                    let list = unsafe { &*(list as *const HostList) };
+                    // Never waits for a list's lock: the submitting thread
+                    // may hold it while it does jobs of the queue.
+                    let Ok(deferred) = list.deferred.try_lock() else {
+                        return;
+                    };
+                    let fold = (list_front(&deferred.copies, textures), steps_mark(&deferred.copies));
+                    drop(deferred);
+                    *folds[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(fold);
+                }) as crate::shadow::Job
+            })
+            .collect();
+        Plan { lists, folds, spawned: Some(crate::shadow::wide_spawn(jobs)) }
+    }
+
+    /// The folds of `runs` (those planned, after one more of ours at most),
+    /// in order: waited for, and made here where there is none or the list's
+    /// steps changed since.
+    fn take(&mut self, runs: &[&HostList]) -> Vec<ListFront> {
+        if let Some(spawned) = self.spawned.take() {
+            let waiting = std::time::Instant::now();
+            spawned.wait();
+            PLANNED[3].fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let textures = wide_textures();
+        let ours = runs.len().saturating_sub(self.lists.len());
+        let mut out = Vec::with_capacity(runs.len());
+        for (n, list) in runs.iter().enumerate() {
+            let deferred = list.deferred();
+            let planned = n
+                .checked_sub(ours)
+                .filter(|&k| self.lists.get(k) == Some(&(std::ptr::from_ref(*list) as usize)))
+                .and_then(|k| self.folds[k].lock().unwrap_or_else(|e| e.into_inner()).take())
+                .filter(|(_, mark)| *mark == steps_mark(&deferred.copies));
+            match planned {
+                Some((fold, _)) => {
+                    PLANNED[1].fetch_add(1, Ordering::Relaxed);
+                    out.push(fold);
+                }
+                None => {
+                    if self.lists.len() >= 2 {
+                        PLANNED[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    out.push(list_front(&deferred.copies, textures));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Touches of one list, per copy in the order of their first touch: the span
@@ -8619,10 +8812,11 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
 
 /// [`join_keys`] of the lists' parts, with their copies.
 fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+    let most = fronts.iter().map(|f| f.whole.len()).sum();
+    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::with_capacity_and_hasher(most, Default::default());
     for front in fronts {
-        for (key, shadow) in &front.shadows {
-            shadows.entry(*key).or_insert_with(|| shadow.clone());
+        for (shadow, ..) in &front.whole {
+            shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
         }
     }
     join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
@@ -8820,6 +9014,27 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// Whether the refreshes of a flush go to the threads longest first
+/// (`VICTORY_LONGEST_FIRST=0`: in the lists' order, as before).
+///
+/// The threads take the next refresh when free, and the flush ends with the
+/// last: a long copy taken last (the 90 MB heap's, refreshed four times a
+/// frame) ran alone while the others waited, 2-3 ms a frame of the
+/// submitting thread waiting in the flushes (run 102650's profile). The
+/// refreshes of a flush are of different copies and run side by side in any
+/// order already: only which thread takes which, and when, changes.
+fn longest_first_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LONGEST_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// `refreshes` (copy, from, to) longest first, with [`longest_first_on`].
+fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+    if longest_first_on() && refreshes.len() > 2 {
+        refreshes.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
+    }
+}
+
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
@@ -8896,14 +9111,30 @@ impl Batch {
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
-    /// submission beginning at each of `parts`.
-    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+    /// submission beginning at each of `parts`; `folded`: the lists' folds,
+    /// made ahead ([`plan_ahead`]).
+    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], folded: Option<Vec<ListFront>>) {
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let planned = || SPLIT[16].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
+        if let Some(fronts) = folded {
+            planning.next("refreshes in front: the spans");
+            for front in &fronts {
+                for staging in &front.textures {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                }
+            }
+            let spans = join_fronts(&fronts, parts);
+            #[cfg(feature = "diagnostics")]
+            planned();
+            self.refresh_spans(spans, due, planning);
+            return;
+        }
         // Renderer port #6: each list's part made on the threads beside, and
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
@@ -9024,6 +9255,7 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        longest_first(&mut spans);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -9206,7 +9438,8 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
+                let mut refreshes = std::mem::take(&mut self.refreshes);
+                longest_first(&mut refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {

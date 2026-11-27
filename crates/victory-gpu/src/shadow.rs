@@ -1579,7 +1579,7 @@ pub(crate) fn wide_back() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
@@ -1670,8 +1670,24 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    wide_spawn(jobs).wait();
+}
+
+/// Jobs handed to the kept threads ([`wide_spawn`]) and not waited for
+/// yet; waited for when dropped.
+pub(crate) struct Spawned {
+    left: Option<Arc<(Mutex<usize>, std::sync::Condvar)>>,
+}
+
+/// Hands `jobs` to the kept threads and returns at once. [`Spawned::wait`]
+/// (or its drop) does what is still queued on the waiting thread, then waits
+/// for the rest: what the jobs borrow must outlive that.
+pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
+    if jobs.is_empty() {
+        return Spawned { left: None };
+    }
+    let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1689,20 +1705,42 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     workers.more.notify_all();
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+    Spawned { left: Some(left) }
+}
+
+impl Spawned {
+    /// Takes jobs off the queue (these or others) until it is empty, then
+    /// waits for those other threads are doing.
+    pub(crate) fn wait(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        let Some(left) = self.left.take() else {
+            return;
+        };
+        let workers = workers();
+        loop {
+            let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match job {
+                Some(job) => {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                    job()
+                }
+                None => break,
             }
-            None => break,
+        }
+        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
+        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -1751,12 +1789,28 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    // Pieces small enough for every thread to have some: a submission's
+    // snapshots are under a megabyte most of the time, one piece of
+    // [`WIDE_JOB`] that the submitting thread copied alone (1.4 ms a frame,
+    // 15 MB, run 102650). `VICTORY_SNAP_PIECES=0`: pieces of [`WIDE_JOB`].
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let piece = if *SMALL.get_or_init(|| std::env::var_os("VICTORY_SNAP_PIECES").is_none_or(|v| v != "0")) {
+        let bytes: usize = snaps.iter().map(|s| s.2).sum();
+        bytes.div_ceil(wide_threads() + 1).next_multiple_of(PIECE).clamp(PIECE, WIDE_JOB)
+    } else {
+        WIDE_JOB
+    };
+    wide(copy_jobs_of(snaps, piece));
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_of(copies, WIDE_JOB)
+}
+
+/// [`copy_jobs`], pieces of about `piece` bytes.
+fn copy_jobs_of(copies: Vec<(usize, usize, usize)>, piece: usize) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1775,11 +1829,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (piece - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= piece {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -1925,7 +1979,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_of, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1959,10 +2013,33 @@ mod wide_tests {
         // Ranges of the buffer, each to the same offsets of the other.
         let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
         let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
-        let jobs = copy_jobs(copies);
+        let jobs = copy_jobs(copies.clone());
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+        // In small pieces too, handed off and waited for later.
+        dst.iter_mut().for_each(|b| *b = 0);
+        let jobs = copy_jobs_of(copies, PIECE);
+        assert!(jobs.len() >= len / PIECE);
+        super::wide_spawn(jobs).wait();
+        assert!(src == dst);
+    }
+
+    /// Jobs handed off run once each, and their drop waits for them.
+    #[test]
+    fn spawned_jobs_are_waited_for_when_dropped() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let jobs: Vec<Job> = (0..50)
+            .map(|_| {
+                let ran = ran.clone();
+                Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    ran.fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        drop(super::wide_spawn(jobs));
+        assert_eq!(ran.load(Ordering::Relaxed), 50);
     }
 
     /// The pieces found on several threads are the ones a walk piece by

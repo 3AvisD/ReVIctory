@@ -173,8 +173,12 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
+        // (The pieces walked where they are: this is asked 10,000 times a
+        // frame, nearly always of one piece, and the list of them was made
+        // each time.)
+        match piece_range(first, last) {
+            Some(range) => range.into_iter().all(|piece| {
+                let (from, to) = piece_of(first, last, piece);
                 let s = self.read(shard_of(from));
                 s.written.range(from..to).all(|(&p, &w)| each(p, w))
             }),
@@ -231,15 +235,26 @@ impl Notes {
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
 /// is looked at once).
+#[cfg(test)]
 fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
+    piece_range(first, last).map(|range| range.map(|piece| piece_of(first, last, piece)).collect())
+}
+
+/// The numbers of the pieces [`pieces`] gives, without the list.
+fn piece_range(first: usize, last: usize) -> Option<std::ops::Range<usize>> {
     if first >= last {
-        return Some(Vec::new());
+        return Some(0..0);
     }
     let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
     if b - a >= 4 * SHARDS {
         return None;
     }
-    Some((a..=b).map(|piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))).collect())
+    Some(a..b + 1)
+}
+
+/// Of pages `[first, last)`, those in piece `piece`.
+fn piece_of(first: usize, last: usize, piece: usize) -> (usize, usize) {
+    (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))
 }
 
 /// Parts of [`Notes`] held ([`Notes::hold`]).
@@ -270,9 +285,9 @@ impl Held<'_> {
 
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        match pieces(first, last) {
-            Some(pieces) => pieces
-                .into_iter()
+        match piece_range(first, last) {
+            Some(range) => range
+                .map(|piece| piece_of(first, last, piece))
                 .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
                 .collect(),
             None => {
