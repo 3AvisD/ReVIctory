@@ -127,6 +127,20 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    // A diagnostic (`VICTORY_ALPHA_TO_COVERAGE=0`): alpha to coverage off.
+    // With one sample a pixel the host keeps a pixel of alpha 0.5 or more
+    // and drops the rest; the console dithers it (its alpha-to-mask
+    // offsets), which the title's fades between levels of detail may count
+    // on: two levels crossing at alphas under 0.5 would both be dropped.
+    if blend.AlphaToCoverageEnable.as_bool() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("a pipeline asks for alpha to coverage"));
+        if std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0") {
+            let mut off = *blend;
+            off.AlphaToCoverageEnable = false.into();
+            return host_blend(&off, targets);
+        }
+    }
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
