@@ -1621,6 +1621,7 @@ fn port6_count(what: usize, n: u64) {
 
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
+    tracing::info!("guards per frame: {}", guard_classes_line(frames));
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -1740,6 +1741,49 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
 /// Whether `[start, end)` lies in write-combined title memory (by blocks).
 pub(crate) fn write_combined(start: usize, end: usize) -> bool {
     ANY_WRITE_COMBINED.load(std::sync::atomic::Ordering::Acquire) && WRITE_COMBINED.all(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// Title memory the title's streaming maps pages into
+/// (`XMemMapPhysicalPagesScatter`, the queue's page-mapping copies): its
+/// tiled texture pool, filled by DirectStorage. Counted for now
+/// ([`guard_classes_line`]).
+static STREAMED: Bits = Bits::new();
+
+/// The title's streaming mapped pages at `[at, at + len)`.
+pub fn title_memory_streamed(at: usize, len: usize) {
+    for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
+        if !STREAMED.any(block, block + 1) {
+            STREAMED.set(block);
+        }
+    }
+}
+
+/// Blocks made read-only by our guards since the last line, by the memory
+/// they lie in: streamed, only the GPU's, write-combined, the rest.
+static GUARD_CLASSES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts `n` blocks from `block` made read-only, by their memory.
+fn guard_class(block: usize, n: usize) {
+    let class = if STREAMED.any(block, block + n) {
+        0
+    } else if GPU_ONLY.any(block, block + n) {
+        1
+    } else if WRITE_COMBINED.any(block, block + n) {
+        2
+    } else {
+        3
+    };
+    GUARD_CLASSES[class].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For the guards' line: the blocks made read-only since the last call, by
+/// memory.
+pub(crate) fn guard_classes_line(frames: f64) -> String {
+    let n = GUARD_CLASSES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1e-9));
+    format!(
+        "blocks made read-only by memory: {:.0} streamed pages, {:.0} only the GPU's, {:.0} write-combined, {:.0} other",
+        n[0], n[1], n[2], n[3]
+    )
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -3130,6 +3174,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    guard_class(block, 1);
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
@@ -3173,6 +3218,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        guard_class(from, to - from);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);

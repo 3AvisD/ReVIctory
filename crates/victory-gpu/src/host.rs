@@ -267,11 +267,16 @@ unsafe impl Send for Aside {}
 /// ([`mapped_line`]).
 #[track_caller]
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_at(device, std::panic::Location::caller())
+}
+
+/// [`mapped`], counted for `caller` (a wrapper's own caller: the place is
+/// not passed on through closures).
+pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Location<'static>) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
-    let caller = std::panic::Location::caller();
     let started = std::time::Instant::now();
     let (fence, value) = {
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
@@ -7311,8 +7316,10 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // With [`card_steps`] the card may be the one that fills it. Only
+        // this list (sent after it is made) names it: no wait for its mapping
+        // (each streamed texture copy waited for one).
+        let (buffer, data) = if card_steps::stage() > 1 { host.later_shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -10155,7 +10162,26 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_for(size, false, std::panic::Location::caller())
+    }
+
+    /// [`Host::shared_buffer`] that only lists recorded after it is made
+    /// name (an upload of a list being recorded): resident when made, and its
+    /// mapping into the card's address space is waited for by the system
+    /// before any list sent later runs, so nothing is waited for here
+    /// ([`wait_resident`] is for memory a slot can show to lists in flight).
+    pub(crate) fn later_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_for(size, true, std::panic::Location::caller())
+    }
+
+    fn shared_buffer_for(
+        &self,
+        size: u64,
+        later: bool,
+        caller: &'static std::panic::Location<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10185,7 +10211,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if later { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10193,8 +10219,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if !later {
+                        resident(&self.device, b)?;
+                        mapped_at(&self.device, caller)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10239,7 +10267,9 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let caller = std::panic::Location::caller();
         if !self.mapped_card_memory() {
             return None;
         }
@@ -10283,7 +10313,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    mapped_at(&self.device, caller)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10298,7 +10328,9 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let caller = std::panic::Location::caller();
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10335,7 +10367,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped_at(&self.device, caller));
         match made {
             Ok(()) => buffer,
             Err(e) => {

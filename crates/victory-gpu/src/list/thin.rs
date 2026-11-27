@@ -171,6 +171,17 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the last line: recordings the title submitted before they were
+/// translated, the microseconds they were late in all, the most of one: what
+/// the submitting thread can have stood waiting for us (the card's line
+/// counts it as the title not having submitted).
+static LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The clock of [`Recording::submitted_at`].
+static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+fn micros_now() -> u64 {
+    (EPOCH.elapsed().as_micros() as u64).max(1)
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -185,6 +196,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// When the title submitted it ([`micros_now`]; 0: not yet).
+    submitted_at: AtomicU64,
 }
 
 #[derive(Default)]
@@ -210,6 +223,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted_at: AtomicU64::new(0),
         }
     }
 
@@ -261,6 +275,13 @@ impl Recording {
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                let at = self.submitted_at.load(Relaxed);
+                if at != 0 {
+                    let late = micros_now().saturating_sub(at);
+                    LATE[0].fetch_add(1, Relaxed);
+                    LATE[1].fetch_add(late, Relaxed);
+                    LATE[2].fetch_max(late, Relaxed);
+                }
                 crate::queue::line_moved();
             }
         }
@@ -343,7 +364,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone();
+            if let Some(r) = &recording
+                && !r.done()
+            {
+                r.submitted_at.store(micros_now(), Relaxed);
+            }
+            recording
         })
         .collect()
 }
@@ -354,13 +381,18 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
+         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        late[0] as f64 / frames,
+        late[1] as f64 / 1000.0 / frames,
+        late[2] as f64 / 1000.0,
     );
 }
 
