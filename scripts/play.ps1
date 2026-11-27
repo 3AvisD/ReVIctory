@@ -40,7 +40,14 @@
 #               buffers kept direct at the title's slots" against "tables made afresh") tell how
 #               many tables it keeps direct. -More @{VICTORY_PORT_CBV_TABLES='0'}: made afresh as
 #               before (same translations: no new -Shaders/-Warm needed for that).
-# -Log          also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
+# -Stream       the title's streaming limits sized for the console raised (not measured yet, so not
+#               in -Fast): a batch ring of 32 instead of 16 (VICTORY_TITLE_STREAM_RING=32: the 16 were
+#               all in flight while moving, and the next batch waits for the oldest on the render
+#               thread) and texture job lists twice as big (VICTORY_TITLE_TEX_JOB_CAPS=2: 2048 pages,
+#               1024 changes, 256 new textures a frame; the 64 lists were used up while moving). The
+#               log's "title streaming" line says "at most N in flight" and how many lists wait.
+#               docs/title-patch-candidates.md has the evidence.
+# -Log         also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
 # -StreamLog    also write the streaming log (every DirectStorage request with its times, and each
 #               second what the title's page-mapping calls cost) to the same folder, stream-<time>.log
@@ -68,6 +75,7 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
     [switch]$Cbv,
+    [switch]$Stream,
     [switch]$Log,
     [switch]$StreamLog,
     [switch]$Warm,
@@ -110,6 +118,7 @@ if ($Fast -or $Cbv) {
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
+if ($Stream) { $settings.VICTORY_TITLE_STREAM_RING = '32'; $settings.VICTORY_TITLE_TEX_JOB_CAPS = '2' }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "victory-belobug\logs\$name"
