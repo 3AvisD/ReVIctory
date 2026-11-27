@@ -41,8 +41,31 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Read by a program that takes the address out of a descriptor it picks
 /// at a computed index and walks the memory behind it.
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
+/// Where the [`SLOT_STRIDES`] buffer's third table begins (bytes): one
+/// dword per view heap slot, the bytes the buffer view there spans (its
+/// elements times their size, rounded up to whole dwords; a constant
+/// buffer view's size), 0 for anything else. What `getDimensions` of the
+/// raw view the host makes of it says, read instead of asking the view
+/// ([`size_from_table`]).
+pub const VIEW_SIZES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_SIZES + SLOT_STRIDES_COUNT * 4;
+
+/// Whether the byte count of a raw buffer view a program picks from the
+/// view heap, read as its descriptor's record count, comes from the host's
+/// table by heap slot ([`VIEW_SIZES`]) instead of `getDimensions`
+/// (`VICTORY_SIZE_FROM_TABLE=0`: from `getDimensions`, as before). AMD's
+/// D3D12 compiler (amdxc64 32.0.32029, RX 9070 XT) crashes making the
+/// pipeline of a compute program that asks a heap-picked `ByteAddressBuffer`
+/// its size and then reads it at an offset computed from that size (the
+/// title's `bvh_skinning` and skinned-particle programs: `size / 80 - 1`
+/// elements in); a handle of its own for the query (`waveReadLaneFirst`)
+/// does not stop it, leaving the query out does. Part of the translation:
+/// the shader cache keys on it (its name is a `VICTORY_*` switch).
+pub fn size_from_table() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIZE_FROM_TABLE").is_none_or(|v| v != "0"))
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,

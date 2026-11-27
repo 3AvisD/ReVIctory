@@ -7201,19 +7201,36 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle_for(site, &src, false, props, true)?;
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
+        // A raw buffer in the heap whose record count the code reads: its
+        // bytes from the host's table by heap slot, the view is not asked
+        // (`shader::size_from_table`). (Only then: the table is a root view
+        // the shader declares, and with it the host readies every buffer
+        // view of the heap.)
+        let counted = image.is_none()
+            && inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.read_as_number(v));
+        let table_bytes = if counted && props.0 & 0xFF == 11 && super::shader::size_from_table() {
+            self.slot_size(&src)?
         } else {
-            self.s.m.undef(i32t)
+            None
         };
-        let d = self
-            .s
-            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+        let d = match table_bytes {
+            Some(_) => None,
+            None => {
+                let h = self.handle_for(site, &src, false, props, true)?;
+                let i32t = self.s.t.i32;
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let mip = if image.is_some() && !uav {
+                    self.s.m.i32(0)
+                } else {
+                    self.s.m.undef(i32t)
+                };
+                Some(self.s.op(self.cur, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]))
+            }
+        };
+        let c = self.cur;
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("a size query"), k);
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
@@ -7253,7 +7270,10 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                let n = match table_bytes {
+                    Some(n) => n,
+                    None => field(self, 0),
+                };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -8273,19 +8293,38 @@ impl<'a> Lower<'a> {
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        self.slot_dword(src, 0)
+    }
+
+    /// The bytes the buffer view `src` names spans, as [`Self::slot_word`]
+    /// ([`super::shader::VIEW_SIZES`]).
+    fn slot_size(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        self.slot_dword(src, super::shader::VIEW_SIZES)
+    }
+
+    /// The dword of the host's table that begins at byte `table` of the
+    /// [`super::shader::SLOT_STRIDES`] buffer for the view `src` names, if
+    /// the program picks it from the view heap.
+    fn slot_dword(&mut self, src: &Source, table: u32) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
+        // A size also of a view in a table: its heap slot is the table's
+        // place plus the entry's, as its handle's (`heap_index`). (Strides
+        // of views in tables are their used-resource entries'.)
         let heap = self
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
+            .is_some_and(|p| p.root == RootType::ResourceHeap || (table != 0 && p.root == RootType::Table));
         if !heap {
             return Ok(None);
         }
+        // (Strides alone are kept: a size is read once per descriptor load.)
         let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
+        if table == 0
+            && let Some(&v) = self.strides.get(&key)
+        {
             return Ok(Some(v));
         }
         let c = self.cur;
@@ -8298,6 +8337,12 @@ impl<'a> Lower<'a> {
         self.s.m.tag(slot, Tag::Clamp);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let byte = if table == 0 {
+            byte
+        } else {
+            let base = self.s.m.i32(table);
+            self.s.m.bin(c, Bin::Add, byte, base)
+        };
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
@@ -8312,7 +8357,9 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
-        self.strides.insert(key, v);
+        if table == 0 {
+            self.strides.insert(key, v);
+        }
         Ok(Some(v))
     }
 

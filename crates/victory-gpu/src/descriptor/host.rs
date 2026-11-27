@@ -4142,19 +4142,53 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 /// after the strides in the mapping at `data`
 /// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
+/// Also enters the bytes the view spans in the table after that
+/// (`victory_shader::emit::VIEW_SIZES`, [`view_size`]).
 fn write_view_address(data: usize, index: u32, view: Option<&View>) {
-    use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+    use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES};
     if index >= SLOT_STRIDES_COUNT {
         return;
     }
     let address = view.and_then(view_address).unwrap_or(0);
+    let size = view.map_or(0, view_size);
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
+    let sizes = (data + VIEW_SIZES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).
     unsafe {
         at.add(2 * index as usize).write_volatile(address as u32);
         at.add(2 * index as usize + 1).write_volatile((address >> 32) as u32);
+        sizes.add(index as usize).write_volatile(size);
     }
+}
+
+/// The bytes a buffer view spans, as `getDimensions` of the raw view the
+/// host makes of it counts them: its elements times their size, rounded up
+/// to whole dwords (a constant buffer view: its size); 0 for a view that is
+/// no buffer's. Translated programs read it as the record count of a raw
+/// buffer they pick from the heap (`victory_shader::emit::size_from_table`).
+fn view_size(view: &View) -> u32 {
+    let bytes = match view {
+        View::Constant(_, size) => u64::from(*size),
+        _ if view_elements(view).is_none() => 0,
+        View::Shader(_, Some(d)) => buffer_bytes_of(&srv_desc(d)),
+        View::Placed(false, _, d) => d[..10].try_into().map_or(0, |d| buffer_bytes_of(&srv_desc(d))),
+        View::Unordered(_, _, Some(d)) => unordered_range(0, d).map_or(0, |r| r.1),
+        View::Placed(true, _, d) => d[..10]
+            .try_into()
+            .ok()
+            .and_then(|d| unordered_range(0, d))
+            .map_or(0, |r| r.1),
+        _ => 0,
+    };
+    u32::try_from(bytes.next_multiple_of(4)).unwrap_or(u32::MAX & !3)
+}
+
+/// The bytes of a buffer shader resource view's elements.
+fn buffer_bytes_of(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    u64::from(buffer.NumElements) * element_size(desc)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -5877,8 +5911,35 @@ mod tests {
         assert_eq!(table[at + 14..at + 18], [0x1234_5600, 0x42, 0, 0]);
         assert_eq!(table[at + 12..at + 14], [0xdead_beef; 2], "slot 6 untouched");
         let last = at + 2 * (SLOT_STRIDES_COUNT as usize - 1);
-        assert_eq!(table[last..], [0x1234_5600, 0x42]);
+        let sizes = victory_shader::emit::VIEW_SIZES as usize / 4;
+        assert_eq!(table[last..sizes], [0x1234_5600, 0x42]);
         assert_eq!(table[..at].iter().filter(|&&w| w != 0xdead_beef).count(), 0, "the strides untouched");
+        // No buffer's view spans no bytes.
+        assert_eq!(table[sizes + 6..sizes + 9], [0xdead_beef, 0, 0]);
+        assert_eq!(table[sizes + SLOT_STRIDES_COUNT as usize - 1], 0);
+    }
+
+    /// The table's sizes are what `getDimensions` of the host's raw view
+    /// says: elements times their size, in whole dwords.
+    #[test]
+    fn view_sizes_count_the_bytes_of_the_views_elements() {
+        use victory_shader::emit::{SLOT_STRIDES_BYTES, VIEW_SIZES};
+        // SRV: format, dimension (buffer), mapping, pad, first element (two
+        // words), count, stride, flags.
+        let srv = |format, count, stride, flags| View::Shader(0, Some([format, 1, 0, 0, 3, 0, count, stride, flags, 0]));
+        assert_eq!(view_size(&srv(0, 100, 80, 0)), 8000, "structured");
+        assert_eq!(view_size(&srv(0, 3, 6, 0)), 20, "structured, rounded up to dwords");
+        assert_eq!(view_size(&srv(39, 256, 0, 1)), 1024, "raw (R32_TYPELESS)");
+        // UAV: format, dimension, first element (two words), count, stride, counter (two), flags.
+        let uav = View::Unordered(0, 0, Some([0, 1, 0, 0, 64, 16, 0, 0, 0, 0]));
+        assert_eq!(view_size(&uav), 1024, "structured UAV");
+        assert_eq!(view_size(&View::Constant(0x1000, 256)), 256);
+        let mut texture = [0u32; 10];
+        texture[1] = 4; // TEXTURE2D
+        assert_eq!(view_size(&View::Shader(0, Some(texture))), 0);
+        let mut table = vec![0u32; SLOT_STRIDES_BYTES as usize / 4];
+        write_view_address(table.as_mut_ptr() as usize, 5, Some(&srv(0, 100, 80, 0)));
+        assert_eq!(table[VIEW_SIZES as usize / 4 + 5], 8000);
     }
 
     /// Typed buffer views of integer formats are marked in the table of
