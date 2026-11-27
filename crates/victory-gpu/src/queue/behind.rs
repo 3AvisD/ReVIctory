@@ -106,7 +106,25 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// What the line stands at while this is the first entry of its queue
+    /// and nothing is free to run, for [`STOOD`]: one of the `STOOD_*`
+    /// numbers.
+    fn stands(&self) -> usize {
+        STOOD_OTHER
+    }
 }
+
+/// Since the last frame-rate line: microseconds our thread stood with
+/// nothing to do, by what the queues' first entries stood at, the lowest
+/// number of theirs (nothing in the line: the title had not submitted). The
+/// card's line (`crate::host`) counts all of it as the title not having
+/// submitted; this says how much of it was the translation of lists.
+static STOOD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const STOOD_EMPTY: usize = 0;
+const STOOD_LISTS: usize = 1;
+const STOOD_FENCE: usize = 2;
+const STOOD_VALUE: usize = 3;
+const STOOD_OTHER: usize = 4;
 
 struct Entry<W> {
     number: u64,
@@ -268,6 +286,20 @@ impl<W: Work> Lane<W> {
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                // What it stands at, if it stands: of the queues' first
+                // entries, lists being translated before a fence, before a
+                // value in memory, before the rest.
+                let standing = (state.asked == state.served).then(|| {
+                    let mut seen: Vec<usize> = Vec::new();
+                    let mut why = if state.items.is_empty() { STOOD_EMPTY } else { STOOD_OTHER };
+                    for e in &state.items {
+                        if !seen.contains(&e.queue) {
+                            seen.push(e.queue);
+                            why = why.min(e.what.stands());
+                        }
+                    }
+                    (why, Instant::now())
+                });
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -281,6 +313,9 @@ impl<W: Work> Lane<W> {
                             break;
                         }
                     }
+                }
+                if let Some((why, since)) = standing {
+                    STOOD[why].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
                 }
                 (state.asked, state.next)
             };
@@ -533,6 +568,15 @@ impl Work for Job {
 
     fn marked(&mut self, mark: u64) {
         crate::port_journal::set_mark(mark);
+    }
+
+    fn stands(&self) -> usize {
+        match self {
+            Job::Lists(..) => STOOD_LISTS,
+            Job::Wait(..) => STOOD_FENCE,
+            Job::Value(..) => STOOD_VALUE,
+            _ => STOOD_OTHER,
+        }
     }
 
     fn met(ask: &Ask) -> bool {
@@ -945,6 +989,17 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let stood: Vec<f64> = STOOD.iter().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
+    tracing::info!(
+        "the line's thread stood with nothing free to run, per frame: {:.1} ms with nothing in the line (the title had not \
+         submitted), {:.1} ms at lists not yet translated (VICTORY_THIN), {:.1} ms at a queue's fence, {:.1} ms at a value in \
+         memory, {:.1} ms at something else",
+        stood[STOOD_EMPTY],
+        stood[STOOD_LISTS],
+        stood[STOOD_FENCE],
+        stood[STOOD_VALUE],
+        stood[STOOD_OTHER]
     );
 }
 

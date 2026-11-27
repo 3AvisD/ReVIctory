@@ -118,7 +118,25 @@ pub(crate) mod stat {
     /// Of the pages with a new byte, those in write-combined title memory
     /// (`crate::watch::write_combined`).
     pub(crate) const NEW_PAGES_WC: usize = 26;
-    pub(crate) const COUNT: usize = 27;
+    /// Of [`READ_BACKS`]: the read-backs themselves (buffers and textures
+    /// into title memory).
+    pub(crate) const BACKS_ONLY: usize = 27;
+    /// The landed flights' own things let go (`crate::host::land_tell_first`),
+    /// in all and the part of it done after the title was told.
+    pub(crate) const LET_GO: usize = 28;
+    pub(crate) const LET_GO_AFTER: usize = 29;
+    /// Microseconds from a landing's start to the last thing the title is
+    /// told by it, summed; and landings.
+    pub(crate) const TOLD_AT: usize = 30;
+    pub(crate) const LANDINGS: usize = 31;
+    /// Textures read back into title memory (`crate::texback`), and the
+    /// microseconds of the read-backs of the lists that had any.
+    pub(crate) const TEXBACKS: usize = 32;
+    pub(crate) const TEXBACK_US: usize = 33;
+    /// Of that: waiting for the locks a texture's read-back takes (the
+    /// runtime's mapping changes, the tickets).
+    pub(crate) const TEXBACK_WAIT_US: usize = 34;
+    pub(crate) const COUNT: usize = 35;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -157,7 +175,10 @@ pub(crate) fn log(frames: f64) {
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
-         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
+         read-backs and lists {:.2} (the read-backs themselves {:.2}, {:.1} textures in lists that took {:.2}, {:.2} of it \
+         waiting for the locks of mapping changes and tickets; the flights' \
+         own things let go {:.2}, {:.2} of it after the title was told, VICTORY_LAND_TELL_FIRST={}), the title told {:.2}, \
+         the rest {:.2}; the title told {:.2} ms into a landing on average",
         u8::from(on()),
         threads(),
         ms(stat::GATHER),
@@ -172,8 +193,16 @@ pub(crate) fn log(frames: f64) {
         ms(stat::NOTES),
         ms(stat::DONE),
         ms(stat::READ_BACKS),
+        ms(stat::BACKS_ONLY),
+        s[stat::TEXBACKS],
+        ms(stat::TEXBACK_US),
+        ms(stat::TEXBACK_WAIT_US),
+        ms(stat::LET_GO),
+        ms(stat::LET_GO_AFTER),
+        u8::from(crate::host::land_tell_first()),
         ms(stat::TOLD),
         ms(stat::REST),
+        s[stat::TOLD_AT] / 1000.0 / s[stat::LANDINGS].max(1e-9),
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB; \

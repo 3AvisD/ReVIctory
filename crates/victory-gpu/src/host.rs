@@ -4134,6 +4134,34 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let texbacks = list.deferred().texture_backs.len() as u64;
+    read_backs_now(list);
+    #[cfg(feature = "diagnostics")]
+    if texbacks > 0 {
+        crate::land::count(crate::land::stat::TEXBACKS, texbacks);
+        crate::land::count(crate::land::stat::TEXBACK_US, began.elapsed().as_micros() as u64);
+    }
+}
+
+/// Whether a landing tells the title (its fences, its bottom-of-pipe values)
+/// before it lets go of the landed flights' own things: their plans of copies
+/// in the card's memory, the lists of ours that ran ahead of them, their
+/// lists' descriptor tables (`VICTORY_LAND_TELL_FIRST`, on; `0`: flight by
+/// flight between the title's fences, as before). None of that is the title's
+/// to see, and the title stands at those fences: its render thread waited on a
+/// fence the relay sets 72 % of a profile's wall time (profile of
+/// 2026-11-27 01:10, the title's spin with `mwaitx` and `Sleep`), and the
+/// letting go took a share of the relay's "read-backs and lists" (7.7-8.4 ms a
+/// frame of 14 ms landing in settled scenes, 43-62 ms of 49-71 ms in new ones;
+/// run play-20261127-013509-fast).
+pub(crate) fn land_tell_first() -> bool {
+    crate::toggled!("VICTORY_LAND_TELL_FIRST")
+}
+
+fn read_backs_now(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -5169,6 +5197,24 @@ impl Host {
         crate::shadow::relay_fetched(after);
     }
 
+    /// A landed flight's own things go: its plan of copies in the card's
+    /// memory, the list of ours that ran ahead of it, its lists' descriptor
+    /// tables; its lists are kept in `landed` to be reset. Nothing of it is
+    /// the title's to see.
+    fn flight_let_go(&self, flight: Flight, landed: &mut Vec<(Vec<crate::list::Detached>, Vec<usize>)>) {
+        let Flight { mut lists, order, card, own, .. } = flight;
+        if let Some(card) = card {
+            self.card_done(card);
+        }
+        if let Some(own) = own {
+            own.landed();
+        }
+        for detached in &mut lists {
+            detached.release_tables();
+        }
+        landed.push((lists, order));
+    }
+
     /// [`relay`], on the thread that lands flights: `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// What their shaders wrote goes into title memory (copies in the
@@ -5238,26 +5284,30 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        let tell_first = land_tell_first();
         let mut last = 0;
         let mut landed = Vec::new();
+        // With `VICTORY_LAND_TELL_FIRST`: the flights whose lists are let go
+        // once the title has been told.
+        let mut after: Vec<Flight> = Vec::new();
+        // Whether a fence or a value in memory was told.
+        let mut told = false;
         let mut telling = std::time::Instant::now();
         for item in items {
+            told |= !matches!(item, Late::Run(_));
             telling = match item {
-                Late::Run(mut flight) => {
+                Late::Run(flight) => {
                     last = flight.number;
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
+                    let read = crate::land::spent(crate::land::stat::BACKS_ONLY, telling);
+                    if tell_first {
+                        after.push(flight);
+                    } else {
+                        self.flight_let_go(flight, &mut landed);
+                        crate::land::spent(crate::land::stat::LET_GO, read);
                     }
-                    if let Some(own) = flight.own {
-                        own.landed();
-                    }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
-                    }
-                    landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -5269,6 +5319,26 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        // The title has been told all it is told by this landing.
+        crate::land::count(crate::land::stat::TOLD_AT, landing.elapsed().as_micros() as u64);
+        crate::land::count(crate::land::stat::LANDINGS, 1);
+        if tell_first && told {
+            // The line of submissions may stand at one of those fences or
+            // values: it looks again now, not once the lists below are let
+            // go and the helper has reset them (or its millisecond is up).
+            crate::queue::line_moved();
+        }
+        if !after.is_empty() {
+            stage.next("landing: lists let go after the title was told");
+            let letting = std::time::Instant::now();
+            for flight in after {
+                self.flight_let_go(flight, &mut landed);
+            }
+            let us = letting.elapsed().as_micros() as u64;
+            crate::land::count(crate::land::stat::LET_GO, us);
+            crate::land::count(crate::land::stat::LET_GO_AFTER, us);
+            telling = std::time::Instant::now();
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
