@@ -246,6 +246,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The overlay's keys (F1 menu, F3 HUD) and, while its menu is open, the
+    // keyboard and the mouse: the title sees none of them then.
+    #[cfg(windows)]
+    if let Some(answer) = victory_gpu::overlay::input::message(hwnd as isize, message, wparam, lparam) {
+        return answer;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

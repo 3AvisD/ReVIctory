@@ -258,6 +258,56 @@ impl Window {
         }
     }
 
+    /// What the line says, as rows for the overlay's menu.
+    fn publish(&self, start: &Look, end: &Look, seconds: f64) {
+        let mb = |b: u64| b >> 20;
+        let share = |n: u64| n as f64 * 100.0 / self.looks.max(1) as f64;
+        let mean = |sum: u64| sum as f64 / self.looks.max(1) as f64;
+        let rows = vec![
+            ("Title frames".to_owned(), format!("{:.1} a second", end.frame.wrapping_sub(start.frame) as f64 / seconds)),
+            (
+                "Texture level pool".to_owned(),
+                format!("{} MB in use (most {}, peak {}) of {} MB", mb(end.used), mb(self.max_used), mb(end.peak), mb(end.limit)),
+            ),
+            (
+                "Over the limit".to_owned(),
+                format!("mark set at {:.0}% of looks, within 2% at {:.0}%", share(self.over), share(self.near_limit)),
+            ),
+            (
+                "Batch ring".to_owned(),
+                format!(
+                    "{:.1} begun/s, {:.1} retired/s, at most {} in flight, {} MB in flight or reserved",
+                    end.begun.wrapping_sub(start.begun) as f64 / seconds,
+                    end.retired.wrapping_sub(start.retired) as f64 / seconds,
+                    self.max_out,
+                    self.max_bytes.max(0) as u64 >> 20
+                ),
+            ),
+            (
+                "Job lists".to_owned(),
+                format!(
+                    "{:.1} waiting (most {}), {:.1} issued (most {}), {:.1} to let go, at least {} free of 64",
+                    mean(self.waiting.0),
+                    self.waiting.1,
+                    mean(self.issued.0),
+                    self.issued.1,
+                    mean(self.retiring),
+                    self.min_free.map_or_else(|| "?".to_string(), |n| n.to_string())
+                ),
+            ),
+            (
+                "First list".to_owned(),
+                format!(
+                    "due yet held at {:.0}% of looks ({} frames), not due yet at {:.0}%",
+                    share(self.held),
+                    self.held_frames,
+                    share(self.not_due)
+                ),
+            ),
+        ];
+        victory_gpu::overlay::feed::publish("Title streaming (VICTORY_TITLE_STREAM_PROBE)", rows);
+    }
+
     fn line(&self, start: &Look, end: &Look, seconds: f64) {
         let mb = |b: u64| b >> 20;
         let share = |n: u64| n as f64 * 100.0 / self.looks.max(1) as f64;
@@ -322,12 +372,18 @@ fn run(base: usize) {
     let mut began = Instant::now();
     let mut window = Window::default();
     let mut before: Option<Look> = None;
+    let mut published = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let Some(now) = look(base) else { continue };
         window.add(&now, before.as_ref());
         before = Some(now);
         let seconds = began.elapsed().as_secs_f64();
+        // The overlay's menu: the window so far, every second.
+        if published.elapsed() >= Duration::from_secs(1) && seconds >= 0.5 {
+            window.publish(&start, &now, seconds);
+            published = Instant::now();
+        }
         if seconds >= 5.0 {
             // Said while the title streams or wants to (quiet in menus).
             if now.begun != start.begun || now.waiting.is_some_and(|n| n > 0) {

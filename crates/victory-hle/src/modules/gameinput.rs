@@ -127,6 +127,19 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
+/// Whether the overlay's menu has the keyboard and the mouse
+/// (`victory_gpu::overlay`): the title then reads nothing held.
+fn overlay_captured() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::overlay::captured()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -606,13 +619,18 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
+    /// While the overlay's menu has the input every pad reads as at rest
+    /// (still connected), no key as held, and the mouse stand-in lets the
+    /// cursor go.
     fn poll(&self) {
+        let captured = overlay_captured();
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            let keys = source.keys();
+            let pads: [_; PADS] =
+                std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
+            let keys = if captured { Vec::new() } else { source.keys() };
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
-            let mouse = source.mouse_pad(stand_in_active);
+            let mouse = source.mouse_pad(stand_in_active && !captured);
             (pads, keys, mouse)
         };
         let events = self

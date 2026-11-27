@@ -83,6 +83,9 @@ fn run(base: usize) {
     loop {
         std::thread::sleep(Duration::from_secs(5));
         let Some(now) = collection(base).and_then(levels) else { continue };
+        // The overlay's menu shows them as they are now.
+        let rows = KNOBS.iter().zip(&now).map(|(k, v)| (k.name.to_owned(), v.to_string())).collect();
+        victory_gpu::overlay::feed::publish("Title quality levels (VICTORY_TITLE_QUALITY can set them)", rows);
         // Before the settings are loaded the object is all zeros but for
         // what the constructor set: wait for the first apply's values to
         // hold still over two looks.
