@@ -3948,3 +3948,40 @@ void work() {
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
     }
 }
+
+/// The clamp is compiled when the first list runs: a source that does not
+/// compile drops every indirect execution of the run. Compiled here by the
+/// system's compiler alone (no device).
+#[cfg(test)]
+mod source_tests {
+    #[test]
+    fn the_clamp_compiles() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        let source = format!("#define WIDEST {}u\n#define REST 1\n{}", 1u32 << 20, super::SOURCE);
+        let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY: the source and names live through the call; out pointers ours.
+        let compiled = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                s!("clamp"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            String::from_utf8_lossy(bytes).into_owned()
+        });
+        assert!(compiled.is_ok() && code.is_some(), "{text:?}");
+    }
+}
