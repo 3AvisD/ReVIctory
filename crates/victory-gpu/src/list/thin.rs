@@ -163,6 +163,34 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings the title submitted that wait to be translated, in the order
+/// it submitted them: taken before any in [`READY`] (`VICTORY_THIN_URGENT`,
+/// on; `0`: in the order their words came, as before). The submitting thread
+/// stands at the first of them; a list still being recorded can wait. (Kept
+/// under [`READY`]'s lock.)
+static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+
+fn urgent_on() -> bool {
+    crate::toggled!("VICTORY_THIN_URGENT")
+}
+
+/// The title submitted `recording`: if it waits among [`READY`], it is
+/// translated before them.
+fn hurry(recording: &Arc<Recording>) {
+    if !urgent_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
+        && let Some(r) = ready.remove(at)
+    {
+        held(&URGENT).push_back(r);
+        HURRIED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Recordings moved ahead since the last line ([`hurry`]).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -335,6 +363,10 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        // Submitted ones first ([`URGENT`], under the same lock).
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            break r;
+                        }
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
@@ -369,6 +401,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
                 && !r.done()
             {
                 r.submitted_at.store(micros_now(), Relaxed);
+                hurry(r);
             }
             recording
         })
@@ -384,7 +417,7 @@ pub(crate) fn line(frames: f64) {
     let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
-         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms; per-draw work found done (VICTORY_DRAW_MEMO): {}",
+         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; per-draw work found done (VICTORY_DRAW_MEMO): {}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -393,6 +426,7 @@ pub(crate) fn line(frames: f64) {
         late[0] as f64 / frames,
         late[1] as f64 / 1000.0 / frames,
         late[2] as f64 / 1000.0,
+        HURRIED.swap(0, Relaxed) as f64 / frames,
         crate::draw::memo_line(frames)
     );
 }
