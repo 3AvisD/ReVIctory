@@ -4534,14 +4534,29 @@ fn make_twinned(
                 // them is lost.
                 static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                // A shader view of a streamed texture made before the
+                // texture has memory (address 0: image +0x144ecc8f0 gives
+                // the texture's pointer, not set yet): null until the title
+                // writes the slot again when its levels stream in (+0x144ecc510),
+                // which is mirrored then. Not a write lost: counted quietly.
+                if !*unordered && at == 0 {
+                    static EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = EARLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::debug!(n, "placed texture views made before their texture's memory (null until the title writes them again)");
+                    }
+                    return None;
+                }
+                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
                 if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
                     tracing::warn!(
                         address = format_args!("{at:#x}"),
                         times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
+                        "placed {} texture view not mirrored (null{}): resource {resource:?}, view {:?}",
+                        if *unordered { "unordered" } else { "shader" },
+                        if *unordered { ": writes through it are lost" } else { "" },
                         &desc[..10]
                     );
                 }
