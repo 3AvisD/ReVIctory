@@ -5429,14 +5429,29 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    if quick && let Some(shadow) = recent(address, end) {
+        return Some(shadow);
+    }
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { shadow: Some(shadow), end: entry_end })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, stamp(address, len), shadow);
+                    // Where every ask finds this buffer: up to the next
+                    // buffer's start (none sharing its start), within it.
+                    let mut after = map.range(*key..);
+                    after.next();
+                    let reach = match after.next() {
+                        Some((next, _)) if next.0 == key.0 => None,
+                        Some((next, _)) => Some(next.0.min(*entry_end)),
+                        None => Some(*entry_end),
+                    };
+                    if let Some(reach) = reach {
+                        remember_recent(key.0, reach, *entry_end, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }
@@ -6140,4 +6155,66 @@ pub(crate) fn near(va: u64) -> String {
 /// `None`: too wide to tell.
 pub(crate) fn copies_stamp(address: u64, len: u64) -> Option<(u64, u64)> {
     stamp(address, len)
+}
+
+/// Buffers a thread found lately ([`lookup`]), by the stretch of title memory
+/// where every ask finds that buffer: (start, reach, the buffer's end, the
+/// counts of the stretch then, the copy) (`VICTORY_RECENT_FIND`, on). The
+/// title's per-draw views lie at new offsets of a few big buffers each draw:
+/// [`FOUND`], by ask, missed them all, and each went through the map's lock
+/// and a dozen of its nodes (a sixth of the translating threads' time with
+/// tables kept at the title's slots).
+type Recent = (u64, u64, u64, (u64, u64), std::sync::Weak<Shadow>);
+
+thread_local! {
+    static RECENT: std::cell::RefCell<([Option<Recent>; 8], usize)> = const { std::cell::RefCell::new(([const { None }; 8], 0)) };
+}
+
+fn recent_on() -> bool {
+    crate::toggled!("VICTORY_RECENT_FIND")
+}
+
+/// The buffer a recent find says `[address, end)` is in, if nothing in its
+/// stretch changed since.
+fn recent(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if !recent_on() {
+        return None;
+    }
+    let (start, reach, entry_end, at, weak) = RECENT.with(|r| {
+        let r = r.borrow();
+        r.0.iter()
+            .flatten()
+            .find(|(start, reach, entry_end, _, _)| *start <= address && address < *reach && end <= *entry_end)
+            .cloned()
+    })?;
+    let _ = entry_end;
+    if stamp(start, reach - start) != Some(at) {
+        return None;
+    }
+    let shadow = weak.upgrade()?;
+    // As [`found`]: whoever takes a copy out counts first.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (stamp(start, reach - start) == Some(at)).then_some(shadow)
+}
+
+/// Remembers that `[start, reach)` finds `shadow` (a buffer ending at
+/// `entry_end`), under the map's read lock.
+fn remember_recent(start: u64, reach: u64, entry_end: u64, shadow: &Arc<Shadow>) {
+    if !recent_on() || reach <= start {
+        return;
+    }
+    let Some(at) = stamp(start, reach - start) else {
+        return;
+    };
+    RECENT.with(|r| {
+        let mut r = r.borrow_mut();
+        // The same stretch again: renewed in place.
+        if let Some(slot) = r.0.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.0 == start)) {
+            *slot = Some((start, reach, entry_end, at, Arc::downgrade(shadow)));
+            return;
+        }
+        let next = r.1;
+        r.0[next] = Some((start, reach, entry_end, at, Arc::downgrade(shadow)));
+        r.1 = (next + 1) % 8;
+    });
 }
