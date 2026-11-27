@@ -884,6 +884,19 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a slot written with a view of a texture whose host copy exists
+/// and holds what the view shows is made while the card has no room
+/// (`VICTORY_FULL_KNOWN_COPY`, on; `0`: held back as one that needs a new
+/// copy, as before). Held back, the slot stayed null (black) for as long
+/// as the card had no room, although its texture was on the card already.
+pub(crate) fn full_known_copy() -> bool {
+    crate::toggled!("VICTORY_FULL_KNOWN_COPY")
+}
+
+/// Slots made while the card had no room because their texture's host copy
+/// was there already ([`full_known_copy`]), since the start.
+pub(crate) static HEAP_TEXTURES_FULL_KNOWN: AtomicU64 = AtomicU64::new(0);
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -2953,6 +2966,26 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // Nor one whose new view is of a texture with a host copy
+                // that holds what it shows (another slot's, or one the slot
+                // showed by another view): making the slot takes none of the
+                // card's memory either (`VICTORY_FULL_KNOWN_COPY=0`: held
+                // back as a new one).
+                let has_its_texture = has_its_texture
+                    || (full_known_copy()
+                        && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| match view {
+                            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::placed_known(address, &resource).is_some_and(|texture| {
+                                    crate::resource::copy_covers(texture, crate::resource::first_mip(&desc))
+                                })
+                            }
+                            _ => false,
+                        })
+                        && {
+                            HEAP_TEXTURES_FULL_KNOWN.fetch_add(1, Ordering::Relaxed);
+                            true
+                        });
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {

@@ -1428,6 +1428,23 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether title texture `this` has a host copy now that holds the levels a
+/// view from level `first` shows: making its slot takes none of the card's
+/// memory (as [`want_level`] judges it: no copy with more levels is due).
+/// Not a use of the texture.
+#[cfg(windows)]
+pub(crate) fn copy_covers(this: This, first: u32) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().is_some_and(|(host, _)| !held_only() || host.base == 0 || host.base <= base_level(&r.desc, first))
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1822,13 +1839,67 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`VICTORY_VRAM_POLICY`: only the room new textures take without a
         // new block counts as free, not the holes of sparse blocks it
         // drains, `crate::vram`.)
+        // (`VICTORY_ROOM_HOLES`: and the holes of sparse blocks while the
+        // card is under 95 % of its budget, [`policy_free`].)
         Some([budget, used, ..]) => {
-            let free = if crate::vram::on() { crate::pool::usable_room() } else { crate::pool::texture_room() };
-            used.saturating_sub(free) + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
+            let kept = crate::shadow::card_room_kept() + targets_room_kept();
+            let line = budget / 100 * room_percent();
+            let free = if crate::vram::on() {
+                let (usable, sparse) = crate::pool::room_parts();
+                let free = policy_free(budget, used, kept, usable, sparse, room_holes());
+                // How often only the holes said yes (for the line).
+                if used.saturating_sub(usable) + kept >= line && used.saturating_sub(free) + kept < line {
+                    ROOM_BY_HOLES.fetch_add(1, Relaxed);
+                }
+                free
+            } else {
+                crate::pool::texture_room()
+            };
+            used.saturating_sub(free) + kept < line
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// Under `VICTORY_VRAM_POLICY`, the bytes [`room`] counts as free for new
+/// textures: the room of blocks at least half full (`usable`), and with
+/// `holes` the holes of the sparse blocks (`sparse`) too while what is in
+/// use with what is `kept` stays under 95 % of the budget.
+///
+/// Without those holes the card had "no room" for good from two minutes
+/// into session play-20261127-033951 (an RX 9070 XT, the budget down from
+/// 15,419 to 11,900 MB): 10,650 MB in use against a line of 10,741, while
+/// the blocks held 1,580 MB of holes in blocks under half full that new
+/// textures are cut from all the same when no fuller block has room. New
+/// textures were refused and held back for seconds at a time (12,361
+/// passes made none), their slots null (black roads) and textures streamed
+/// in at small levels kept them (flat palm trees): from slot written to
+/// shown went from a mean of 0.6 s to 17.5 s for the slots that waited for
+/// their memory, and from 0.3 s to 9.8 s from a small level to the whole
+/// texture. A texture that fits a hole takes nothing more of the card; one
+/// that does not makes a block, which the cap at 95 % bounds (the policy
+/// lets idle textures go from its own line at 90 %).
+#[cfg(any(windows, test))]
+fn policy_free(budget: u64, used: u64, kept: u64, usable: u64, sparse: u64, holes: bool) -> u64 {
+    if holes && u128::from(used.saturating_add(kept)) * 100 < u128::from(budget) * 95 {
+        usable.saturating_add(sparse)
+    } else {
+        usable
+    }
+}
+
+/// Whether [`room`] counts the holes of sparse blocks as free under the
+/// policy ([`policy_free`]; `VICTORY_ROOM_HOLES=0`: only the usable room, as
+/// since 1ab90188).
+#[cfg(windows)]
+pub(crate) fn room_holes() -> bool {
+    crate::toggled!("VICTORY_ROOM_HOLES")
+}
+
+/// Askings of [`room`] that only the holes of sparse blocks answered yes
+/// ([`policy_free`]), since the start.
+#[cfg(windows)]
+pub(crate) static ROOM_BY_HOLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
@@ -4863,6 +4934,23 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// Under the policy the holes of sparse blocks count as room for new
+    /// textures while the card is under 95 % of its budget, and not past it
+    /// or when asked not to (session play-20261127-033951's numbers, MB).
+    #[test]
+    fn sparse_holes_are_room_under_95_percent() {
+        const MB: u64 = 1 << 20;
+        let (budget, usable, sparse, kept) = (11_935 * MB, 229 * MB, 1_580 * MB, 400 * MB);
+        assert_eq!(policy_free(budget, 10_650 * MB, kept, usable, sparse, true), usable + sparse);
+        assert_eq!(policy_free(budget, 10_650 * MB, kept, usable, sparse, false), usable);
+        assert_eq!(policy_free(budget, 11_000 * MB, kept, usable, sparse, true), usable);
+        // As `room` asks: no room by the usable room alone, room with the holes.
+        let line = budget / 100 * 90;
+        let room = |free: u64| (10_650 * MB).saturating_sub(free) + kept < line;
+        assert!(!room(policy_free(budget, 10_650 * MB, kept, usable, sparse, false)));
+        assert!(room(policy_free(budget, 10_650 * MB, kept, usable, sparse, true)));
     }
 
     /// A placed texture viewed from a later level has a host copy of that

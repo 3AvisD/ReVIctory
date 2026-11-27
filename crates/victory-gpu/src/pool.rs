@@ -530,17 +530,16 @@ impl<B: Clone> Pool<B> {
         live
     }
 
-    /// [`Usage::usable`], from the blocks alone.
-    fn usable(&self) -> u64 {
-        self.blocks
-            .iter()
-            .flatten()
-            .map(|b| match b.held {
-                0 => BLOCK,
-                held if held >= BLOCK / 2 => BLOCK.saturating_sub(held),
-                _ => 0,
-            })
-            .sum()
+    /// The free bytes of blocks at least half full (and of empty ones), and
+    /// those of blocks under half full: [`Usage::usable`] and the holes it
+    /// leaves out, from the blocks alone (without walking the resting pieces:
+    /// for a question asked many times a second).
+    fn room_parts(&self) -> (u64, u64) {
+        self.blocks.iter().flatten().fold((0, 0), |(usable, sparse), b| match b.held {
+            0 => (usable + BLOCK, sparse),
+            held if held >= BLOCK / 2 => (usable + BLOCK.saturating_sub(held), sparse),
+            held => (usable, sparse + BLOCK.saturating_sub(held)),
+        })
     }
 
     /// What the blocks hold; `spares`: the empty blocks kept.
@@ -610,10 +609,12 @@ pub(crate) fn usage() -> Usage {
     lock(&TEXTURES).usage(SPARES.load(Ordering::Relaxed))
 }
 
-/// [`Usage::usable`] alone, without walking the resting pieces: for a
-/// question asked many times a second.
-pub(crate) fn usable_room() -> u64 {
-    lock(&TEXTURES).usable()
+/// [`Usage::usable`] and the holes of the blocks under half full beside it:
+/// pieces are cut from those too when no fuller block has room
+/// (`Pool::take_ripe`), so a texture that fits there takes no new memory
+/// of the card.
+pub(crate) fn room_parts() -> (u64, u64) {
+    lock(&TEXTURES).room_parts()
 }
 
 /// Bytes of live textures in each block of textures, by block number.
@@ -1299,7 +1300,7 @@ mod tests {
         assert_eq!(u.holes, 4 * len + 14 * len + 15 * len);
         assert_eq!(u.sparse_holes, 14 * len + 15 * len);
         assert_eq!(u.usable, BLOCK + 4 * len);
-        assert_eq!(pool.usable(), u.usable);
+        assert_eq!(pool.room_parts(), (u.usable, u.sparse_holes));
         // Block 2 (only resting) and the empty block past no spares.
         assert_eq!(u.pending, 2 * BLOCK);
         assert_eq!(pool.usage(1).pending, BLOCK);
