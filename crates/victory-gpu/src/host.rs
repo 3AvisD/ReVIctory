@@ -3899,6 +3899,7 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod send_stage;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4510,6 +4511,12 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
+            // With the send stage: the submissions handed to it go to the
+            // queue first, so that this send (and a wait of the drawing
+            // queue for the copy queue, with `upq`) is behind them, as the
+            // order counted above says. (Neither that thread nor the heaps'
+            // round takes `QUEUE_ORDER` or `CARD_WORK`.)
+            send_stage::drain();
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4967,8 +4974,12 @@ impl Host {
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
+        // (With the send stage a flight joins the line before it is on the
+        // queue: the last value that thread signalled, read before the
+        // fetch goes, is what the fetch is known to run behind.)
         let ahead = match copy_queue {
             Some(_) => 0,
+            None if send_stage::on() => send_stage::sent_fence(),
             None => line().target,
         };
         // SAFETY: the list's last run was waited for by this thread; live
@@ -5461,8 +5472,11 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        // (With the send stage its thread does it, after each send.)
+        if !send_stage::on() {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -5503,6 +5517,10 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
+        // With the send stage: the copy is on the queue before this
+        // returns, so the swap chain's Present goes behind it and behind
+        // every submission before it.
+        send_stage::drain();
         drop(submitted);
         number
     }
@@ -5524,6 +5542,11 @@ impl Host {
         if !late() {
             return;
         }
+        // With the send stage: what was handed to it goes to the queue
+        // first. Whoever settles goes on to the queue itself, or observes
+        // what everything before it did (that thread takes neither the
+        // submission lock nor anything a settle's caller holds).
+        send_stage::drain();
         if relay() {
             // Nothing is settled here: the thread that lands flights does
             // it, in order, and this waits until nothing is in the air and
@@ -5776,6 +5799,10 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
+            // (With the send stage: nothing in the air means every handed
+            // submission has run; this waits for the end of its thread's
+            // call, if it is still in it.)
+            send_stage::drain();
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -5942,12 +5969,21 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(heaps_synced);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
+        // With the send stage a submission sent ahead leaves the wait for
+        // its round and the slots that waited for a texture (taken now:
+        // those of textures made by later submissions are theirs) to that
+        // thread, which does them before its lists go to the queue.
+        let to_send = if late && send_stage::on() {
+            Some((heaps_synced, crate::descriptor::take_made_late()))
+        } else {
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
+            None
+        };
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -5975,22 +6011,42 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+            if let Some((heaps, made)) = to_send {
+                // The value is given now, and the flight joins the line
+                // when this returns: the next submission sees what it
+                // declared. Its lists go to the queue, in this order among
+                // the others, on the send stage's thread.
+                send_stage::hand(send_stage::Job {
+                    heaps,
+                    heaps_on,
+                    made,
+                    lists,
+                    cuts,
+                    value: *submitted,
+                    #[cfg(feature = "diagnostics")]
+                    stamp,
+                });
+                #[cfg(feature = "diagnostics")]
+                let _ = sending;
+                stage.next("submit: noting what is in the air");
+            } else {
+                // SAFETY: closed lists; the fence is ours.
+                let signalled = unsafe {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
+                };
+                awake::sent(&self.device);
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                self.card_sent();
+                stage.next("submit: noting what is in the air");
+                if let Err(e) = signalled {
+                    fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
                 }
-                self.queue.Signal(&self.fence, *submitted)
-            };
-            awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
@@ -6032,6 +6088,9 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [(&lists[..], ())];
+        // (With the send stage nothing is handed meanwhile: the settle at
+        // the top drained it, and the submission lock is held since.)
+        send_stage::drain();
         submitting(2, runs.len());
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
@@ -7645,6 +7704,9 @@ impl HostList {
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
+                        // (With the send stage: not before the round
+                        // handed with the submission before has read them.)
+                        send_stage::before_heap_write();
                         crate::port_journal::prep_wrote();
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -7675,6 +7737,7 @@ impl HostList {
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
+                        send_stage::before_heap_write();
                         crate::port_journal::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
@@ -7709,6 +7772,7 @@ impl HostList {
                         }
                         batch.title_written();
                         // (It may write anywhere, a heap's records too.)
+                        send_stage::before_heap_write();
                         crate::port_journal::prep_wrote();
                     }
                     let _step = crate::timeline::span("a step of ours");
@@ -7869,7 +7933,7 @@ fn split_line(frames: f64) {
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY){}",
         ms[0],
         ms[8],
         ms[1],
@@ -7893,6 +7957,7 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+        send_stage::split_text(frames),
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \

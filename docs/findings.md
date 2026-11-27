@@ -83,7 +83,9 @@ in that order of size:
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
-   copy them now.
+   copy them now. The first half is `VICTORY_SEND_STAGE=1` (off; `host/send_stage.rs`): the
+   heaps' wait, the sends and the landed lists' reset on a thread of their own. Not measured
+   yet: its figures end the "preparing per frame" line.
 2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2, wins over `VICTORY_CARD_BUFFERS_MIN_MB`; not measured here
    yet), and the passes that run for nothing
