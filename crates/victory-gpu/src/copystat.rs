@@ -443,15 +443,16 @@ fn big_blocks() -> String {
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
-// counters are kept beside it.
+// SAFETY: every call goes to the system's allocator unchanged, or for a big
+// block to its virtual memory (`crate::bigalloc`, by layout); only counters
+// are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let mut at = unsafe { std::alloc::System.alloc(layout) };
+        let mut at = unsafe { crate::bigalloc::alloc(layout, false) };
         if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
             // SAFETY: as above; once, after the reserve was given back.
-            at = unsafe { std::alloc::System.alloc(layout) };
+            at = unsafe { crate::bigalloc::alloc(layout, false) };
         }
         if !at.is_null() {
             own(layout.size(), true);
@@ -462,10 +463,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let mut at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let mut at = unsafe { crate::bigalloc::alloc(layout, true) };
         if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
             // SAFETY: as above; once, after the reserve was given back.
-            at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+            at = unsafe { crate::bigalloc::alloc(layout, true) };
         }
         if !at.is_null() {
             own(layout.size(), true);
@@ -478,15 +479,15 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { crate::bigalloc::dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let mut moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let mut moved = unsafe { crate::bigalloc::realloc(at, layout, size) };
         if moved.is_null() && victory_core::last_words::out_of_memory(size) {
             // SAFETY: as above (a failed realloc leaves the block as it was).
-            moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+            moved = unsafe { crate::bigalloc::realloc(at, layout, size) };
         }
         if !moved.is_null() {
             own(layout.size(), false);
