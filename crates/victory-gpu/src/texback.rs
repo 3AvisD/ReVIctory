@@ -104,6 +104,10 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
 
+/// Copies left out because a change of mapping was under way when their
+/// list asked for them ([`Target::new`]), since the start.
+pub(crate) static SPENT: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
@@ -114,10 +118,31 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
+        // No change of mapping may slip between the place read here and the
+        // ticket: one under way has told the tickets there are (`remapped`)
+        // and not this one. Waited for as before with
+        // `VICTORY_TEXBACK_NOWAIT=0`; else not waited for: if a change began
+        // or was under way meanwhile, the ticket is made spent and this
+        // list's copy is left out (the next list's is made). The runtime's
+        // changes come thick while an area streams in, and readers wait for
+        // a writer that waits for every reader: a fiftieth of the
+        // translating threads' wall time, each holding up its list, in the
+        // spike of play-20261127-152416 (21:28:49-54, 7 fps).
+        let waits = !crate::toggled!("VICTORY_TEXBACK_NOWAIT");
+        let changes = crate::watch::changes();
+        let reading = crate::watch::title_memory_reading_now().or_else(|| {
+            waits.then(|| {
+                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Mapping);
+                crate::watch::title_memory_reading()
+            })
+        });
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
+        if reading.is_none() && (changes % 2 == 1 || crate::watch::changes() != changes) {
+            ticket.valid.store(false, Ordering::Release);
+            SPENT.fetch_add(1, Ordering::Relaxed);
+        }
         Some(Self { copy, layout, ticket })
     }
 
@@ -126,7 +151,7 @@ impl Target {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: crate::host::ReadBack,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -177,11 +202,12 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = host.read_back_pooled(total)?;
+    let into: &ID3D12Resource = &buffer;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            pResource: unsafe { std::mem::transmute_copy(into) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
