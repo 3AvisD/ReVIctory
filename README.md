@@ -60,6 +60,8 @@ describe which lighting paths run and the remaining rendering issues.
 | `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
 | `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes (~22,000 fills a frame to none; -4.7 ms), and draws' tables holding them keep the title's slots instead of being made afresh (`VICTORY_PORT_CBV_TABLES=0`: afresh). It changes every translation: `scripts\play.ps1 -Cbv -Shaders`, then `-Cbv -Warm`, before the first `-Cbv` run |
 | `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
+| `VICTORY_TITLE_CBV_ALIGN=256` | The title's per-draw constant buffers are allocated on 256 bytes instead of 16 (six byte-checked places; `all` also raises every constant allocation of its ring), so their addresses are valid D3D12 constant buffer views as written. Costs ~120 bytes of the title's 8 MiB ring per buffer |
+| `VICTORY_TITLE_RING_PAGES=64` | The title's per-frame constant ring gets that many 256 KiB pages instead of 32 (it sleeps 1 ms at a time when the ring is used up) |
 | `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |
 
 ### Other switches

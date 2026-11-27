@@ -241,6 +241,15 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // The title's per-frame constant ring (VICTORY_TITLE_CBV_ALIGN,
+    // VICTORY_TITLE_RING_PAGES; each off without it): constant buffers on
+    // 256 bytes, a bigger ring.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::constant_ring::apply_asked(image.base(), size) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
