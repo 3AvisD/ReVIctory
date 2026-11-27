@@ -2225,6 +2225,9 @@ fn precise(list: &crate::host::HostList, count: u32, groups: *const groups::Grou
         None => groups::Plan::Drain(groups::Why::Uncarried),
     };
     let plan = match plan {
+        // (Made valid by the plan; never recorded otherwise: a barrier the
+        // runtime refuses fails the list's close.)
+        groups::Plan::Global(s) if !groups::scopes_valid(&s) => groups::Plan::Drain(groups::Why::Invalid),
         groups::Plan::Global(s) => {
             let barrier = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),

@@ -24,7 +24,10 @@
 //!   copy to the state that use needs, `crate::list::ensure_state`);
 //! - with enhanced barriers on the host: one global barrier with the
 //!   title's sync and access scopes, joined and widened for the work the
-//!   host does in the title's stead ([`widen`], [`widen_access`]);
+//!   host does in the title's stead ([`widen`], [`widen_access`]), then
+//!   made one the runtime takes ([`valid`]: a sync bit no access bit goes
+//!   with, or common access before with anything but common access after,
+//!   fails the list's close);
 //! - without: unordered access barriers on the host copies of the textures
 //!   named, when that is all they need;
 //! - else, or when anything is not understood, the full drain as before
@@ -317,10 +320,13 @@ pub(crate) enum Why {
     Unresolved,
     /// The host list does not take enhanced barriers.
     NoList7,
+    /// The global barrier could not be made one the runtime takes
+    /// ([`valid`]).
+    Invalid,
 }
 
 impl Why {
-    pub(crate) const ALL: [Why; 11] = [
+    pub(crate) const ALL: [Why; 12] = [
         Why::Uncarried,
         Why::Unknown,
         Why::Split,
@@ -332,6 +338,7 @@ impl Why {
         Why::Alias,
         Why::Unresolved,
         Why::NoList7,
+        Why::Invalid,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -347,6 +354,7 @@ impl Why {
             Why::Alias => "alias",
             Why::Unresolved => "unresolved",
             Why::NoList7 => "no-list7",
+            Why::Invalid => "invalid",
         }
     }
 }
@@ -405,17 +413,159 @@ pub(crate) fn widen(scope: u32) -> u32 {
 /// The host accesses for title accesses (of a buffer), as [`widen`] does
 /// the sync scope: host shaders may read indirect arguments (clamps),
 /// vertices and indices (expansions) and copy sources, and write copy
-/// destinations.
+/// destinations; indirect arguments may be copied. (Each sync bit
+/// [`widen`] adds needs an access it goes with, or [`valid`] drops it.)
 pub(crate) fn widen_access(a: u32) -> u32 {
     use access::*;
     let mut out = a;
     if a & (INDIRECT_ARGUMENT | COPY_SOURCE | VERTEX_BUFFER | INDEX_BUFFER) != 0 {
         out |= SHADER_RESOURCE;
     }
+    if a & INDIRECT_ARGUMENT != 0 {
+        out |= COPY_SOURCE;
+    }
     if a & COPY_DEST != 0 {
         out |= UNORDERED_ACCESS;
     }
     out
+}
+
+/// Per access bit: the sync bits it goes with (besides `ALL`), from the
+/// enhanced barriers specification's table, as the runtime checks it.
+const COMPATIBLE: [(u32, u32); 15] = {
+    use sync::*;
+    const SHADERS: u32 = DRAW | VERTEX_SHADING | PIXEL_SHADING | COMPUTE_SHADING | ALL_SHADING | NON_PIXEL_SHADING;
+    [
+        (access::VERTEX_BUFFER, DRAW | VERTEX_SHADING | ALL_SHADING | NON_PIXEL_SHADING),
+        (access::CONSTANT_BUFFER, SHADERS),
+        (access::INDEX_BUFFER, DRAW | INDEX_INPUT),
+        (access::RENDER_TARGET, DRAW | RENDER_TARGET),
+        (access::UNORDERED_ACCESS, SHADERS | CLEAR_UNORDERED_ACCESS_VIEW),
+        (access::DEPTH_STENCIL_WRITE, DRAW | DEPTH_STENCIL),
+        (access::DEPTH_STENCIL_READ, DRAW | DEPTH_STENCIL),
+        (access::SHADER_RESOURCE, SHADERS),
+        (access::STREAM_OUTPUT, DRAW | VERTEX_SHADING | ALL_SHADING | NON_PIXEL_SHADING),
+        (access::INDIRECT_ARGUMENT, DRAW | EXECUTE_INDIRECT),
+        (access::COPY_DEST, COPY),
+        (access::COPY_SOURCE, COPY),
+        (access::RESOLVE_DEST, RESOLVE),
+        (access::RESOLVE_SOURCE, RESOLVE),
+        (access::SHADING_RATE_SOURCE, DRAW | PIXEL_SHADING | ALL_SHADING),
+    ]
+};
+
+/// The sync bit added for an access no sync bit of its side goes with.
+fn usual_sync(access_bit: u32) -> u32 {
+    use sync::*;
+    match access_bit {
+        access::VERTEX_BUFFER | access::STREAM_OUTPUT => VERTEX_SHADING,
+        access::INDEX_BUFFER => INDEX_INPUT,
+        access::RENDER_TARGET => RENDER_TARGET,
+        access::DEPTH_STENCIL_WRITE | access::DEPTH_STENCIL_READ => DEPTH_STENCIL,
+        access::INDIRECT_ARGUMENT => EXECUTE_INDIRECT,
+        access::COPY_DEST | access::COPY_SOURCE => COPY,
+        access::RESOLVE_DEST | access::RESOLVE_SOURCE => RESOLVE,
+        access::SHADING_RATE_SOURCE => PIXEL_SHADING,
+        _ => ALL_SHADING,
+    }
+}
+
+/// The sync bits `access` goes with (`None`: an access bit not in the
+/// table).
+fn compatible_syncs(access: u32) -> Option<u32> {
+    let mut left = access;
+    let mut syncs = 0;
+    for &(a, s) in &COMPATIBLE {
+        if access & a != 0 {
+            syncs |= s;
+            left &= !a;
+        }
+    }
+    (left == 0).then_some(syncs)
+}
+
+/// Whether one side of a global barrier is one the runtime takes: `NONE`
+/// with `NO_ACCESS` only; otherwise every access bit goes with a sync bit
+/// and every sync bit but `ALL` with an access bit (the runtime refuses a
+/// sync bit nothing accessed goes with: measured, e.g. compute and copy
+/// sync with unordered access alone).
+pub(crate) fn side_valid(sync: u32, access: u32) -> bool {
+    if sync == sync::NONE || access == access::NO_ACCESS {
+        return sync == sync::NONE && access == access::NO_ACCESS;
+    }
+    if sync & sync::SPLIT != 0 || access & access::NO_ACCESS != 0 {
+        return false;
+    }
+    if access == access::COMMON {
+        return true;
+    }
+    let all = sync & sync::ALL != 0;
+    let others = sync & !sync::ALL;
+    if all && others != 0 {
+        return false;
+    }
+    let mut per_sync = 0;
+    for &(a, s) in &COMPATIBLE {
+        if access & a != 0 {
+            if !all && s & others == 0 {
+                return false;
+            }
+            per_sync |= s;
+        }
+    }
+    compatible_syncs(access).is_some() && (all || others & !per_sync == 0)
+}
+
+/// Whether a global barrier is one the runtime takes: both sides valid
+/// ([`side_valid`]); `COMMON` before only with `COMMON` after (measured: the
+/// runtime refuses it otherwise); never depth writes before (measured).
+pub(crate) fn scopes_valid(s: &Scopes) -> bool {
+    side_valid(s.sync_before, s.access_before)
+        && side_valid(s.sync_after, s.access_after)
+        && (s.access_before != access::COMMON || s.access_after == access::COMMON)
+        && s.access_before & access::DEPTH_STENCIL_WRITE == 0
+}
+
+/// One side made valid: sync bits nothing accessed goes with dropped, a
+/// usual sync bit added for an access none goes with, `ALL` alone.
+fn valid_side(sync: u32, access: u32) -> Option<(u32, u32)> {
+    if sync == sync::NONE || access == access::NO_ACCESS {
+        return Some((sync::NONE, access::NO_ACCESS));
+    }
+    let access = access & !access::NO_ACCESS;
+    if access == access::COMMON {
+        return Some((sync::ALL, access::COMMON));
+    }
+    let with = compatible_syncs(access)?;
+    if sync & (sync::ALL | sync::SPLIT) != 0 || sync & !(sync::KNOWN | sync::ALL) != 0 {
+        return Some((sync::ALL, access));
+    }
+    let mut sync = sync & with;
+    for &(a, s) in &COMPATIBLE {
+        if access & a != 0 && sync & s == 0 {
+            sync |= usual_sync(a);
+        }
+    }
+    Some((sync, access))
+}
+
+/// The global barrier made one the runtime takes ([`scopes_valid`]), as
+/// wide as asked or wider in what it waits for; `None` if it cannot be.
+pub(crate) fn valid(s: Scopes) -> Option<Scopes> {
+    if s.access_before & access::DEPTH_STENCIL_WRITE != 0 {
+        return None;
+    }
+    let (mut sb, mut ab) = valid_side(s.sync_before, s.access_before)?;
+    let (mut sa, mut aa) = valid_side(s.sync_after, s.access_after)?;
+    if sb == sync::NONE || sa == sync::NONE {
+        // A side without access: nothing to order.
+        return None;
+    }
+    if ab == access::COMMON || aa == access::COMMON {
+        (sb, ab, sa, aa) = (sync::ALL, access::COMMON, sync::ALL, access::COMMON);
+    }
+    let v = Scopes { sync_before: sb, sync_after: sa, access_before: ab, access_after: aa };
+    scopes_valid(&v).then_some(v)
 }
 
 /// One side of a barrier: no access, every access, or these accesses of a
@@ -428,7 +578,10 @@ enum Side {
 }
 
 fn side(sync: u32, access: u32) -> Side {
-    if sync == sync::NONE || access & access::NO_ACCESS != 0 {
+    // (Global barriers the title merges may hold `NO_ACCESS` beside other
+    // accesses: those count.)
+    let access = if access == access::NO_ACCESS { access } else { access & !access::NO_ACCESS };
+    if sync == sync::NONE || access == access::NO_ACCESS {
         Side::No
     } else if access == access::COMMON {
         Side::Every
@@ -542,7 +695,10 @@ pub(crate) fn plan(items: &[Item], enhanced: bool, texture: impl Fn(This) -> Tex
     }
     if any {
         let ((sync_before, access_before), (sync_after, access_after)) = (before.get(), after.get());
-        Plan::Global(Scopes { sync_before, sync_after, access_before, access_after })
+        match valid(Scopes { sync_before, sync_after, access_before, access_after }) {
+            Some(s) => Plan::Global(s),
+            None => Plan::Drain(Why::Invalid),
+        }
     } else if !uav.is_empty() {
         Plan::Uav(uav)
     } else {
@@ -704,6 +860,13 @@ mod tests {
         let odd = [Group { kind: 7, count: 1, barriers: call.globals.as_ptr().cast() }];
         // SAFETY: a group made above.
         assert!(unsafe { super::items(1, odd.as_ptr()) }.is_none(), "an unknown kind is not read");
+        // SAFETY: as above.
+        assert!(unsafe { blobs(1, odd.as_ptr()) }.is_none(), "nor carried (the translator drains)");
+        // SAFETY: null.
+        assert!(unsafe { blobs(1, std::ptr::null()) }.is_none());
+        let lost = [Group { kind: BUFFER, count: 1, barriers: std::ptr::null() }];
+        // SAFETY: a group made above (its barriers missing).
+        assert!(unsafe { blobs(1, lost.as_ptr()) }.is_none());
     }
 
     #[test]
@@ -740,7 +903,10 @@ mod tests {
         assert_eq!(widen(sync::ALL | sync::COPY), sync::ALL);
         assert_eq!(widen(0x100), sync::ALL, "ray tracing is not known");
         assert_eq!(widen_access(UAV), UAV);
-        assert_eq!(widen_access(access::INDIRECT_ARGUMENT), access::INDIRECT_ARGUMENT | SRV);
+        assert_eq!(
+            widen_access(access::INDIRECT_ARGUMENT),
+            access::INDIRECT_ARGUMENT | SRV | access::COPY_SOURCE
+        );
         assert_eq!(widen_access(access::COPY_DEST), access::COPY_DEST | UAV);
     }
 
@@ -756,7 +922,7 @@ mod tests {
                 sync_before: sync::ALL_SHADING | sync::COPY,
                 sync_after: sync::ALL_SHADING | sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING | sync::COPY,
                 access_before: UAV | access::COPY_DEST,
-                access_after: SRV | access::INDIRECT_ARGUMENT,
+                access_after: SRV | access::INDIRECT_ARGUMENT | access::COPY_SOURCE,
             })
         );
     }
@@ -857,7 +1023,8 @@ mod tests {
 
     #[test]
     fn common_access_is_every_access() {
-        // The title's unknown states: sync all, access common.
+        // The title's unknown states: sync all, access common. (The runtime
+        // takes common access before only with common access after.)
         let items = [
             Item::Buffer(buffer(scopes(sync::ALL, access::COMMON, sync::COMPUTE_SHADING, SRV), 1)),
             Item::Buffer(buffer(scopes(sync::ALL_SHADING, UAV, sync::ALL_SHADING, UAV), 2)),
@@ -866,14 +1033,113 @@ mod tests {
             plan(&items, true, |_| Texture::Plain),
             Plan::Global(Scopes {
                 sync_before: sync::ALL,
-                sync_after: sync::ALL_SHADING | sync::COMPUTE_SHADING,
+                sync_after: sync::ALL,
                 access_before: access::COMMON,
-                access_after: SRV | UAV,
+                access_after: access::COMMON,
             })
         );
         // The other order joins the same.
         let swapped = [items[1], items[0]];
         assert_eq!(plan(&swapped, true, |_| Texture::Plain), plan(&items, true, |_| Texture::Plain));
+    }
+
+    /// What the runtime (Windows 11, RX 9070 XT) took of one side, the
+    /// other side `(ALL_SHADING, UNORDERED_ACCESS)`: per access bit, the
+    /// sync bits it closed with, of those tried.
+    const MEASURED: [(u32, &[u32]); 16] = [
+        (0x0, &[0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x8000]),
+        (0x1, &[0x1, 0x2, 0x8, 0x1000, 0x2000]),
+        (0x2, &[0x1, 0x2, 0x8, 0x10, 0x80, 0x1000, 0x2000]),
+        (0x4, &[0x1, 0x2, 0x4]),
+        (0x8, &[0x1, 0x2, 0x40]),
+        (0x10, &[0x1, 0x2, 0x8, 0x10, 0x80, 0x1000, 0x2000, 0x8000]),
+        (0x20, &[0x1, 0x2, 0x20]),
+        (0x40, &[0x1, 0x2, 0x20]),
+        (0x80, &[0x1, 0x2, 0x8, 0x10, 0x80, 0x1000, 0x2000]),
+        (0x100, &[0x1, 0x2, 0x8, 0x1000, 0x2000]),
+        (0x200, &[0x1, 0x2, 0x800]),
+        (0x400, &[0x1, 0x200]),
+        (0x800, &[0x1, 0x200]),
+        (0x1000, &[0x1, 0x400]),
+        (0x2000, &[0x1, 0x400]),
+        (0x10000, &[0x1, 0x2, 0x10, 0x1000]),
+    ];
+    const TRIED: [u32; 14] = [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x8000];
+
+    #[test]
+    fn the_compatibility_table_is_the_measured_one() {
+        for (a, took) in MEASURED {
+            for s in TRIED {
+                assert_eq!(side_valid(s, a), took.contains(&s), "sync {s:#x} with access {a:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_bits_need_an_access_and_none_needs_no_access() {
+        // Measured, both ways: a sync bit no access goes with is refused.
+        for (s, a, ok) in [
+            (0x1200, 0x410, true),
+            (0x1080, 0x90, true),
+            (0x880, 0x280, true),
+            (0x1080, 0x10, true),
+            (0x1, 0x10, true),
+            (0x10a0, 0x80, false),
+            (0xa80, 0x280, false),
+            (0x1200, 0x10, false),
+            (0x1200, 0x400, false),
+        ] {
+            assert_eq!(side_valid(s, a), ok, "({s:#x}, {a:#x})");
+        }
+        assert!(side_valid(sync::NONE, access::NO_ACCESS));
+        assert!(!side_valid(sync::NONE, UAV));
+        assert!(!side_valid(sync::ALL_SHADING, access::NO_ACCESS));
+        assert!(!side_valid(sync::ALL_SHADING, UAV | access::NO_ACCESS));
+        assert!(!side_valid(sync::SPLIT | sync::ALL_SHADING, UAV));
+        // Common before only with common after; never depth writes before.
+        assert!(scopes_valid(&scopes(sync::ALL, 0, sync::ALL, 0)));
+        assert!(!scopes_valid(&scopes(sync::ALL, 0, sync::ALL_SHADING, SRV)));
+        assert!(scopes_valid(&scopes(sync::ALL_SHADING, UAV, sync::ALL, 0)));
+        assert!(!scopes_valid(&scopes(sync::DEPTH_STENCIL, access::DEPTH_STENCIL_WRITE, sync::ALL_SHADING, UAV)));
+    }
+
+    #[test]
+    fn everything_planned_is_valid() {
+        let made = super::title::planned();
+        assert!(made.len() > 100);
+        for s in &made {
+            assert!(scopes_valid(s), "{s:x?}");
+        }
+    }
+
+    #[test]
+    fn valid_keeps_what_is_asked_and_only_drops_unmatched_sync() {
+        for &(sb, ab) in super::title::SIDES.iter() {
+            for &(sa, aa) in super::title::SIDES.iter() {
+                let s = scopes(sb, ab, sa, aa);
+                let Some(v) = valid(s) else { continue };
+                assert!(scopes_valid(&v), "{s:x?} -> {v:x?}");
+                if v.access_before == access::COMMON {
+                    assert_eq!(v, scopes(sync::ALL, 0, sync::ALL, 0));
+                    continue;
+                }
+                for (asked, made) in [(ab, v.access_before), (aa, v.access_after)] {
+                    assert_eq!(made, asked & !access::NO_ACCESS, "{s:x?} -> {v:x?}");
+                }
+                for (asked, access, made) in [(sb, ab, v.sync_before), (sa, aa, v.sync_after)] {
+                    let kept = asked & compatible_syncs(access & !access::NO_ACCESS).unwrap_or(0);
+                    assert!(made == sync::ALL || made & kept == kept, "{s:x?} -> {v:x?}");
+                }
+            }
+        }
+        // The title's depth-and-shader-read state on a buffer: the depth
+        // sync goes with the depth read, which a global barrier leaves out
+        // (the compute sync the depth stage widened to stays).
+        let read = Item::Buffer(buffer(scopes(sync::ALL_SHADING | sync::DEPTH_STENCIL, access::DEPTH_STENCIL_READ | SRV, sync::ALL_SHADING, UAV), 1));
+        assert_eq!(
+            plan(&[read], true, |_| Texture::Plain),
+            Plan::Global(scopes(sync::ALL_SHADING | sync::COMPUTE_SHADING, SRV, sync::ALL_SHADING, UAV))
+        );
     }
 }
 
@@ -1089,5 +1355,227 @@ mod gpu {
                 "{PASSES} dependent compute passes: {precise_ms:.3} ms with the planned global barrier ({again_ms:.3} again), {drain_ms:.3} ms with full drains"
             );
         }
+    }
+
+    /// Every global barrier the plan makes of the title's barriers (each
+    /// pair of its states, as buffer, texture and global barriers, and its
+    /// merged global barriers, alone and two by two) is one the runtime
+    /// takes: the list closes.
+    #[test]
+    fn every_planned_global_barrier_closes() {
+        // SAFETY: objects of our own device; nothing runs.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            let enhanced = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+                .is_ok()
+                && o.EnhancedBarriersSupported.as_bool();
+            if !enhanced {
+                return;
+            }
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            // (A list that did not close cannot be reset: one each.)
+            let closes = |s: &Scopes| -> bool {
+                let list: ID3D12GraphicsCommandList7 = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .unwrap();
+                let barrier = [D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(s.sync_after as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(s.access_before as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(s.access_after as i32),
+                }];
+                list.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier.as_ptr() },
+                }]);
+                list.Close().is_ok()
+            };
+            let made = super::title::planned();
+            let refused: Vec<String> = made.iter().filter(|s| !closes(s)).map(|s| format!("{s:x?}")).collect();
+            eprintln!("{} global barriers planned, {} refused", made.len(), refused.len());
+            assert!(refused.is_empty(), "refused: {refused:#?}");
+            // And what the sanitizer passes of anything at all.
+            let mut wild = 0;
+            for &(sb, ab) in super::title::SIDES.iter() {
+                for &(sa, aa) in super::title::SIDES.iter() {
+                    let s = Scopes { sync_before: sb, sync_after: sa, access_before: ab, access_after: aa };
+                    if let Some(v) = valid(s) {
+                        wild += 1;
+                        assert!(closes(&v), "sanitized {s:x?} into {v:x?}, refused");
+                    }
+                }
+            }
+            eprintln!("{wild} sanitized barriers taken");
+        }
+    }
+}
+
+/// The title's tables (title+0x4e3a780 sync, +0x4e3a820 access, both for
+/// either value of their extra argument), and what the plan makes of them.
+#[cfg(test)]
+mod title {
+    use super::*;
+
+    pub(super) fn sync(state: u32, p: bool) -> u32 {
+        match state {
+            1 | 5 | 7 | 0xb => 0x1000,
+            2 => 0x80 | if p { 8 } else { 0 },
+            6 => 0x800,
+            8 => 4,
+            9 => 8,
+            10 => 0x1004,
+            0xe | 0x1d => 0x40,
+            0xf..=0x12 | 0x1e => 0x20,
+            0x13 => 0x1020,
+            0x14 => if p { 0x20 } else { 0x1000 },
+            0x15 => if p { 0x1000 } else { 0x20 },
+            0x16 | 0x1c => 0,
+            0x17 => 0x10,
+            0x18..=0x1b => 0x200,
+            0x20 | 0x21 => 0x400,
+            _ => 1,
+        }
+    }
+
+    pub(super) fn access(state: u32, p: bool) -> u32 {
+        match state {
+            1 | 2 => 0x80,
+            5 => 0x10,
+            6 => 0x200,
+            7 => 2,
+            8 => 4,
+            9 => 1,
+            10 => 0x84,
+            0xb => 0x81,
+            0xe | 0x1d => 8,
+            0xf | 0x1e => 0x20,
+            0x10 => 0x40,
+            0x11 => if p { 0x20 } else { 0x40 },
+            0x12 => if p { 0x40 } else { 0x20 },
+            0x13 => 0xc0,
+            0x14 => if p { 0x20 } else { 0xc0 },
+            0x15 => if p { 0xc0 } else { 0x20 },
+            0x16 | 0x1c => 0x8000_0000,
+            0x17 => 0x10000,
+            0x18 | 0x1a => 0x800,
+            0x19 | 0x1b => 0x400,
+            0x20 => 0x2000,
+            0x21 => 0x1000,
+            _ => 0,
+        }
+    }
+
+    /// Every (sync, access) the title gives one side of a barrier.
+    pub(super) fn sides() -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for state in 0..0x24 {
+            for (ps, pa) in [(false, false), (true, true), (false, true), (true, false)] {
+                let side = (sync(state, ps), access(state, pa));
+                if !out.contains(&side) {
+                    out.push(side);
+                }
+            }
+        }
+        out
+    }
+
+    /// A spread of sides, valid or not, for the sanitizer.
+    pub(super) const SIDES: [(u32, u32); 16] = [
+        (0, 0x8000_0000),
+        (0, 0),
+        (1, 0),
+        (0x1000, 0x10),
+        (0x20, 0xc0),
+        (0x1000, 0xc0),
+        (0x40, 0x88),
+        (0x800, 0x210),
+        (0x200, 0xc00),
+        (0x400, 0x3000),
+        (0x10, 0x10000),
+        (0x4, 0x5),
+        (0x8, 0x103),
+        (0x8000, 0x10),
+        (0x80, 0x8000_0010),
+        (0x1001, 0x1),
+    ];
+
+    /// The title's barriers: every pair of sides, and global barriers
+    /// merged two by two (title+0x36550 ors them).
+    pub(super) fn items() -> Vec<Item> {
+        let sides = sides();
+        let mut out = Vec::new();
+        for &(sb, ab) in &sides {
+            for &(sa, aa) in &sides {
+                let s = Scopes { sync_before: sb, sync_after: sa, access_before: ab, access_after: aa };
+                out.push(Item::Buffer(BufferBarrier { scopes: s, resource: 1 as This, offset: 0, size: u64::MAX }));
+                out.push(Item::Texture(TextureBarrier {
+                    scopes: s,
+                    layout_before: 0,
+                    layout_after: 0,
+                    resource: 2 as This,
+                    subresources: [0, 1, 0, 1, 0, 1],
+                    flags: 0,
+                }));
+                out.push(Item::Global(s));
+            }
+        }
+        out
+    }
+
+    /// Every global barrier the plan makes of [`items`], alone, merged as
+    /// the title merges, and two by two.
+    pub(super) fn planned() -> Vec<Scopes> {
+        fn add(made: &mut Vec<Scopes>, p: Plan) -> bool {
+            match p {
+                Plan::Global(s) => {
+                    if !made.contains(&s) {
+                        made.push(s);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut made: Vec<Scopes> = Vec::new();
+        let items = items();
+        let mut useful = Vec::new();
+        for item in &items {
+            if add(&mut made, plan(std::slice::from_ref(item), true, |_| Texture::Plain)) {
+                useful.push(*item);
+            }
+        }
+        let globals: Vec<Scopes> = items
+            .iter()
+            .filter_map(|i| if let Item::Global(s) = i { Some(*s) } else { None })
+            .collect();
+        for (i, a) in globals.iter().enumerate().step_by(7) {
+            for b in globals.iter().skip(i).step_by(5) {
+                let merged = Scopes {
+                    sync_before: a.sync_before | b.sync_before,
+                    sync_after: a.sync_after | b.sync_after,
+                    access_before: a.access_before | b.access_before,
+                    access_after: a.access_after | b.access_after,
+                };
+                add(&mut made, plan(&[Item::Global(merged)], true, |_| Texture::Plain));
+            }
+        }
+        for (i, a) in useful.iter().enumerate().step_by(3) {
+            for b in useful.iter().skip(i).step_by(11) {
+                add(&mut made, plan(&[*a, *b], true, |_| Texture::Plain));
+            }
+        }
+        made
     }
 }
