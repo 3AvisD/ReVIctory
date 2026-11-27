@@ -5087,6 +5087,38 @@ fn make_twinned(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
+                // Cube array views: the translator takes every cube sample
+                // as one of a cube (`victory_shader` `cube_direction`, a
+                // shortcut: the console's face operand adds 8 x the slice),
+                // so a shader that reads cube k > 0 of an array (a reflection
+                // probe's, say) reads cube 0, and a face it does not know.
+                // Each distinct shape said once (the first 32), with how many
+                // such views were made: whether the title has any.
+                #[cfg(feature = "diagnostics")]
+                if let Some(d) = desc.as_ref().filter(|d| d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
+                    static SEEN: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+                    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    // SAFETY: the member its dimension says.
+                    let a = unsafe { d.Anonymous.TextureCubeArray };
+                    // SAFETY: a live resource.
+                    let slices = u32::from(unsafe { texture.GetDesc() }.DepthOrArraySize);
+                    let shape = (a.First2DArrayFace, a.NumCubes, slices);
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if (seen.len() < 32 && !seen.contains(&shape)) || n.is_power_of_two() {
+                        if !seen.contains(&shape) {
+                            seen.push(shape);
+                        }
+                        tracing::info!(
+                            made = n,
+                            first_face = a.First2DArrayFace,
+                            cubes = a.NumCubes,
+                            slices,
+                            levels = a.MipLevels,
+                            "a cube array view (shaders read cube 0 of it: the translator takes cube arrays as cubes)"
+                        );
+                    }
+                }
                 // Levels on demand (`crate::tiles`): a texture made level by
                 // level is shown from the first level that is the title's
                 // and has memory, if the title's view starts before it (a
