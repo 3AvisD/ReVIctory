@@ -4868,8 +4868,19 @@ impl Copied<'_> {
 /// between `last` and `records` (of one length) go into `out` and `last`.
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
+///
+/// A slot whose record is the same as before ([`RECORD_HEAD`] bytes: the tag
+/// and the two words that name the view) and only changed behind it is not
+/// a changed record ([`record_tails`]): the title's frame allocator hands out
+/// table memory, 8- and 16-byte list nodes and constants from one range, and
+/// those land over the unused tail of a stale record (renderer port 2's
+/// fallback took them for records no store told of, 150-270 a frame, and made
+/// each again). Its view is the one already made for it.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     const AT_A_TIME: usize = 16;
+    let tails = record_tails() && step >= RECORD_HEAD;
+    let tag = VIEW_TAG.to_le_bytes();
+    let mut kept = 0u64;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
         if old == new {
@@ -4877,11 +4888,39 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         }
         for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
             if old != new {
+                let same_record = tails && old[..4] == tag && old[..RECORD_HEAD] == new[..RECORD_HEAD];
                 old.copy_from_slice(new);
+                if same_record {
+                    kept += 1;
+                    continue;
+                }
                 out.push(first + (b * AT_A_TIME + n) as u32);
             }
         }
     }
+    if kept > 0 {
+        RECORD_TAILS.fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The bytes of a slot that are its record: the tag, then the two words
+/// (`crate::descriptor` `record`).
+const RECORD_HEAD: usize = 12;
+
+/// Slots whose record stayed as it was while bytes behind it changed, since
+/// [`take_record_tails`] last ran.
+static RECORD_TAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a slot changed only behind its record is left alone
+/// ([`changed_records`]); `VICTORY_RECORD_TAILS=0`: made again, as before
+/// (A/B-able with `VICTORY_AB=<s>,VICTORY_RECORD_TAILS`).
+fn record_tails() -> bool {
+    crate::toggled!("VICTORY_RECORD_TAILS")
+}
+
+/// Slots changed only behind their record since the last call.
+pub(crate) fn take_record_tails() -> u64 {
+    RECORD_TAILS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -4913,6 +4952,31 @@ mod changed_records_tests {
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
         }
+    }
+
+    /// A record whose tail is written over (list nodes, constants) is not a
+    /// changed record; a changed word of the record is, and so is a slot
+    /// that was not a record before.
+    #[test]
+    fn a_record_changed_only_behind_it_is_not_changed() {
+        let tag = super::VIEW_TAG.to_le_bytes();
+        let record = |i: u8| {
+            let mut slot = [0u8; 32];
+            slot[..4].copy_from_slice(&tag);
+            slot[4] = i;
+            slot[8] = 1;
+            slot
+        };
+        let mut last: Vec<u8> = [record(1), record(2), [7u8; 32], record(4)].concat();
+        let mut now = last.clone();
+        now[12..32].fill(0xab); // slot 0: tail only
+        now[32 + 4] = 9; // slot 1: the record's index
+        now[64] = 3; // slot 2: no record before
+        now[96 + 20] = 1; // slot 3: tail only
+        let mut out = Vec::new();
+        changed_records(&mut last, &now, 32, 100, &mut out);
+        assert_eq!(out, [101, 102]);
+        assert_eq!(last, now, "what was seen is kept whole, tails too");
     }
 }
 
