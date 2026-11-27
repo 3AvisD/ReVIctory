@@ -149,3 +149,106 @@ bytes and a bigger constant ring (`constant_ring.rs`), the pump retiring first (
 descriptor copies through the device (the device's byte +0x18, read by `vic_CopySrvRecordGated`
 +0x4fd2b50, is set by our device so the title calls CopyDescriptorsSimple instead of writing
 heap bytes).
+
+# Second pass: GPU work per frame (2026-11-27, afternoon)
+
+The card is now the wall (run 12:57: 95-97 % busy in long stretches, about 30 ms of card time a
+frame at 4K output). This pass looks for title-side ways to cut card work. Work in progress:
+sections are written as they are found. Tools: Ghidra was unavailable for most of the pass (no
+instance until a restart); a small `yaxpeax-x86` disassembler over the PE (xrefs, immediates,
+byte patterns, joaat names) did the sweeps.
+
+## A. Render resolution: no dynamic resolution on Series X
+
+- The upscaler the title picks on Series X is its own (kind 6, `+0x7e93f0`; FidelityFX, kind 7,
+  only on Series S with a flag). Its object is the static `+0x7b99040`, vtable `+0x6300bf0`.
+- Slot +0x48 (`+0x28f1e70`) sets the scale `[obj+0x90] = 2/3` and the largest scale
+  `[obj+0x94] = max(2/3, IsSeriesS() ? 1.0 : 2/3)` (`+0x1fb4300`; `IsSeriesS` is `+0x75140`:
+  `XSystemGetDeviceType() == 6`, Lockhart, cached in `+0x71b63b0`).
+- Slot +0x50 (`+0x7e9440`) is the render size: `size * clamp(scale)` (below 0.2 it is 0.2, above
+  1.0 it is 1.0). Slot +0x58 (`+0x7e9380`) the largest size (`+0x94`), which the targets are made at.
+- Nothing else writes `+0x90`: the render size is computed once, by `+0x1de4030`, into
+  `+0x8fdc558/+0x8fdc55c` (render) from the output size in `+0x8fdc560/+0x91ac9fc`. So at 4K output
+  the scene is drawn at 2560x1440 every frame, whatever the card's time. No GPU-time governor
+  feeds it.
+- `+0x1de4030` also computes a second size, output x `num/den` of the settings' **scalingMode**
+  (advancedGraphics +0xb4, copied to `+0x85642b4` by `+0x5eb77a0`; ratio tables `+0x655bc78` /
+  `+0x655bcb4`: mode 0 1/1, 1 1/2, 2 2/3, 3 3/4, 4 4/5, 5 5/6, 6 7/8, 7 9/10, 8 11/12, 9 14/15,
+  10 29/30, 11 5/4, 12 3/2, 13 7/4, 14 2/1, 15 5/2) into `+0x99fecf8/+0x99fecfc`, read by many
+  passes (`+0x13b5a0`, `+0x1f01a0`, `+0x20afa0`, `+0x227b20`, `+0x496260`, `+0x4db220`...).
+  Default 0 (1/1). Not yet known what is drawn at that size.
+
+## B. The title's GPU timestamps
+
+The title asks for four GPU timestamps a frame (two pairs, end in the first eight bytes, start
+in the second: `crates/victory-gpu/src/queue.rs`, `gpu_load`), written through the list's
+bottom-of-pipe 64-bit write (list vtable +0x230, flag 1). Our layer writes all of them when the
+frame's last submission lands, so every pair says the card took ~0 ms (`VICTORY_GPU_LOAD_MS`
+can fake a value). Since the render scale above is fixed, no dynamic resolution reads them;
+the reader was not found yet.
+
+## C. The settings the console build fixes (`settings.xml` and hidden enums)
+
+The title's settings (`Z:\settings\settings.xml`, `rage__fwSystemSettingsCollection`) are parsed
+with RAGE parser metadata kept in `.data` (`+0x6c36000..+0x6c39300`): per structure a header
+(name hash, size, `80 0d`, then u32 member offsets), a member count and a u16 table of record
+offsets, and records of 0x2c bytes (simple members: hash, type 0 bool / 5-6 int / 7 float, the
+default as a double at +0xc) or 0x37 bytes (type 0x0e, enums). Member names are joaat hashes
+(case kept); names of enum members were recovered by trying `<word><Word>Quality` hashes.
+
+**Enums are not written to settings.xml** (the build has no names for them), so the XML cannot
+change them: they keep what the object had before loading. The non-enum members in the XML are
+read back and applied.
+
+Layout of the live collection (offsets from the collection; graphics at +0x10, advancedGraphics
+at +0x90, video at +0x1d8):
+
+| coll+ | member | type, default |
+|---|---|---|
+| 0x44 | graphics.ambientLightingQuality | enum, 1 |
+| 0x50 | graphics.directionalShadowQuality | enum, 0 |
+| 0x58 | graphics.globalIlluminationQuality | enum, 0 |
+| 0x60 | graphics.hairQuality | enum, 0 |
+| 0x64 | graphics.lightingQuality | enum, 0 |
+| 0x68 | graphics.localShadowQuality | enum, 0 |
+| 0x6c | graphics.mirrorQuality | enum, 0 |
+| 0x70 | graphics.particleQuality | enum, 0 |
+| 0x74 | graphics.reflectionQuality | enum, 0 |
+| 0x78 | graphics.(hash 0x76e4a5a4) | enum, 1 |
+| 0x7c | graphics.taa | enum, 1 |
+| 0x80 | graphics.tessellation | enum, 0 |
+| 0x84 | graphics.textureQuality | enum, 0 |
+| 0x88 | graphics.volumetricsQuality | enum, 0 |
+| 0x8c | graphics.waterQuality | enum, 0 |
+| 0xa4 / 0xa8 / 0xb8 | advanced (hashes 0xce1eb1e5, 0x630804f1, 0xc2da44e4) | enum, 2 / 0 / 2 |
+| 0xb0 | advanced.decalQuality | enum, 2 |
+| 0x128 | advanced.particleLightingQuality | enum, 0 |
+| 0x138 | advanced.(hash 0x8705a3e2) | enum, 0 |
+| 0x141 | advanced.rtDynamicShadows | bool, 1 |
+| 0x144 | advanced.scalingMode | enum, 0 |
+| 0x148 | advanced.scatteringVolumeQuality | enum, 1 |
+| 0x154 | advanced.(hash 0x6dd58bc1) | enum, 1 |
+| 0x168 | advanced.ssroSampleCount | int, 2 |
+| 0x16c / 0x170 | advanced.terrainQuality / terrainShadowQuality | enum, 0 / 1 |
+| 0x178 / 0x180 | advanced.treeQuality / imposterQuality | enum, 0 / 1 |
+| 0x190 / 0x194 | advanced.volumetricsLightingQuality / (hash 0xa7b422a1) | enum, 1 / 1 |
+| 0x198 | advanced.volumetricsRaymarchResolutionUnclamped | bool, 0 |
+| 0x19c | advanced.waterLightingQuality | enum, 0 |
+| 0x1a0 / 0x1a4 | advanced.waterReflectionResX / Y | int, 1024 / 512 (XML: 512 / 256) |
+| 0x1ac..0x1c0 | advanced.waterReflection / Refraction / Simulation / (0x830ee97f) / Tessellation Quality, (0xfda664e0) | enum, 1 1 2 2 2 1 |
+| 0x204 / 0x208 / 0x210 | video.resolutionFullscreen / frameRateLimit | (see `resolution.rs`, `frame_rate.rs`) |
+
+The live collection is a heap object: `GetCurrentSettings` (`+0x504c1b0` -> `+0x504c1c0`,
+`(*(*[+0xaad3ce0]+8))->vfunc48() + 0x450`), called from 79 functions. `+0x22434a0` applies it
+(it is the function `resolution.rs` and `frame_rate.rs` patch): it copies members into the
+renderer's globals or calls their setters, e.g. scalingMode -> `+0x85642b4`, decalQuality ->
+`+0xa49ec7c`, lodScale -> `+0xa15e200`, the texture LOD scales -> `+0x7453e20`,
+volumetricsLighting / 0xa7b422a1 -> `+0x849ad3c` / `+0x849ad38`, localShadowQuality >= 3 ->
+`+0x5edeb90`, and hands the whole object to `+0x58dd9d0` and `+0x5ad09f0`.
+
+**Directional (sun) shadows.** `+0x1ce8bb0(out, directionalShadowQuality, coll+0x138, half)`
+gives the cascade size from the table `+0x63deff8`: quality 0 -> 1536, 1 -> 1280, 2 -> 2048,
+3 -> 4096 (the atlas is 4 cascades wide: 6144x1536 at 0). Used by `+0x5ad09f0` (texel scale)
+and by `+0xcc38a0`, which makes the shadow map target (`+0x501f4a0`) from
+`GetCurrentSettings()`; `+0xcc38a0` runs again from `+0x3292f80` / `+0x57060b0` when the settings
+change. So quality 0 is the console's own level, 1 is lower.
