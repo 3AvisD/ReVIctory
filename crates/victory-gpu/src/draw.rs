@@ -481,6 +481,7 @@ impl State {
     /// made null, and what they showed is let go once the submissions
     /// running now have finished (`crate::descriptor::host::Held`).
     fn let_go_held(&mut self) {
+        crate::descriptor::host::list_views_done(self.recording);
         let started = std::time::Instant::now();
         let had = !self.nulled.is_empty() || !self.held.is_empty();
         for (heap, first, n) in self.nulled.drain(..) {

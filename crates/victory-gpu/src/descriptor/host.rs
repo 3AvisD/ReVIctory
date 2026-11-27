@@ -2951,14 +2951,10 @@ impl HostHeap {
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
+            if views.as_ref().is_none_or(|v| v.recording != recording) {
+                *views = Some(switch_list_views(views.take(), recording)?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
@@ -6534,6 +6530,106 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Each recording's own [`ListViews`] while a thread of another holds the
+/// thread's place, and those of recordings done since a thread put them
+/// down (`VICTORY_LIST_VIEWS_OWNED`, on; `0`: a thread's views are made
+/// anew whenever it turns to another recording). A recording is translated
+/// in pieces of [`crate::list::thin`]'s chunk by whichever thread is free,
+/// one at a time, so a thread turned to another recording after nearly
+/// every piece and made every view again: in a profile while moving, a
+/// tenth of the translating threads' time.
+static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Parked {
+    by_recording: std::collections::HashMap<u64, ListViews>,
+    /// Recordings done while a thread held their views.
+    done: std::collections::HashSet<u64>,
+    /// Emptied views to use again.
+    pool: Vec<ListViews>,
+}
+
+/// Views kept for this many recordings at most; beyond, a recording's views
+/// are made anew.
+const PARKED_MOST: usize = 512;
+
+fn owned_on() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_OWNED")
+}
+
+/// The views of `recording` for this thread, `held` (another recording's,
+/// or none) put down.
+fn switch_list_views(held: Option<ListViews>, recording: u64) -> Option<ListViews> {
+    if !owned_on() {
+        let mut views = match held {
+            Some(v) => v,
+            None => ListViews::new()?,
+        };
+        views.recording = recording;
+        views.made.clear();
+        return Some(views);
+    }
+    let mut guard = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    let parked = guard.get_or_insert_with(Parked::default);
+    if let Some(mut put) = held {
+        // (Room made by emptying any other: it is made anew if needed.)
+        if parked.by_recording.len() >= PARKED_MOST
+            && let Some(&other) = parked.by_recording.keys().next()
+            && let Some(mut views) = parked.by_recording.remove(&other)
+        {
+            views.made.clear();
+            if parked.pool.len() < 64 {
+                parked.pool.push(views);
+            }
+        }
+        if parked.done.remove(&put.recording) {
+            put.made.clear();
+            if parked.pool.len() < 64 {
+                parked.pool.push(put);
+            }
+        } else {
+            parked.by_recording.insert(put.recording, put);
+        }
+    }
+    if let Some(found) = parked.by_recording.remove(&recording) {
+        return Some(found);
+    }
+    let mut views = match parked.pool.pop() {
+        Some(v) => v,
+        None => {
+            drop(guard);
+            ListViews::new()?
+        }
+    };
+    views.recording = recording;
+    Some(views)
+}
+
+/// `recording` is done: its views are emptied for another, now or when the
+/// thread holding them puts them down.
+pub(crate) fn list_views_done(recording: u64) {
+    if recording == 0 || !owned_on() {
+        return;
+    }
+    let mut guard = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    let parked = guard.get_or_insert_with(Parked::default);
+    match parked.by_recording.remove(&recording) {
+        Some(mut views) => {
+            views.made.clear();
+            if parked.pool.len() < 64 {
+                parked.pool.push(views);
+            }
+        }
+        // (Held by a thread now, or never made.)
+        None => {
+            if parked.done.len() >= 4096 {
+                parked.done.clear();
+            }
+            parked.done.insert(recording);
+        }
+    }
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
