@@ -904,6 +904,151 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the last frame line: nanoseconds of the texture pass over the
+/// heap's views on the thread beside the lists, on the lists' threads (the
+/// whole pass: switched off, or for the decoration bake), and of that on
+/// the lists' threads the slots handed back to them.
+pub(crate) static TEXTURE_PASS_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last frame line: slots whose texture the texture pass gave to
+/// the uploads ahead (`crate::texture::ahead`), and slots the pass beside
+/// the lists handed back to them.
+pub(crate) static AHEAD_SLOTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HANDED_BACK: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame line: buffer slots of the heap the pass over its
+/// buffer views looked at, and of them those written since the pass before.
+pub(crate) static HEAP_BUFFER_LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What [`State::texture_pass`] is to do.
+#[derive(Clone, Copy, Debug)]
+enum How {
+    /// The whole pass, its uploads recorded into the list.
+    Whole,
+    /// A piece of it on the thread beside the lists, with no list: until
+    /// `until`, within the pass's time counted from `began`; the queue's
+    /// own steps at the `first` piece.
+    Aside { first: bool, began: std::time::Instant, until: std::time::Instant },
+    /// The slots the pass beside the lists handed back, until `until`, their
+    /// uploads recorded into the list.
+    Handed { until: std::time::Instant },
+}
+
+/// How [`State::texture_pass`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// All it was given was served.
+    Done,
+    /// Its bytes or time were spent, or what it needs is refused now.
+    Budget,
+    /// Its piece's time was over, or a list wants the pass.
+    Piece,
+}
+
+/// Whether the texture pass over the heap's views runs beside the lists
+/// (`crate::host::aside::textures_switch`): with the uploads ahead and the
+/// slots shown after their upload (asked each time: the first may change
+/// with `VICTORY_AB`).
+pub(crate) fn textures_aside() -> bool {
+    if !crate::host::aside::textures_switch() {
+        return false;
+    }
+    let can = crate::texture::ahead::on() && crate::descriptor::host::show_after();
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        if can {
+            tracing::info!(
+                "textures picked by index are made and uploaded by a thread beside the lists (VICTORY_HEAP_TEXTURES_ASIDE=0: by the lists' threads)"
+            );
+        } else {
+            tracing::info!(
+                "textures picked by index are made by the lists' threads: the thread beside them (VICTORY_HEAP_TEXTURES_ASIDE) needs VICTORY_UPLOAD_AHEAD=1 and VICTORY_SHOW_AFTER=1"
+            );
+        }
+    });
+    can
+}
+
+/// Milliseconds of the slots handed back that a list takes on
+/// (`VICTORY_HEAP_TEXTURES_HANDED_MS`, 2), and four times that for all the
+/// lists of a frame.
+fn handed_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_TEXTURES_HANDED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2)
+    })
+}
+
+/// Milliseconds of a piece of the texture pass beside the lists
+/// (`VICTORY_HEAP_TEXTURES_PIECE_MS`, 32): the heap is held for that long,
+/// and a list that runs the pass itself waits at most that.
+fn piece_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_TEXTURES_PIECE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
+    })
+}
+
+/// The texture pass over the view heap at `at` on the thread beside the
+/// lists (`crate::host::aside::texture_pass`): piece by piece, each with
+/// the heap held, until the pass's bytes or time are spent or all that was
+/// due is served. A list that runs the pass itself has it between pieces.
+pub(crate) fn aside_texture_pass(at: usize) {
+    use crate::host::aside::{TEXTURE_PASS, TEXTURE_PASS_WANTED};
+    let began = std::time::Instant::now();
+    let piece = std::time::Duration::from_millis(piece_ms());
+    let mut first = true;
+    loop {
+        // (Bounded: two seconds of lists that run the pass themselves.)
+        let mut waited = 0;
+        while TEXTURE_PASS_WANTED.load(Ordering::SeqCst) > 0 && waited < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        let end = {
+            let _held = TEXTURE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+            let started = std::time::Instant::now();
+            let how = How::Aside { first, began, until: started + piece };
+            let end = crate::descriptor::with_heap(at, |heap| {
+                heap.host().map(|host| State::texture_pass(None, heap, host, how))
+            })
+            .flatten();
+            TEXTURE_PASS_NS[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            end
+        };
+        first = false;
+        if end != Some(End::Piece) {
+            break;
+        }
+    }
+}
+
+/// Some of the slots the texture pass beside the lists handed back to them
+/// ([`crate::host::aside::Handed`]), their uploads recorded into `list`:
+/// for at most `ms` milliseconds, and four times [`handed_ms`] for all the
+/// lists of a frame.
+fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, ms: u64) {
+    if ms == 0 || host.handed.lock().unwrap_or_else(|e| e.into_inner()).len() == 0 {
+        return;
+    }
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SPENT_US: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame {
+        SPENT_US.store(0, Ordering::Relaxed);
+    }
+    let left = (4 * handed_ms() * 1000).saturating_sub(SPENT_US.load(Ordering::Relaxed));
+    if left == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let until = began + std::time::Duration::from_micros(left.min(ms * 1000));
+    let _stage = crate::timeline::span("the heap pass: textures handed back");
+    State::texture_pass(Some(list), heap, host, How::Handed { until });
+    let took = began.elapsed();
+    SPENT_US.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    TEXTURE_PASS_NS[2].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+}
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -988,6 +1133,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
+    HEAP_BUFFER_LOOKED[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
         ranges.0.clear();
@@ -1002,6 +1148,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else {
         changed
     };
+    HEAP_BUFFER_LOOKED[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
@@ -2180,6 +2327,12 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
+        // With the texture pass beside the lists: a few of the slots it handed
+        // back, in each list that comes here.
+        let textures_aside = textures_aside();
+        if textures_aside {
+            handed_textures(list, heap, host, handed_ms());
+        }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame (2026-11-24, run 11).
@@ -2214,7 +2367,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        self.heap_textures(list, heap, host);
+        // Beside the lists: asked for, and this list goes on.
+        if !(textures_aside && crate::host::aside::texture_pass(std::ptr::from_ref(heap) as usize)) {
+            self.heap_textures(list, heap, host);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2289,6 +2445,36 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
+        let aside = textures_aside();
+        if aside && !bake {
+            // The frame's first draw: the pass beside the lists is asked for
+            // (no list waits for it), and this list takes on a few of the
+            // slots it handed back.
+            handed_textures(list, heap, host, early_ms.min(handed_ms()));
+            if crate::host::aside::texture_pass(std::ptr::from_ref(heap) as usize) {
+                return;
+            }
+        }
+        // A bake samples what it picks now: the pass beside the lists ends
+        // its piece and waits until this one is done, the uploads ahead on
+        // their way land (within the bake's time) and their slots show them,
+        // and this pass serves the rest, its uploads in this list.
+        let _held = (aside && bake).then(|| {
+            let held = crate::host::aside::texture_pass_here();
+            let until = began + std::time::Duration::from_millis(budget.0);
+            let landed = crate::texture::ahead::wait_idle(until);
+            host.texture_slots_flip();
+            if !landed {
+                once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+            }
+            held
+        });
+        // (What the waiting took is the bake's too.)
+        let budget = if aside && bake {
+            (budget.0.saturating_sub(began.elapsed().as_millis() as u64).max(1), budget.1)
+        } else {
+            budget
+        };
         PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
         crate::texture::BAKING.set(bake && bake_exact());
         self.heap_textures(list, heap, host);
@@ -2388,16 +2574,41 @@ impl State {
     /// in place of others, and contents changed with no descriptor write,
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
+    /// The whole pass, here and now, its uploads recorded into `list`.
     fn heap_textures(
         &self,
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
     ) {
+        let began = std::time::Instant::now();
+        Self::texture_pass(Some(list), heap, host, How::Whole);
+        TEXTURE_PASS_NS[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// [`State::heap_textures`], as `how` says: the whole pass with a list;
+    /// a piece of it on the thread beside the lists, without one (slots
+    /// that need a list are handed back to the lists, `HostHeap::handed`);
+    /// or the slots handed back, with a list.
+    fn texture_pass(
+        list: Option<&HostList>,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        how: How,
+    ) -> End {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
-            return;
+            return End::Done;
         }
+        // (The queue's own steps once a pass: not again for each piece of
+        // one beside the lists, nor for the slots handed back.)
+        let first_piece = match how {
+            How::Whole => true,
+            How::Aside { first, .. } => first,
+            How::Handed { .. } => false,
+        };
+        let aside = matches!(how, How::Aside { .. });
+        let handed_back = matches!(how, How::Handed { .. });
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2437,30 +2648,59 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
-            host.texture_slots_room(frame);
-        }
-        // Slots whose texture's memory the runtime mapped, unmapped or
-        // wrote since the last pass are due again.
-        host.texture_slots_remapped(frame);
-        host.texture_slots_short(frame);
-        // The slots of textures whose first level with memory (levels on
-        // demand), or whose host copy for one with more levels, changed since
-        // the last pass are made again from it; those whose new view's upload
-        // has run are made from that.
-        host.texture_views_remade();
-        host.texture_slots_flip();
-        // And with room, the textures whose upload left a held level
-        // without the card's memory are uploaded again.
-        if room {
-            host.texture_slots_waiting(frame);
+        if first_piece {
+            // Room again: the slots held back while the card was full are due
+            // now (`full_card_pass`).
+            if room {
+                host.texture_slots_room(frame);
+            }
+            // Slots whose texture's memory the runtime mapped, unmapped or
+            // wrote since the last pass are due again.
+            host.texture_slots_remapped(frame);
+            host.texture_slots_short(frame);
+            // The slots of textures whose first level with memory (levels on
+            // demand), or whose host copy for one with more levels, changed since
+            // the last pass are made again from it; those whose new view's upload
+            // has run are made from that.
+            host.texture_views_remade();
+            host.texture_slots_flip();
+            // And with room, the textures whose upload left a held level
+            // without the card's memory are uploaded again.
+            if room {
+                host.texture_slots_waiting(frame);
+            }
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
-        // (Those that are due later after all that are due.)
-        let on_time = due.len();
+        // Slots handed back to the lists by the pass beside them, each with
+        // what that pass found of it (`HostHeap::handed`).
+        let mut handed: Vec<(u32, crate::host::aside::HandedSlot)> = Vec::new();
+        let (mut due, on_time) = if let How::Handed { .. } = how {
+            handed = host.handed.lock().unwrap_or_else(|e| e.into_inner()).take(256);
+            // (Served since by another pass, or written again: what the
+            // queue holds now is the pass's.)
+            let (now, gone): (Vec<_>, Vec<_>) =
+                handed.into_iter().partition(|&(index, slot)| host.texture_slot_due_as(index, slot.write, frame));
+            handed = now;
+            host.handed.lock().unwrap_or_else(|e| e.into_inner()).release(&gone);
+            let due: Vec<(u32, u64)> = handed.iter().map(|&(index, slot)| (index, slot.write)).collect();
+            (due, HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) as usize)
+        } else {
+            let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+            // (Those that are due later after all that are due.)
+            let on_time = due.len();
+            if aside {
+                // Not those handed back to the lists and waiting there.
+                let handed = host.handed.lock().unwrap_or_else(|e| e.into_inner());
+                if handed.len() > 0 {
+                    due.retain(|&(index, write)| !handed.holds(index, write));
+                }
+            }
+            HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+            for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+                count.store(now, Ordering::Relaxed);
+            }
+            (due, on_time)
+        };
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2468,14 +2708,12 @@ impl State {
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
-        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-            count.store(now, Ordering::Relaxed);
-        }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
-        Self::card_accounting(heap, host, frame, room);
+        if first_piece {
+            Self::card_accounting(heap, host, frame, room);
+        }
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -2483,14 +2721,23 @@ impl State {
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
         static PASSED: AtomicU64 = AtomicU64::new(0);
+        // (What the last pass found, for the pieces of a pass after its first
+        // and the slots handed back: their `took` would be a piece's.)
+        static MOST: AtomicU64 = AtomicU64::new(16);
         let now = crate::host::now_ms();
-        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
-        let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
-            None => (4000 / took).clamp(16, 256),
+        let most = if first_piece {
+            let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+            // (`took` is since the last pass, of any heap and list: several a
+            // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
+            // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
+            let most = match look_ms() {
+                Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
+                None => (4000 / took).clamp(16, 256),
+            };
+            MOST.store(most, Ordering::Relaxed);
+            most
+        } else {
+            MOST.load(Ordering::Relaxed)
         };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
@@ -2541,14 +2788,46 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
-        let began = std::time::Instant::now();
-        BAKE_SERVED.store(0, Ordering::Relaxed);
+        // A pass beside the lists counts its time from its first piece, and
+        // ends a piece at its end (or when a list wants to run the pass
+        // itself); the slots handed back have a time of their own.
+        let (began, until) = match how {
+            How::Whole => (std::time::Instant::now(), None),
+            How::Aside { began, until, .. } => (began, Some(until)),
+            How::Handed { until } => (std::time::Instant::now(), Some(until)),
+        };
+        if !handed_back {
+            BAKE_SERVED.store(0, Ordering::Relaxed);
+        }
         let mut served = true;
+        let mut end = End::Done;
+        // Where in `due` the pass is, for the slots handed back it did not
+        // get to.
+        let mut reached = 0usize;
         for (index, write) in due {
+            reached += 1;
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
+                end = End::Budget;
                 break;
             }
+            if until.is_some_and(|until| std::time::Instant::now() >= until)
+                || (aside && crate::host::aside::TEXTURE_PASS_WANTED.load(Ordering::Relaxed) > 0)
+            {
+                served = false;
+                end = End::Piece;
+                break;
+            }
+            let handed_slot = handed.get(reached - 1).map(|&(_, slot)| slot);
+            // A slot that needs a list, on the thread beside the lists: left to
+            // them, the queue as it is ([`crate::host::aside::Handed`]).
+            let hand_back = |same: bool, soon: bool| {
+                HANDED_BACK.fetch_add(1, Ordering::Relaxed);
+                host.handed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hand(index, crate::host::aside::HandedSlot { write, same, soon });
+            };
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -2574,7 +2853,14 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+            // (A slot handed back was looked at by the pass that handed it:
+            // found changed, if it was one to look at again.)
+            if handed_slot.is_some_and(|slot| slot.soon) {
+                again_in = 1;
+            }
+            if handed_slot.is_none()
+                && let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index)
+            {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
@@ -2672,10 +2958,13 @@ impl State {
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
+                        // (`served` stays as it was: what a bake skips.)
                         if refused > 1024 {
+                            end = End::Budget;
                             break;
                         }
                     } else if refused > 256 {
+                        end = End::Budget;
                         break;
                     }
                     continue;
@@ -2693,6 +2982,7 @@ impl State {
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
                 served = false;
+                end = End::Budget;
                 break;
             }
             // A slot that shows the texture by an earlier view of it (one
@@ -2741,15 +3031,29 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            // (A slot handed back as one to upload is not read through
+            // again here: the pass that handed it back found it changed.)
+            let same = !tabled
+                && handed_slot.is_none_or(|slot| slot.same)
+                && crate::texture::unchanged(resource, first);
             if same {
+                // Its bytes are in, or on the way there in a list before:
+                // shown after a list of ours, which the pass beside the lists
+                // has not.
+                let after_list =
+                    late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource);
+                if after_list && list.is_none() {
+                    hand_back(true, again_in == 1);
+                    continue;
+                }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
-                // Its bytes are in, or on the way there in a list before.
-                if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                    if let Some(handle) = heap.handle(index) {
+                if after_list {
+                    if let Some(handle) = heap.handle(index)
+                        && let Some(list) = list
+                    {
                         host.texture_slot_show_after(list, index, handle);
                     }
                 } else {
@@ -2768,7 +3072,26 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let to_ahead = late && !tabled && texture.is_some_and(crate::pool::fresh);
+            // On the thread beside the lists, what the copy queue turns down
+            // for the bytes on their way, or for commit, is not handed back
+            // (the lists would make it): it waits for room, within this
+            // piece, or stays due for the next.
+            if aside && to_ahead {
+                if !crate::residency::allow_staging_growth(false) {
+                    served = false;
+                    end = End::Budget;
+                    break;
+                }
+                let wait_until = until.unwrap_or_else(std::time::Instant::now).min(began + span);
+                if crate::texture::ahead::busy() && !crate::texture::ahead::wait_room(wait_until) {
+                    served = false;
+                    end = End::Piece;
+                    break;
+                }
+                let _ = crate::residency::take_staging_deferred();
+            }
+            let ahead = if to_ahead {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -2778,21 +3101,33 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
+                    AHEAD_SLOTS.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Taken::New(job) = ahead {
                     crate::texture::ahead::send(job);
                 }
             }
             let late = late && ahead.is_none();
-            if let Some(view) = &view
-                && ahead.is_none()
-            {
-                // (What was found mapped of it a moment ago is not asked
-                // again, unless the host copy may need more.)
-                crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
-                let _ = crate::residency::take_staging_deferred();
-                readable(list, sampled.kind, view);
-                crate::texture::PICKING.set(None);
+            if ahead.is_none() {
+                let Some(list) = list else {
+                    // Beside the lists: a staging buffer refused or put off
+                    // leaves the slot due, as below; else it is the lists'.
+                    if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
+                        served = false;
+                        end = End::Budget;
+                        break;
+                    }
+                    hand_back(false, again_in == 1);
+                    continue;
+                };
+                if let Some(view) = &view {
+                    // (What was found mapped of it a moment ago is not asked
+                    // again, unless the host copy may need more.)
+                    crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                    let _ = crate::residency::take_staging_deferred();
+                    readable(list, sampled.kind, view);
+                    crate::texture::PICKING.set(None);
+                }
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
             // the slot due: marking it served would lose its only retry.
@@ -2800,6 +3135,7 @@ impl State {
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
                 served = false;
+                end = End::Budget;
                 break;
             }
             if let Some((since, waited, away, looked)) = host.texture_slot_since(index) {
@@ -2810,15 +3146,24 @@ impl State {
                     note(Kind::Looked, away);
                 }
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            // (Without a list here only an upload ahead, which shows the slot
+            // itself: neither of these.)
+            if shows_other
+                && let Some(handle) = heap.handle(index)
+                && let Some(list) = list
+            {
                 host.texture_slot_flip(list, index, handle);
             }
-            if late && let Some(handle) = heap.handle(index) {
+            if late
+                && let Some(handle) = heap.handle(index)
+                && let Some(list) = list
+            {
                 host.texture_slot_show_after(list, index, handle);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
                 && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
+                && let Some(list) = list
             {
                 use windows::core::Interface;
                 let raw = texture.as_raw() as usize;
@@ -2842,7 +3187,7 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
-                return;
+                return End::Done;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
@@ -2896,6 +3241,15 @@ impl State {
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
+        // The slots handed back this list did not get to: the next list's.
+        if handed_back {
+            // (Every break says why in `end`.)
+            let upto = if end == End::Done { handed.len() } else { reached.saturating_sub(1) };
+            let mut back = host.handed.lock().unwrap_or_else(|e| e.into_inner());
+            back.release(&handed[..upto]);
+            back.put_back(&handed[upto..]);
+        }
+        end
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

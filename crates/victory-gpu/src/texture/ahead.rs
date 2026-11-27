@@ -105,9 +105,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
+        || busy()
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -142,8 +141,50 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
+    *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
+}
+
+/// Jobs sent and not finished yet, what waits for them called included.
+static OUT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// The bytes on their way at most ([`MOST`]).
+fn most() -> u64 {
+    if crate::residency::limited_host_ram() { 32 << 20 } else { MOST }
+}
+
+/// Whether [`take`] turns down every texture now for the bytes on their way.
+pub(crate) fn busy() -> bool {
+    BYTES.load(Relaxed) >= most()
+}
+
+/// Waits until [`busy`] is not, or until `until`; whether it is not.
+pub(crate) fn wait_room(until: std::time::Instant) -> bool {
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while busy() {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
+/// Waits until every job sent has run and called what waited for it, or
+/// until `until`; whether they have.
+pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *out > 0 {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        out = OUT.1.wait_timeout(out, until - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
@@ -322,6 +363,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *out = out.saturating_sub(jobs.len() as u64);
+    OUT.1.notify_all();
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what

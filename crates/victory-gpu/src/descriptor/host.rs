@@ -127,6 +127,9 @@ impl Made {
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// Slots the texture pass beside the lists left to them
+    /// (`crate::host::aside::textures_switch`).
+    pub(crate) handed: Mutex<crate::host::aside::Handed>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -541,6 +544,10 @@ pub(crate) fn flip_now() {
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Slots made from their new view once its upload had run, shown late or
+/// flipped from an earlier view, since the last frame line.
+pub(crate) static FLIPS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
@@ -1161,6 +1168,11 @@ impl TextureQueue {
         self.slots.get_mut(&index).filter(|w| w.write == write)
     }
 
+    /// Whether slot `index` is here as `write` and due at `frame`.
+    fn due_as(&self, index: u32, write: u64, frame: u64) -> bool {
+        self.slots.get(&index).is_some_and(|w| w.write == write && w.due <= frame)
+    }
+
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
@@ -1763,6 +1775,7 @@ impl HostHeap {
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            handed: Mutex::default(),
             heap,
             cpu,
             step,
@@ -2157,6 +2170,12 @@ impl HostHeap {
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// Whether title slot `index` is in the queue as `write` and due at
+    /// `frame`: nothing has served it since it was handed out so.
+    pub(crate) fn texture_slot_due_as(&self, index: u32, write: u64, frame: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).due_as(index, write, frame)
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -2638,6 +2657,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                FLIPS_MADE.fetch_add(1, Relaxed);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -6011,6 +6031,26 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot handed back to the lists by the pass beside them is theirs to
+    /// serve while it is in the queue as that write and due; not once
+    /// another pass served it, put it off, or the title wrote it again.
+    #[test]
+    fn a_slot_handed_back_is_due_as_its_write_until_served_or_written() {
+        let mut q = TextureQueue::default();
+        q.written(4, 1, 1, false);
+        q.written(5, 1, 1, false);
+        q.written(6, 1, 1, false);
+        let due = q.due(1, 10);
+        let write = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
+        assert!(q.due_as(4, write(4), 1) && !q.due_as(4, write(4), 0));
+        q.done(4, write(4));
+        assert!(!q.due_as(4, write(4), 1));
+        q.later(5, write(5), 1, 16);
+        assert!(!q.due_as(5, write(5), 1) && q.due_as(5, write(5), 2));
+        q.written(6, 2, 2, false);
+        assert!(!q.due_as(6, write(6), 2));
     }
 
     /// A slot whose look found its memory away is looked at next by the

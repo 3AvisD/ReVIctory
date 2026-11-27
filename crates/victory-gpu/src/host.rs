@@ -8283,13 +8283,28 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    let per_frame = |n: &std::sync::atomic::AtomicU64| n.swap(0, Ordering::Relaxed) as f64 / frames;
+    let t: Vec<f64> = crate::draw::TEXTURE_PASS_NS.iter().map(|n| per_frame(n) / 1e6).collect();
     tracing::info!(
-        "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+        "the pass over the heap's views per frame: {:.1} ms looking at slots ({:.0} buffer slots, {:.0} of them written since), {:.1} their \
+         copies' spans and refreshes, {:.1} textures; the first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at \
+         the lists' close; the texture pass {:.1} ms on its thread beside the lists and {:.1} ms on the lists' threads ({:.1} of them the \
+         slots handed back to them; VICTORY_HEAP_TEXTURES_ASIDE {}), {:.1} slots given to the uploads ahead, {:.1} handed back to the lists \
+         ({} waiting there), {:.1} slots made from their new texture once its upload had run",
         h[0],
+        per_frame(&crate::draw::HEAP_BUFFER_LOOKED[0]),
+        per_frame(&crate::draw::HEAP_BUFFER_LOOKED[1]),
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        t[0],
+        t[1] + t[2],
+        t[2],
+        if crate::draw::textures_aside() { "on" } else { "off" },
+        per_frame(&crate::draw::AHEAD_SLOTS),
+        per_frame(&crate::draw::HANDED_BACK),
+        crate::descriptor::with_view_heap(|h| h.handed.lock().unwrap_or_else(|e| e.into_inner()).len()).unwrap_or(0),
+        per_frame(&crate::descriptor::host::FLIPS_MADE),
     );
 }
 
