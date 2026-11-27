@@ -116,6 +116,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_LOCAL",
             "VICTORY_LDS_FLAGS",
             "VICTORY_F16_NEAREST",
+            "VICTORY_F16_MODE",
+            "VICTORY_CS_DERIVATIVES",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",

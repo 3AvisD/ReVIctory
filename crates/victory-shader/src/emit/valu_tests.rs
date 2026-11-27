@@ -2244,3 +2244,103 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
 }
+
+/// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), mode`: the rounding of
+/// 16-bit float results, as the console compiler writes it.
+const fn set_f16_round(mode: u32) -> [u32; 2] {
+    [0xBA80_0881, mode]
+}
+
+/// 16-bit results round as the console's MODE register says: toward zero
+/// after the title's `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3`
+/// (an overflow gives the largest half, not an infinity), to nearest
+/// before it and after it is set back to 0. Exact with
+/// `VICTORY_F16_NEAREST=1`; by default the host's conversion, which
+/// rounds toward zero on AMD, NVIDIA and WARP (here: the default form
+/// gives the toward-zero results everywhere).
+#[test]
+fn f16_results_round_as_the_mode_register_says() {
+    use super::lower::{TEST_F16_MODE, TEST_F16_NEAREST};
+    let cvt = vop1(0x0a, 0, sgpr(0)); // v_cvt_f16_f32 v0, s0
+    let [a, b] = set_f16_round(3);
+    let [c, d] = set_f16_round(0);
+    let programs: [(&str, Vec<u32>, bool); 3] = [
+        ("default mode", vec![cvt], false),
+        ("toward zero", vec![a, b, cvt], true),
+        ("toward zero, then back", vec![a, b, c, d, cvt], false),
+    ];
+    // (input, to nearest, toward zero)
+    let cases = [
+        (70000.0f32, 0x7C00u32, 0x7BFFu32),
+        (-70000.0, 0xFC00, 0xFBFF),
+        (65519.0, 0x7BFF, 0x7BFF),
+        (1.0009, 0x3C01, 0x3C00),
+        (-1.0009, 0xBC01, 0xBC00),
+        (f32::INFINITY, 0x7C00, 0x7C00),
+        (0.5, 0x3800, 0x3800),
+    ];
+    let inputs = cases.map(|(x, _, _)| [x.to_bits(), 0, 0, 0]);
+    for (name, words, rtz) in programs {
+        for (nearest, mode) in [(true, true), (true, false), (false, true)] {
+            TEST_F16_NEAREST.set(Some(nearest));
+            TEST_F16_MODE.set(Some(mode));
+            let shader = build_valu_cs(&words);
+            TEST_F16_NEAREST.set(None);
+            TEST_F16_MODE.set(None);
+            run_cases(&shader, &inputs, |backend, i, _, got| {
+                let (x, rne, rz) = cases[i];
+                // Without the exact form: the host's conversion, toward zero.
+                let want = if !nearest || rtz && mode { rz } else { rne };
+                assert_eq!(
+                    got & 0xFFFF,
+                    want,
+                    "{backend}, {name}, nearest {nearest}, mode {mode}: {x}"
+                );
+            });
+        }
+    }
+}
+
+/// The MODE field before the last instruction of `words` (then `s_endpgm`).
+fn f16_round_at_end(words: &[u32]) -> Option<u8> {
+    let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.extend(S_ENDPGM.to_le_bytes());
+    let p = ir::build(&code, false, 4).expect("ir::build");
+    let modes = super::lower::f16_round_modes(&p);
+    // The block that holds the program's last instruction before s_endpgm.
+    let last = words.len() - 1;
+    let at = (last * 4) as usize;
+    p.blocks
+        .iter()
+        .zip(&modes)
+        .find_map(|(b, m)| {
+            b.insts.iter().position(|i| i.machine.offset == at).map(|k| m[k])
+        })
+        .expect("the instruction")
+}
+
+#[test]
+fn the_f16_rounding_mode_follows_paths() {
+    let [a, b] = set_f16_round(3);
+    let [c, d] = set_f16_round(0);
+    let cvt = vop1(0x0a, 0, sgpr(0));
+    assert_eq!(f16_round_at_end(&[cvt]), Some(0), "the default");
+    assert_eq!(f16_round_at_end(&[a, b, cvt]), Some(3));
+    assert_eq!(f16_round_at_end(&[a, b, c, d, cvt]), Some(0));
+    // Set on one path only: unknown at the join.
+    assert_eq!(
+        f16_round_at_end(&[0xBF06_0100, 0xBF85_0002, a, b, cvt]),
+        None,
+        "one path"
+    );
+    // Set on both paths alike: known.
+    assert_eq!(
+        f16_round_at_end(&[a, b, 0xBF06_0100, 0xBF85_0002, a, b, cvt]),
+        Some(3),
+        "both paths"
+    );
+    // Another field of MODE (the f32 rounding, bits 0-1) leaves it.
+    assert_eq!(f16_round_at_end(&[a, b, 0xBA80_0801, 0, cvt]), Some(3), "f32 field");
+    // s_round_mode 0xC: f16 toward zero.
+    assert_eq!(f16_round_at_end(&[0xBFA4_000C, cvt]), Some(3), "s_round_mode");
+}

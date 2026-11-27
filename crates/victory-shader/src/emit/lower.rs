@@ -190,6 +190,89 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
     section
 }
 
+/// The hardware register number of `MODE` (`s_setreg_*` / `s_getreg_*`).
+const HW_REG_MODE: u16 = 1;
+
+/// The rounding mode of 16-bit (and 64-bit) float results in the console's
+/// `MODE` register (bits 2-3: 0 to nearest even, 1 up, 2 down, 3 toward
+/// zero) before each instruction of `p`, by block and instruction; `None`
+/// where paths disagree or a write is not a constant. The program starts
+/// with the hardware default, to nearest. The console compiler writes the
+/// field around 16-bit code (`s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2),
+/// 3` in 6694 places of the title, before 16-bit interpolation and math,
+/// and back to 0 in 2723), so results there round toward zero, and an
+/// overflow gives the largest finite half instead of an infinity.
+pub(super) fn f16_round_modes(p: &Program) -> Vec<Vec<Option<u8>>> {
+    // The field after `inst` given the field before it.
+    let step = |inst: &Inst, before: Option<u8>| -> Option<u8> {
+        let name = inst.name();
+        match (&inst.fields, name) {
+            (Fields::Sop { imm: Some(imm), src, .. }, "s_setreg_imm32_b32" | "s_setreg_b32")
+                if imm & 0x3F == HW_REG_MODE =>
+            {
+                let (offset, size) = (u32::from(imm >> 6 & 0x1F), u32::from(imm >> 11 & 0x1F) + 1);
+                let mask = if size >= 32 { u32::MAX } else { (1 << size) - 1 } << offset;
+                if mask & 0xC == 0 {
+                    return before;
+                }
+                let value = match (name, src.first()) {
+                    ("s_setreg_imm32_b32", Some(Operand::Literal(v))) => *v,
+                    _ => return None,
+                };
+                let new = (value << offset & mask) >> 2 & 3;
+                if mask & 0xC == 0xC {
+                    Some(new as u8)
+                } else {
+                    // One of the two bits: the other one stays.
+                    let keep = (!mask >> 2 & 3) as u8;
+                    before.map(|b| b & keep | new as u8 & !keep)
+                }
+            }
+            (Fields::Sopp { imm }, "s_round_mode") => Some((imm >> 2 & 3) as u8),
+            _ => before,
+        }
+    };
+    // Block entries: Some(state) once reached (state None: unknown).
+    let mut entry: Vec<Option<Option<u8>>> = vec![None; p.blocks.len()];
+    if !p.blocks.is_empty() {
+        entry[0] = Some(Some(0));
+    }
+    let mut work: Vec<usize> = (0..p.blocks.len()).collect();
+    while let Some(b) = work.pop() {
+        let Some(mut state) = entry[b] else { continue };
+        for inst in &p.blocks[b].insts {
+            state = step(inst, state);
+        }
+        for s in p.blocks[b].exit.successors() {
+            let merged = match entry[s] {
+                None => state,
+                Some(old) if old == state => continue,
+                Some(_) => None,
+            };
+            if entry[s] != Some(merged) {
+                entry[s] = Some(merged);
+                work.push(s);
+            }
+        }
+    }
+    p.blocks
+        .iter()
+        .zip(entry)
+        .map(|(block, e)| {
+            let mut state = e.unwrap_or(None);
+            block
+                .insts
+                .iter()
+                .map(|inst| {
+                    let before = state;
+                    state = step(inst, state);
+                    before
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -319,6 +402,10 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// The console's rounding of 16-bit float results before each
+    /// instruction ([`f16_round_modes`]), and at the current one.
+    round_modes: Vec<Vec<Option<u8>>>,
+    f16_round: Option<u8>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: host groups per console group ([`MESH_SPLIT`]), 0 unsplit.
@@ -1528,6 +1615,45 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_F16_MODE=0`: 16-bit float results round as before whatever the
+/// console's MODE register says ([`Lower::f16_result`], [`f16_round_modes`]).
+/// On by default. Part of the shader cache's key.
+fn f16_mode_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F16_MODE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_MODE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`f16_mode_on`], for its thread only.
+    pub(super) static TEST_F16_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_CS_DERIVATIVES=1`: a compute program's samples with an implicit
+/// level (`image_sample`, `image_sample_b`; 1842 in the title, nearly all
+/// in the ray-tracing material resolves and the deferred apply passes) take
+/// the gradients the console's hardware forms from each quad of lanes
+/// ([`Lower::lane_gradients`]) instead of reading level 0. Off by default:
+/// untried in a game run. Part of the shader cache's key.
+fn cs_derivatives_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CS_DERIVATIVES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CS_DERIVATIVES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`cs_derivatives_on`], for its thread only.
+    pub(super) static TEST_CS_DERIVATIVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -1860,6 +1986,8 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
+                    // (gradients from the quad of lanes, `lane_gradients`)
+                    || cs_derivatives_on() && matches!(n, "image_sample" | "image_sample_b")
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
@@ -2131,6 +2259,8 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
+            round_modes: f16_round_modes(p),
+            f16_round: Some(0),
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -2663,7 +2793,8 @@ impl<'a> Lower<'a> {
 
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
     /// `v_add_f16` gives it: added in f32 and rounded to 16 bits, to nearest
-    /// ([`Self::f16_nearest`]).
+    /// ([`Self::f16_nearest`]), or toward zero where the program's MODE
+    /// register says so ([`Self::f16_round_toward_zero`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let f32t = self.s.t.f32;
@@ -2674,7 +2805,12 @@ impl<'a> Lower<'a> {
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
-        self.f16_nearest(f)
+        // Toward zero where the program set its MODE register so.
+        if self.f16_round_toward_zero() {
+            self.f16_toward_zero(f)
+        } else {
+            self.f16_nearest(f)
+        }
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -4375,6 +4511,37 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, away, stepped, h)
     }
 
+    /// Whether the console rounds the current instruction's 16-bit float
+    /// results toward zero (its MODE register, [`f16_round_modes`];
+    /// `VICTORY_F16_MODE=0`: never, as before).
+    fn f16_round_toward_zero(&self) -> bool {
+        self.f16_round == Some(3) && f16_mode_on()
+    }
+
+    /// `f` (an f32 result of 16-bit operands) as the f16 result of the
+    /// current instruction, in the low bits, rounded as the console's MODE
+    /// register says there ([`f16_round_modes`]). By default the host's
+    /// conversion, which rounds toward zero on AMD, NVIDIA and WARP
+    /// (`wave64_tests`, `valu_tests`): right where the program set that
+    /// mode, one step of the last place low elsewhere. With
+    /// `VICTORY_F16_NEAREST=1` exact: to nearest ([`Self::f16_nearest`]),
+    /// and toward zero ([`Self::f16_toward_zero`], whatever the host's
+    /// conversion does) where the program set that (`VICTORY_F16_MODE=0`:
+    /// to nearest there too, as before, so that an overflow became an
+    /// infinity where the console gives the largest half).
+    fn f16_result(&mut self, f: V) -> V {
+        if f16_nearest_on() {
+            if self.f16_round_toward_zero() {
+                self.f16_toward_zero(f)
+            } else {
+                self.f16_nearest(f)
+            }
+        } else {
+            let i32t = self.s.t.i32;
+            self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+        }
+    }
+
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
@@ -5571,6 +5738,55 @@ impl<'a> Lower<'a> {
         (self.s.m.select(c, any, at, first), any)
     }
 
+    /// The gradients (x of each coordinate, then y; 6 values) a compute
+    /// program's implicit-level sample takes on the console, where the
+    /// hardware forms them per quad of lanes (4n..4n+3, laid out 2 x 2):
+    /// lane 1 minus lane 0 across, lane 2 minus lane 0 down, the same for
+    /// the four. With `bias`, scaled by 2^bias (the level moves by it).
+    /// None without `VICTORY_CS_DERIVATIVES=1` ([`cs_derivatives_on`]),
+    /// outside compute, and for cubes (whose gradients are of the face
+    /// coordinates): those read level 0 as before.
+    // shortcut: a lane of the quad that does not run at the sample (it
+    // left by a branch) gives what the host's lane read gives there; the
+    // console reads that lane's stale register.
+    fn lane_gradients(
+        &mut self,
+        kind: u32,
+        spatial: usize,
+        cs: &[V],
+        bias: Option<V>,
+    ) -> Result<Option<Vec<V>>, Why> {
+        if !cs_derivatives_on() || self.s.mesh.is_some() || self.s.threads.is_none() || kind == 5 {
+            return Ok(None);
+        }
+        self.cross_lane(true)?;
+        let c = self.cur;
+        let lane = self.lane_index();
+        let not3 = self.s.m.i32(!3);
+        let base = self.s.m.bin(c, Bin::And, lane, not3);
+        let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
+        let across = self.s.m.bin(c, Bin::Or, base, one);
+        let down = self.s.m.bin(c, Bin::Or, base, two);
+        let scale = bias.map(|b| self.unary(21, b)); // 2^bias
+        // The coordinates a texture has none of stay undefined (as DXIL wants).
+        let mut g = vec![self.s.m.undef(self.s.t.f32); 6];
+        for k in 0..spatial.min(3) {
+            let x = self.as_int(cs[k]);
+            let [x0, x1, x2] = [base, across, down].map(|at| {
+                let r = self.read_lane(x, at);
+                self.as_float(r)
+            });
+            for (slot, far) in [(k, x1), (3 + k, x2)] {
+                let mut d = self.s.m.bin(c, Bin::Sub, far, x0);
+                if let Some(s) = scale {
+                    d = self.s.m.bin(c, Bin::Mul, d, s);
+                }
+                g[slot] = d;
+            }
+        }
+        Ok(Some(g))
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -6016,6 +6232,7 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
+        self.f16_round = self.round_modes.get(b).and_then(|r| r.get(i).copied()).unwrap_or(None);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -9410,9 +9627,7 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                let h = self.f16_result(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -9435,11 +9650,9 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
+                // Rounded as the MODE register says (`f16_result`) into the low half.
                 let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
+                let r = self.f16_result(a);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -10242,15 +10455,14 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // The console rounds to nearest; the host's conversion may round toward zero
-            // (NVIDIA's does), one step of the last place lower where the two differ.
+            // The console rounds as its MODE register says (to nearest unless the
+            // program set toward zero); the host's conversion may round toward zero
+            // (NVIDIA's and AMD's do), one step of the last place lower where the two
+            // differ.
             // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
-            // ([`f16_nearest_on`]), which costs a dozen instructions per result.
-            let h = if f16_nearest_on() {
-                l.f16_nearest(f)
-            } else {
-                l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            };
+            // ([`f16_nearest_on`], [`Self::f16_result`]), which costs a dozen
+            // instructions per result.
+            let h = l.f16_result(f);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -10572,7 +10784,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -10608,8 +10820,7 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                self.f16_result(f)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -12143,12 +12354,18 @@ impl<'a> Lower<'a> {
                 // driver does with it is its own affair.
                 // shortcut: such a sample reads level 0 (a bias: that
                 // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
+                // lanes there; `VICTORY_CS_DERIVATIVES=1`
+                // ([`Self::lane_gradients`]) takes them from the lanes too.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    if let Some(g) = self.lane_gradients(kind, spatial, &cs, None)? {
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                    } else {
+                        args.push(self.s.m.f32(0));
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    }
                 }
                 60 => {
                     if offset_word {
@@ -12191,6 +12408,12 @@ impl<'a> Lower<'a> {
                     if self.s.pixel {
                         args.extend([bias, clamp]);
                         call_sample(self, "sampleBias.f32", 61, &args, &mut gathered)
+                    } else if let Some(g) =
+                        self.lane_gradients(kind, spatial, &cs, Some(bias))?
+                    {
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
                     } else {
                         // As above: the bias is the level.
                         args.push(bias);
