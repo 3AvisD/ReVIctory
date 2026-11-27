@@ -252,6 +252,13 @@ static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
+/// The library call (`load`, `make`, `store`) thread `thread` is in, if the
+/// list can be had without waiting (for a fault handler).
+pub(crate) fn call_of(thread: u32) -> Option<&'static str> {
+    let calls = CALLS.try_lock().ok()?;
+    calls.iter().rev().find(|c| c.0 == thread).map(|c| c.1)
+}
+
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };

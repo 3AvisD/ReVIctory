@@ -329,10 +329,19 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+///
+/// Returns the number of a pipeline the host refused while others were still
+/// to come, at which it stopped without telling `each` how it went: in many
+/// processes at once, AMD's driver (RX 9070 XT, 32.0.32029) refuses some
+/// pipelines it makes alone, now with "out of memory", now with its device
+/// removed, after which it refuses every one (44 of 10,000 in one warm, at
+/// 21 processes; all 10 tried alone were made). The caller makes it again
+/// alone and the rest in a process of its own.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) -> Option<usize> {
+    fault_log::start();
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return None };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -347,15 +356,22 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
-    for n in which {
+    for (at, n) in which.iter().enumerate() {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
+        fault_log::making(*n);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let parsed = parse(entry, &mut read);
+        let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
+        if !made {
+            fault_log::refused(*n);
+            if parsed.is_some() && at + 1 < which.len() {
+                return Some(*n);
+            }
+        }
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    None
 }
 
 #[allow(clippy::type_complexity)]
@@ -523,6 +539,107 @@ impl GraphicsState {
             })
             .collect();
         Some(g)
+    }
+}
+
+/// Diagnostics of `victory warm`'s processes (`VICTORY_WARM_FAULTS=<file>`):
+/// an access violation in one appends a line to the file before the process
+/// ends as it would anyway: the pipeline being made and how many came before
+/// it in this process, the time since the process began making them, whether
+/// the faulting thread is the one making them, the fault address and the
+/// instruction's module and offset.
+mod fault_log {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static MAKING: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static MAKER: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn start() {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let Some(path) = std::env::var_os("VICTORY_WARM_FAULTS") else { return };
+        if FILE.set(path.into()).is_err() {
+            return;
+        }
+        let _ = BEGAN.set(Instant::now());
+        // SAFETY: a plain query.
+        MAKER.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+        // SAFETY: a handler that lives as long as the process.
+        unsafe { AddVectoredExceptionHandler(1, Some(fault)) };
+    }
+
+    /// Pipeline `n` has no host pipeline (the reason is in the process's log).
+    pub(super) fn refused(n: usize) {
+        if let Some(path) = FILE.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "pipeline {n}: no host pipeline");
+            }
+        }
+    }
+
+    pub(super) fn making(n: usize) {
+        if FILE.get().is_some() {
+            MAKING.store(n, Ordering::Relaxed);
+            COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    unsafe extern "system" fn fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+            GetModuleHandleExW,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+        // SAFETY: the system passes a live record and context.
+        let (record, rip) = unsafe { (&*(*info).ExceptionRecord, (*(*info).ContextRecord).Rip) };
+        if record.ExceptionCode != ACCESS_VIOLATION {
+            return 0;
+        }
+        let mut module = std::ptr::null_mut();
+        let mut name = [0u16; 260];
+        // SAFETY: looks up the module holding the address, no reference; room for the name.
+        let place = unsafe {
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                rip as *const u16,
+                &mut module,
+            ) != 0
+            {
+                let len = GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) as usize;
+                let file = String::from_utf16_lossy(&name[..len]);
+                let file = file.rsplit('\\').next().unwrap_or_default().to_owned();
+                format!("{file}+{:#x}", rip as usize - module as usize)
+            } else {
+                format!("{rip:#x}")
+            }
+        };
+        // SAFETY: a plain query.
+        let thread = unsafe { GetCurrentThreadId() };
+        let line = format!(
+            "pipeline {} (number {} in this process) at {:.0} ms: thread {} ({}, library call {}), {} address {:#x}, at {place}\n",
+            MAKING.load(Ordering::Relaxed),
+            COUNT.load(Ordering::Relaxed),
+            BEGAN.get().map_or(0.0, |b| b.elapsed().as_secs_f64() * 1e3),
+            thread,
+            if thread == MAKER.load(Ordering::Relaxed) { "the one making pipelines" } else { "another" },
+            super::super::library::call_of(thread).unwrap_or("none"),
+            if record.ExceptionInformation[0] == 0 { "reading" } else { "writing" },
+            record.ExceptionInformation[1],
+        );
+        if let Some(path) = FILE.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        0
     }
 }
 

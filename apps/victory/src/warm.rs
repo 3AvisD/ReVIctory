@@ -21,6 +21,10 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// How a process ends that stopped at a pipeline the host refused (see
+/// `known::make`).
+const REFUSED_EXIT: i32 = 3;
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -219,7 +223,8 @@ fn start_worker(these: &[usize]) -> Result<Child> {
         .env_remove("VICTORY_DSTORAGE_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // (`VICTORY_WARM_STDERR=1`: the processes' logs on this one's stderr.)
+        .stderr(if std::env::var_os("VICTORY_WARM_STDERR").is_some_and(|v| v == "1") { Stdio::inherit() } else { Stdio::null() })
         .creation_flags(IDLE_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
@@ -268,7 +273,10 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        status.map_or_else(|e| e.to_string(), |s| match s.code() {
+            Some(REFUSED_EXIT) => "refused by the host in a busy process".to_owned(),
+            _ => format!("{s}"),
+        })
     };
     Ok(Some((made, why)))
 }
@@ -279,7 +287,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let refused = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -291,7 +299,9 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     });
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
-    std::process::exit(0)
+    // A pipeline the host refused with others still to come: made again alone by
+    // the caller, the rest in a process of their own.
+    std::process::exit(if refused.is_some() { REFUSED_EXIT } else { 0 })
 }
 
 #[cfg(test)]
@@ -390,6 +400,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, false), (9, 2.0, false)]);
+    }
+
+    /// A process that stopped at a pipeline the host refused: that one is
+    /// made again alone, the rest in a new process; named as refused if it
+    /// never is.
+    #[test]
+    fn a_refused_pipeline_is_made_again_alone_and_the_rest_go_on() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9, 10],
+            1,
+            |rest| match rest {
+                [7, 8, 9, 10] => fake_child(&format!("echo made 7 3.5 1&exit /b {REFUSED_EXIT}"), Stdio::piped()),
+                [8] => fake_child("echo made 8 4.0 1", Stdio::piped()),
+                [9, 10] => fake_child(&format!("exit /b {REFUSED_EXIT}"), Stdio::piped()),
+                [9] => fake_child(&format!("exit /b {REFUSED_EXIT}"), Stdio::piped()),
+                [10] => fake_child("echo made 10 2.0 1", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, true), (10, 2.0, true)]);
+        assert_eq!(*lock(&bad), [(9, "refused by the host in a busy process".to_owned())]);
     }
 
     #[test]
