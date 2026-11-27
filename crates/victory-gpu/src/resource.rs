@@ -1819,9 +1819,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
+        // (`VICTORY_VRAM_POLICY`: only the room new textures take without a
+        // new block counts as free, not the holes of sparse blocks it
+        // drains, `crate::vram`.)
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let free = if crate::vram::on() { crate::pool::usable_room() } else { crate::pool::texture_room() };
+            used.saturating_sub(free) + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2158,31 +2161,59 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
+    // (`VICTORY_VRAM_POLICY`: by the line under the budget as it is now,
+    // `crate::vram::plan`; over it in `crate::vram::drain_order`.)
+    let (idle_ms, most, drain) = match memory {
+        Some([budget, used, ..]) if keep && crate::vram::on() => {
+            let pool = crate::pool::usage();
+            let kept = crate::shadow::card_room_kept() + targets_room_kept();
+            let plan = crate::vram::plan(budget, used, pool.usable, kept, pool.pending, crate::vram::target_percent());
+            (plan.idle_ms, plan.most, plan.drain)
+        }
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            let (idle_ms, most) = crate::host::vram_keep(budget, used);
+            (idle_ms, most, false)
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX, false),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
-    // and the first one.
-    let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // and the first one; `given`: what they gave back as the limit counts.
+    let (mut went, mut bytes, mut given, mut first) = (0u64, 0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    // With a limit, the longest idle first; over the policy's line, in its
+    // order, with what each gives back.
+    let mut by_age: Vec<(usize, Option<u64>)> = Vec::new();
+    if most != u64::MAX && most > 0 {
+        let mut idle: Vec<crate::vram::Candidate> = Vec::new();
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                let (block, bytes) = if drain {
+                    match r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                        Some((host, _)) => (crate::pool::block_of(&host.texture), host.bytes),
+                        None => continue,
+                    }
+                } else {
+                    (None, 0)
+                };
+                idle.push(crate::vram::Candidate { at, block, bytes, used: used & 0xffff_ffff });
             }
         }
-        by_age.sort_unstable();
+        if drain {
+            let live = crate::pool::live_by_block();
+            by_age = crate::vram::drain_order(&idle, &live, crate::pool::block_bytes())
+                .into_iter()
+                .map(|(at, gives)| (at, Some(gives)))
+                .collect();
+        } else {
+            idle.sort_unstable_by_key(|c| (c.used, c.at));
+            by_age = idle.into_iter().map(|c| (c.at, None)).collect();
+        }
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
@@ -2201,8 +2232,8 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
+    for (at, gives) in all.range(from..).take(part).map(|&at| (at, None)).chain(by_age.iter().copied()) {
+        if given >= most {
             break;
         }
         looked += 1;
@@ -2240,6 +2271,7 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            given += gives.unwrap_or(host.bytes);
             if first.is_none() {
                 first = Some(at);
             }
@@ -2250,6 +2282,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     if went > 0 {
+        crate::vram::let_go(went, bytes, drain);
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -2676,6 +2709,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // Targets, depth and what shaders write: the last the system moves
+        // out of the card's memory (`VICTORY_VRAM_PRIORITY`).
+        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+            crate::vram::keep_first(&host.device, t);
+        }
     }
     texture
 }

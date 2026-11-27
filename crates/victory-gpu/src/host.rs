@@ -613,7 +613,10 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    // (`VICTORY_VRAM_POLICY`: at once, at most ten times a second, when the
+    // system says it changed the card's budget, `crate::vram::watch`.)
+    let due = now >= last + 1000 || (now >= last + 100 && crate::vram::budget_changed());
+    if !due
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -626,7 +629,16 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| {
+        if crate::vram::on()
+            && let Some(adapter) = &h.adapter
+        {
+            crate::vram::watch(adapter);
+        }
+        h.video_memory()
+    });
+    crate::pool::room(memory);
+    crate::vram::tick(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();

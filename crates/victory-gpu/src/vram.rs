@@ -1,0 +1,418 @@
+//! The card's memory against the budget the system gives this process now
+//! (`VICTORY_VRAM_POLICY`, on; `0`: the rules of before, fixed shares of the
+//! budget with the free room of the texture blocks counted as free).
+//!
+//! The budget is not the card: Windows gives the process what other
+//! programs (the desktop, a browser, a chat program) leave, and changes it
+//! while the title runs: 15,419 MB at the start of session
+//! play-20261127-022645, 11,300 to 11,600 MB a few minutes on. What is in
+//! use past it the system moves to the PC's memory, which the card then
+//! reads over the bus: the card stands at 100 % and the frame doubles. In
+//! that session the card stood at 11,350 to 11,730 MB of 11,350 to 11,520
+//! for minutes, while
+//! - the blocks of textures held 5,248 MB for 2,526 MB of textures: the
+//!   rest holes no block was ever emptied of (pieces were cut from the
+//!   first block with room, and textures let go anywhere);
+//! - the sweep of textures counted those holes as free room (it took what
+//!   is in use less the blocks' free bytes), so by its count the card was at
+//!   81 % and it kept every texture for ten minutes;
+//! - empty blocks were kept by a fixed share of the budget (64 of them, 4
+//!   GiB, under 85 %), whatever the budget had become.
+//!
+//! The policy aims under a line, [`target_percent`] of the budget as it is
+//! now, asked again within a tenth of a second of the system saying it
+//! changed ([`budget_changed`]; else once a second):
+//! - empty blocks are kept by the room left under the line
+//!   (`pool::spares_under`), and let go at once past that;
+//! - pieces are cut from the fullest block with room (`pool::fullest_first`),
+//!   so sparse blocks drain;
+//! - over the line, textures the title fills that nothing holds are let go
+//!   ([`plan`], [`drain_order`]): first those that empty a whole block, the
+//!   block with the fewest live bytes first, then those with memory of their
+//!   own, then the rest, sparse blocks and the least lately used first. They
+//!   come back from title memory at their next use;
+//! - render targets and depth, which the card writes every frame and cannot
+//!   lose, are the last the system moves out ([`keep_first`]).
+//!
+//! One line every five seconds says how it stands ([`tick`]).
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
+use windows::core::Interface;
+
+/// Whether the policy is on (`VICTORY_VRAM_POLICY`; `0`: off).
+pub(crate) fn on() -> bool {
+    crate::toggled!("VICTORY_VRAM_POLICY")
+}
+
+/// The share of the budget, in percent, the policy keeps what is in use
+/// under (`VICTORY_VRAM_TARGET_PERCENT`, 90; 60 to 98). The system's own
+/// count moves by some 100 MB between two looks a second apart; at 90 that
+/// is a tenth of a 11 GB budget to spare.
+pub(crate) fn target_percent() -> u64 {
+    static PERCENT: OnceLock<u64> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_TARGET_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(90, |p| p.clamp(60, 98))
+    })
+}
+
+/// What the sweep of textures the title fills is to do now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// How long a texture must have been unused to go (ms; and 4 frames).
+    pub(crate) idle_ms: u64,
+    /// At most this many bytes go (as [`drain_order`] counts them).
+    pub(crate) most: u64,
+    /// Over the line: in [`drain_order`]'s order, not the oldest first.
+    pub(crate) drain: bool,
+}
+
+/// [`Plan`] for the card's `budget` and what is in `used` (both as the
+/// system counts them), with `usable` bytes of the texture blocks that new
+/// textures take without a new block (`pool::Usage::usable`), `kept` bytes
+/// kept for card copies and render targets not made yet, and `pending` bytes
+/// of blocks going back to the system already (`pool::Usage::pending`).
+///
+/// Over the line ([`target_percent`] of the budget, `kept` counted as used):
+/// what is over less what is pending goes, of what has been unused for a
+/// second from 95 % of the budget and for 2.5 s below. Under it the rule of
+/// before (`host::vram_keep`) with only the usable room counted free: holes
+/// in sparse blocks are memory the system counts, not room.
+pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64, percent: u64) -> Plan {
+    if budget == 0 {
+        return Plan { idle_ms: 5_000, most: u64::MAX, drain: false };
+    }
+    let line = budget / 100 * percent;
+    let wanted = used.saturating_add(kept);
+    if wanted > line {
+        let idle_ms = if u128::from(used) * 100 >= u128::from(budget) * 95 { 1_000 } else { 2_500 };
+        return Plan { idle_ms, most: (wanted - line).saturating_sub(pending), drain: true };
+    }
+    let (idle_ms, most) = crate::host::vram_keep(budget, used.saturating_sub(usable).saturating_add(kept));
+    Plan { idle_ms, most, drain: false }
+}
+
+/// A texture the sweep could let go: its title texture (`at`), the block of
+/// textures it lies in, its bytes, and when it was last used
+/// (`host::moment`: frames first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    pub(crate) at: usize,
+    pub(crate) block: Option<usize>,
+    pub(crate) bytes: u64,
+    pub(crate) used: u64,
+}
+
+/// The order in which `candidates` go over the line, and what each gives
+/// back as counted against [`Plan::most`]: `live` is each block's bytes of
+/// live textures (`pool::live_by_block`), `block` a block's size.
+///
+/// 1. Those of blocks they empty (every live byte of the block among the
+///    candidates), the block with the fewest live bytes first: each gives
+///    its share of the whole block.
+/// 2. Those with memory of their own (no block): their bytes.
+/// 3. The rest, by how full their block is (in eighths), then the least
+///    lately used first: their bytes. They give nothing back to the system
+///    at once, but their holes take new textures in place of new blocks.
+pub(crate) fn drain_order(candidates: &[Candidate], live: &[u64], block: u64) -> Vec<(usize, u64)> {
+    let mut evictable = vec![0u64; live.len()];
+    for c in candidates {
+        if let Some(e) = c.block.and_then(|b| evictable.get_mut(b)) {
+            *e += c.bytes;
+        }
+    }
+    let empties = |b: usize| live.get(b).is_some_and(|&l| l > 0 && evictable[b] >= l);
+    let mut keyed: Vec<((u8, u64, usize, u64), usize, u64)> = candidates
+        .iter()
+        .map(|c| match c.block {
+            Some(b) if empties(b) => {
+                let share = (u128::from(c.bytes) * u128::from(block) / u128::from(live[b])) as u64;
+                ((0, live[b], b, c.used), c.at, share)
+            }
+            None => ((1, 0, 0, c.used), c.at, c.bytes),
+            Some(b) => {
+                let eighths = live.get(b).map_or(0, |&l| l.saturating_mul(8) / block.max(1));
+                ((2, eighths, 0, c.used), c.at, c.bytes)
+            }
+        })
+        .collect();
+    keyed.sort_unstable_by_key(|k| k.0);
+    keyed.into_iter().map(|(_, at, credit)| (at, credit)).collect()
+}
+
+/// Since the start: textures let go by the sweep and their bytes; of them,
+/// over the line, and their bytes.
+static LET_GO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The sweep of textures let go of `n` textures of `bytes`; `drain`: over
+/// the line.
+pub(crate) fn let_go(n: u64, bytes: u64, drain: bool) {
+    LET_GO[0].fetch_add(n, Relaxed);
+    LET_GO[1].fetch_add(bytes, Relaxed);
+    if drain {
+        LET_GO[2].fetch_add(n, Relaxed);
+        LET_GO[3].fetch_add(bytes, Relaxed);
+    }
+}
+
+/// The event the system sets when it changes the budget (a raw handle; 0:
+/// none).
+static EVENT: AtomicUsize = AtomicUsize::new(0);
+/// Budget changes the system said, since the start.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Asks the system to set an event of ours whenever it changes the budget
+/// of the card's memory (`IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent`):
+/// [`budget_changed`] then says so within the sweep's next look.
+pub(crate) fn watch(adapter: &IDXGIAdapter3) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a plain unnamed auto-reset event, kept for the process's
+        // life, and handed to a live adapter.
+        unsafe {
+            let event = match windows::Win32::System::Threading::CreateEventW(None, false, false, windows::core::PCWSTR::null()) {
+                Ok(event) => event,
+                Err(e) => {
+                    tracing::warn!(error = %e, "no event for the card's budget changes");
+                    return;
+                }
+            };
+            match adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) {
+                Ok(_) => {
+                    EVENT.store(event.0 as usize, Relaxed);
+                    tracing::info!("the system says when it changes the card's budget (VICTORY_VRAM_POLICY)");
+                }
+                Err(e) => tracing::warn!(error = %e, "the system does not say when it changes the card's budget"),
+            }
+        }
+    });
+}
+
+/// Whether the system changed the budget since the last asking ([`watch`]).
+pub(crate) fn budget_changed() -> bool {
+    let event = EVENT.load(Relaxed);
+    if event == 0 || !on() {
+        return false;
+    }
+    // SAFETY: our own event, never closed.
+    let set = unsafe {
+        windows::Win32::System::Threading::WaitForSingleObject(windows::Win32::Foundation::HANDLE(event as *mut _), 0)
+            == windows::Win32::Foundation::WAIT_OBJECT_0
+    };
+    if set {
+        CHANGES.fetch_add(1, Relaxed);
+    }
+    set
+}
+
+/// Whether render targets, depth and textures the card writes are the last
+/// the system moves out of the card's memory (`VICTORY_VRAM_PRIORITY`, on;
+/// `0`: all of the same priority, as before).
+fn priority_on() -> bool {
+    crate::toggled!("VICTORY_VRAM_PRIORITY")
+}
+
+/// Textures given the high priority ([`keep_first`]), and those refused.
+static KEPT_FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Makes `object` (a render target, depth or a texture the card writes) one
+/// of the last the system moves out of the card's memory when it has to
+/// (`ID3D12Device1::SetResidencyPriority`, high). Textures the title fills
+/// stay at the normal priority: they can be read over the bus a while, and
+/// the policy lets them go first.
+pub(crate) fn keep_first(device: &ID3D12Device, object: &ID3D12Resource) {
+    if !on() || !priority_on() {
+        return;
+    }
+    let (Ok(device), Ok(pageable)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live object and one priority.
+    let set = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    KEPT_FIRST[usize::from(set.is_err())].fetch_add(1, Relaxed);
+}
+
+/// Once a second (the sweep): counts the looks over the budget and over the
+/// line, and every five seconds says where the card's memory goes.
+pub(crate) fn tick(memory: Option<[u64; 4]>) {
+    if !on() {
+        return;
+    }
+    // Looks; over the budget; over the line.
+    static LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    // At the line before: when, textures let go and their bytes, of them
+    // over the line and their bytes, blocks let go, budget changes, looks.
+    static BEFORE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    let Some([budget, used, _, shared]) = memory else { return };
+    let line = budget / 100 * target_percent();
+    LOOKS[0].fetch_add(1, Relaxed);
+    LOOKS[1].fetch_add(u64::from(used > budget), Relaxed);
+    LOOKS[2].fetch_add(u64::from(used > line), Relaxed);
+    let now = crate::host::now_ms();
+    let last = BEFORE[0].load(Relaxed);
+    if now < last + 5_000 || BEFORE[0].compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let u = crate::pool::usage();
+    let looks = LOOKS.each_ref().map(|l| l.load(Relaxed));
+    let counts = [
+        LET_GO[0].load(Relaxed),
+        LET_GO[1].load(Relaxed),
+        LET_GO[2].load(Relaxed),
+        LET_GO[3].load(Relaxed),
+        u.released,
+        CHANGES.load(Relaxed),
+        looks[0],
+        looks[1],
+        looks[2],
+    ];
+    let mut since = [0u64; 9];
+    for ((s, &c), before) in since.iter_mut().zip(&counts).zip(&BEFORE[1..]) {
+        *s = c.saturating_sub(before.swap(c, Relaxed));
+    }
+    let mb = |b: u64| b >> 20;
+    let all_textures = crate::resource::HOST_TEXTURES[1].load(Relaxed);
+    let filled = crate::resource::KINDS[1].load(Relaxed);
+    let targets = all_textures.saturating_sub(filled);
+    let blocks = u.bytes();
+    let outside = filled.saturating_sub(u.live) + crate::tiles::given_total();
+    let [buffers, bvh] = crate::shadow::vram_breakdown();
+    let known = targets + blocks + outside + buffers + bvh;
+    let percent = |part: u64| (part * 100).checked_div(budget).unwrap_or(0);
+    tracing::info!(
+        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB; the rest (driver, pipelines, descriptor heaps, swap chain...) {} MB; in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
+        mb(budget),
+        mb(line),
+        target_percent(),
+        mb(used),
+        percent(used),
+        mb(shared),
+        mb(targets),
+        mb(blocks),
+        mb(u.live),
+        mb(u.resting),
+        u.empty,
+        u.blocks,
+        mb(u.empty_bytes()),
+        mb(u.holes),
+        u.fragmentation(),
+        mb(u.sparse_holes),
+        mb(outside),
+        mb(buffers),
+        mb(bvh),
+        mb(used.saturating_sub(known)),
+        since[6],
+        since[7],
+        since[8],
+        since[0],
+        mb(since[1]),
+        since[2],
+        mb(since[3]),
+        since[4],
+        since[5],
+        KEPT_FIRST[0].load(Relaxed),
+        KEPT_FIRST[1].load(Relaxed),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn under_the_line_the_rule_of_before_with_only_usable_room_free() {
+        // 10,000 MB of 15,000: under 90 %; with 3,000 usable, 7,000 by the
+        // rule of before: under 85 %, kept ten minutes.
+        let p = plan(15_000 * MB, 10_000 * MB, 3_000 * MB, 0, 0, 90);
+        assert_eq!(p, Plan { idle_ms: 600_000, most: u64::MAX, drain: false });
+        // Holes in sparse blocks are not usable: 13,000 is past 85 % of
+        // 15,000, under the line of 13,500.
+        let p = plan(15_000 * MB, 13_000 * MB, 0, 0, 0, 90);
+        assert!(!p.drain);
+        assert_eq!(p.idle_ms, 5_000);
+        assert_eq!(p.most, 13_000 * MB - 15_000 * MB / 100 * 80);
+    }
+
+    #[test]
+    fn over_the_line_what_is_over_goes_less_what_is_going() {
+        // Session play-20261127-022645: 11,728 MB in use of 11,353 MB, 228
+        // kept for targets; the line is 10,217.
+        let budget = 11_353 * MB;
+        let line = budget / 100 * 90;
+        let p = plan(budget, 11_728 * MB, 2_000 * MB, 228 * MB, 0, 90);
+        assert!(p.drain);
+        assert_eq!(p.idle_ms, 1_000);
+        assert_eq!(p.most, 11_728 * MB + 228 * MB - line);
+        // Blocks going back already count against it.
+        let q = plan(budget, 11_728 * MB, 0, 228 * MB, 512 * MB, 90);
+        assert_eq!(q.most, p.most - 512 * MB);
+        // Pending past what is over: nothing more goes.
+        assert_eq!(plan(budget, 10_300 * MB, 0, 0, 4_096 * MB, 90).most, 0);
+        // Over the line but under 95 %: 2.5 s unused.
+        assert_eq!(plan(budget, 10_500 * MB, 0, 0, 0, 90).idle_ms, 2_500);
+    }
+
+    #[test]
+    fn the_line_follows_the_budget_as_it_falls() {
+        // The same use, the budget taken from 15,419 to 11,400 MB by other
+        // programs: from keeping everything to draining.
+        let used = 11_000 * MB;
+        assert!(!plan(15_419 * MB, used, 0, 0, 0, 90).drain);
+        let p = plan(11_400 * MB, used, 0, 0, 0, 90);
+        assert!(p.drain);
+        assert_eq!(p.most, used - 11_400 * MB / 100 * 90);
+        // No budget known: the old five seconds, no limit.
+        assert_eq!(plan(0, used, 0, 0, 0, 90), Plan { idle_ms: 5_000, most: u64::MAX, drain: false });
+    }
+
+    #[test]
+    fn blocks_that_empty_go_first_then_own_memory_then_the_sparsest() {
+        const BLOCK: u64 = 64 * MB;
+        let c = |at, block, bytes, used| Candidate { at, block, bytes, used };
+        // Block 0: 10 MB live, all of it candidates (empties). Block 1: 40 MB
+        // live, 8 MB candidates. Block 2: 4 MB live, all candidates.
+        // Block 3: 60 MB live, 1 MB candidate.
+        let live = [10 * MB, 40 * MB, 4 * MB, 60 * MB];
+        let candidates = [
+            c(1, Some(0), 6 * MB, 50),
+            c(2, Some(0), 4 * MB, 10),
+            c(3, Some(1), 8 * MB, 5),
+            c(4, None, 2 * MB, 70),
+            c(5, Some(2), 4 * MB, 90),
+            c(6, None, 3 * MB, 20),
+            c(7, Some(3), MB, 1),
+        ];
+        let order = drain_order(&candidates, &live, BLOCK);
+        let ats: Vec<usize> = order.iter().map(|o| o.0).collect();
+        // Block 2 (4 MB live) before block 0 (10 MB), the older first in a
+        // block; then own memory, older first; then block 1 (5 eighths)
+        // before block 3 (7 eighths).
+        assert_eq!(ats, [5, 2, 1, 6, 4, 3, 7]);
+        // A block emptied gives back the whole of it, in shares.
+        assert_eq!(order[0].1, BLOCK);
+        assert!(BLOCK - (order[1].1 + order[2].1) < 2);
+        assert_eq!(order[3].1, 3 * MB);
+        assert_eq!(order[5].1, 8 * MB);
+    }
+
+    #[test]
+    fn a_block_with_a_texture_held_is_not_counted_as_emptied() {
+        const BLOCK: u64 = 64 * MB;
+        let candidates = [Candidate { at: 1, block: Some(0), bytes: 5 * MB, used: 0 }];
+        let order = drain_order(&candidates, &[6 * MB], BLOCK);
+        assert_eq!(order, [(1, 5 * MB)]);
+        // A block number the snapshot does not have: as a partial one.
+        let order = drain_order(&[Candidate { at: 2, block: Some(9), bytes: MB, used: 0 }], &[6 * MB], BLOCK);
+        assert_eq!(order, [(2, MB)]);
+    }
+}
