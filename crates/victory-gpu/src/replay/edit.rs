@@ -35,7 +35,8 @@ pub fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
     (out, dropped)
 }
 
-/// Drops unordered-access barriers; how many.
+/// Drops unordered-access barriers, and enhanced global ones (waits for
+/// work of kinds, as the host layer makes them); how many.
 pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     let mut dropped = 0;
     let out = cmds
@@ -47,6 +48,14 @@ pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
                 dropped += (n - all.len()) as u32;
                 (!all.is_empty()).then_some(Cmd::Barriers { all })
             }
+            Cmd::Enhanced { globals, buffers, textures } => {
+                dropped += globals.len() as u32;
+                (!buffers.is_empty() || !textures.is_empty()).then_some(Cmd::Enhanced {
+                    globals: Vec::new(),
+                    buffers,
+                    textures,
+                })
+            }
             c => Some(c),
         })
         .collect();
@@ -57,7 +66,7 @@ pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
 /// resources.
 pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
     cmds.into_iter()
-        .filter(|c| matches!(c, Cmd::Barriers { .. }))
+        .filter(Cmd::is_barrier)
         .collect()
 }
 
@@ -87,7 +96,7 @@ pub fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
                 }
             }
             c => {
-                if c.works() || matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. }) {
+                if c.works() || matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. } | Cmd::Enhanced { .. }) {
                     open = None;
                 }
                 out.push(c);

@@ -679,6 +679,10 @@ impl Player {
         stage(&mut player, "copies to restore from", &mut |p| {
             p.make_masters(options.buffers, options.restore)
         })?;
+        if let Some(q) = &player.info {
+            let said = debug_messages(q);
+            player.notes.extend(said.into_iter().map(|m| format!("loading: {m}")));
+        }
         let steps: Vec<String> = steps
             .iter()
             .map(|(w, d)| format!("{w} {:.1} s", d.as_secs_f64()))
@@ -720,6 +724,11 @@ impl Player {
         text
     }
 
+    /// What was noted of the capture and the loading.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     fn note(&mut self, n: String) {
         tracing::warn!("{n}");
         self.notes.push(n);
@@ -759,6 +768,37 @@ impl Player {
         if unknown > 0 {
             self.note(format!(
                 "{unknown} root views name memory in no known buffer: they are null in the replay"
+            ));
+        }
+        // Arguments of indirect calls that are addresses: the replay's
+        // buffers lie elsewhere, so they would name memory of nothing.
+        let addressed: HashSet<u32> = self
+            .frame
+            .signatures
+            .iter()
+            .filter(|s| {
+                s.args.iter().any(|a| {
+                    [
+                        D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                    ]
+                    .contains(&D3D12_INDIRECT_ARGUMENT_TYPE(a[0] as i32))
+                })
+            })
+            .map(|s| s.id)
+            .collect();
+        let calls = self
+            .commands
+            .iter()
+            .flatten()
+            .filter(|c| matches!(c, Cmd::Indirect { signature, .. } if addressed.contains(signature)))
+            .count();
+        if calls > 0 {
+            self.note(format!(
+                "{calls} indirect calls take addresses from their arguments, which are not rewritten: they would read memory of nothing"
             ));
         }
         Ok(())
@@ -2280,7 +2320,7 @@ impl Player {
             .map(|c| {
                 2 + if o.detailed {
                     c.iter()
-                        .filter(|c| c.works() || matches!(c, Cmd::Barriers { .. }))
+                        .filter(|c| c.works() || c.is_barrier())
                         .count()
                 } else {
                     0
@@ -2577,12 +2617,12 @@ impl Player {
                 // SAFETY: an open list.
                 unsafe { self.wait_for_all(list) };
             }
-            let timed = c.works() || matches!(c, Cmd::Barriers { .. });
+            let timed = c.works() || c.is_barrier();
             if timed && let Some((heap, next)) = &mut stamp {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } => "barriers",
+                    Cmd::Barriers { .. } | Cmd::Enhanced { .. } => "barriers",
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2810,6 +2850,7 @@ impl Player {
                         all.iter().filter_map(|b| self.barrier(b)).collect();
                     barriers(l, &all);
                 }
+                Cmd::Enhanced { globals, buffers, textures } => self.enhanced(l, globals, buffers, textures),
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()
@@ -3029,6 +3070,100 @@ impl Player {
         }
     }
 
+    /// An enhanced `Barrier` call as recorded; barriers of resources that
+    /// were not made are left out, and on a list that does not take them,
+    /// all wait for everything (a full barrier of the legacy kind).
+    ///
+    /// # Safety
+    /// An open list.
+    unsafe fn enhanced(
+        &self,
+        l: &ID3D12GraphicsCommandList,
+        globals: &[[u32; 4]],
+        buffers: &[wire::BufferBarrier],
+        textures: &[wire::TextureBarrier],
+    ) {
+        let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() else {
+            // SAFETY: the caller's.
+            unsafe { barriers(l, &[uav_barrier(None), alias()]) };
+            return;
+        };
+        let global: Vec<D3D12_GLOBAL_BARRIER> = globals
+            .iter()
+            .map(|g| D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(g[0] as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(g[1] as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(g[2] as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(g[3] as i32),
+            })
+            .collect();
+        // SAFETY: borrowed pointers the barriers never release.
+        let borrowed = |res: &ID3D12Resource| unsafe { std::mem::transmute_copy(res) };
+        let buffer: Vec<D3D12_BUFFER_BARRIER> = buffers
+            .iter()
+            .filter_map(|b| {
+                Some(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(b.sync[0] as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(b.sync[1] as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(b.access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(b.access[1] as i32),
+                    pResource: borrowed(self.resource(b.res)?),
+                    Offset: b.offset,
+                    Size: b.size,
+                })
+            })
+            .collect();
+        let texture: Vec<D3D12_TEXTURE_BARRIER> = textures
+            .iter()
+            .filter_map(|t| {
+                Some(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(t.sync[0] as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(t.sync[1] as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(t.access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(t.access[1] as i32),
+                    LayoutBefore: D3D12_BARRIER_LAYOUT(t.layout[0] as i32),
+                    LayoutAfter: D3D12_BARRIER_LAYOUT(t.layout[1] as i32),
+                    pResource: borrowed(self.resource(t.res)?),
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: t.subs[0],
+                        NumMipLevels: t.subs[1],
+                        FirstArraySlice: t.subs[2],
+                        NumArraySlices: t.subs[3],
+                        FirstPlane: t.subs[4],
+                        NumPlanes: t.subs[5],
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAGS(t.flags as i32),
+                })
+            })
+            .collect();
+        let mut groups = Vec::new();
+        if !global.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: global.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: global.as_ptr() },
+            });
+        }
+        if !buffer.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: buffer.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffer.as_ptr() },
+            });
+        }
+        if !texture.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: texture.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: texture.as_ptr() },
+            });
+        }
+        if !groups.is_empty() {
+            // SAFETY: the caller's list; the barriers outlive the call.
+            unsafe { l7.Barrier(&groups) };
+        }
+    }
+
     fn barrier(&self, b: &Barrier) -> Option<D3D12_RESOURCE_BARRIER> {
         Some(match b {
             Barrier::Transition {
@@ -3106,6 +3241,25 @@ impl Player {
             }
             submissions = vec![all];
         }
+        // With the debug layer, lists it found wrong as they were made are
+        // not sent: an invalid command can hang this card past recovery.
+        // Shaders that read a texture in another state or layout than the
+        // view's (GPU-based validation) read what the card holds: the title
+        // does that too, and it hangs nothing. Said, and the rest goes on.
+        let errors = |player: &Player| {
+            let said = player.info.as_ref().map(debug_messages).unwrap_or_default();
+            let (tolerated, fatal): (Vec<String>, Vec<String>) =
+                said.into_iter().partition(|m| m.contains("GPU-BASED VALIDATION") && m.contains("Incompatible"));
+            for m in tolerated {
+                tracing::warn!("{m}");
+            }
+            fatal
+        };
+        let said = errors(self);
+        if !said.is_empty() {
+            bail!("the debug layer found errors in the lists made, so none was sent: {}", said.join("; "));
+        }
+        let mut sent = 0;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
             for all in &submissions {
@@ -3121,7 +3275,15 @@ impl Player {
                 }
                 for l in all {
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
-                    self.worker.idle()?;
+                    if let Err(e) = self.worker.idle() {
+                        return Err(anyhow!(e).context(format!("the card was lost in list {sent} sent{}", self.lost())));
+                    }
+                    // (Errors found as it was sent: the rest is not sent.)
+                    let said = errors(self);
+                    if !said.is_empty() {
+                        bail!("the debug layer found errors sending list {sent}, so the rest was not sent: {}", said.join("; "));
+                    }
+                    sent += 1;
                 }
             }
             self.worker
@@ -3476,6 +3638,23 @@ fn alias() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// The heap flags a heap or committed resource of the capture is made with
+/// again: without those a replay has no use for (sharing, display, not
+/// zeroed) and without `CREATE_NOT_RESIDENT`. The host layer makes its
+/// memory not resident and then resident on a queue of its own
+/// (`host::not_resident`, `VICTORY_WAIT_RESIDENT`); the replay made such
+/// memory as recorded and never resident, so the first copy of the
+/// capture's contents into it (a 3840x2160 target) was a page fault, which
+/// hangs this card, and lost it before a line was printed.
+fn heap_flags(recorded: i32) -> D3D12_HEAP_FLAGS {
+    let drop = D3D12_HEAP_FLAG_SHARED.0
+        | D3D12_HEAP_FLAG_ALLOW_DISPLAY.0
+        | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0
+        | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
+        | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
+    D3D12_HEAP_FLAGS(recorded & !drop)
+}
+
 fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !to.is_empty() {
         let n = file.seek_read(to, at)?;
@@ -3579,6 +3758,15 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_made_resident() {
+        // As the host layer makes its targets (renderer, wait for residency).
+        let host = D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0;
+        assert_eq!(heap_flags(host), D3D12_HEAP_FLAG_NONE);
+        let kept = D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS.0;
+        assert_eq!(heap_flags(kept | host | D3D12_HEAP_FLAG_SHARED.0).0, kept);
+    }
 
     #[test]
     fn captures_are_found() {

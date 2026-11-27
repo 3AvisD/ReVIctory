@@ -217,6 +217,10 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+    /// Only make the frame's objects and put their contents back (copies
+    /// alone): a first step that runs none of the title's commands.
+    #[arg(long)]
+    load_only: bool,
 }
 
 /// `3..7` (both included) or `5`.
@@ -298,6 +302,13 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
     };
+    if r.load_only {
+        let player = play::Player::load(&r.folder, &options)?;
+        for n in player.notes() {
+            println!("{n}");
+        }
+        return Ok(());
+    }
     if let Some(text) = &r.slots {
         let (list, command) = text
             .split_once(':')
