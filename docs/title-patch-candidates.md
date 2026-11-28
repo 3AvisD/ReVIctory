@@ -357,3 +357,123 @@ changes nothing visible for the same reason.
 | 3 | Trace passes with no structures to hit | layer side | Candidate: measure first (H1) |
 | 4 | scalingMode post-upscale scale | `+0x1de4030`, `+0x1edb000` | Picture change: not pursued (F) |
 | 5 | Dynamic resolution / GPU-time governor | `+0x28f1e70`, `+0x7e9440` | None exists on Series X (A, G) |
+
+# Third pass: what the title decides that our submit thread pays for (2026-11-28)
+
+The submitting thread of ours is the wall now: 33-40 ms of work a frame (`-Fast -Stream
+-SoftPages`, runs 02:30, 03:05, 03:39, 03:44), the card 84-95 % busy. Its cost goes by prepared
+passes (about 18 a frame for 51-62 title submissions), and a pass ends where the joining of
+submissions stops. Averaged over the gameplay lines of those four runs (`what ended the parts
+prepared together, per frame`):
+
+| what ended a pass | per frame |
+|---|---|
+| a wait for a memory value not met | 5.8-6.8 |
+| nothing more of the queue in the line | 4.8-6.6 |
+| CPU reads of what the parts before write | 1.9-2.2 |
+| 8 parts (`VICTORY_JOIN_PARTS`) | 1.6-2.2 |
+| 48 lists (`VICTORY_JOIN_LISTS`) | 1.0-1.1 |
+| a present | 0.8-1.0 |
+
+Ghidra names given in this pass start with `vic_` as before (`vic_SubmitThreadMain`,
+`vic_SubmitCacheFlushListAlone`, `vic_SubmitRingPush`, `vic_QueueKick`, `vic_GfxWaitLabelGE`,
+`vic_ComputeWaitLabelGE`, `vic_GfxBeginPassAfterTask`, `vic_ComputeBeginPassAfterTask`). Note for
+anyone sweeping the title's list calls: in this build the console part of the list's vtable is two
+slots later than the GDK header's order from ExecuteIndirect on (`victory-gpu`'s `newer_slot`):
+bottom-of-pipe writes are +0x238/+0x240, waits for memory values +0x248/+0x250.
+
+## Ranked (third pass)
+
+| # | Candidate | Where | State |
+|---|---|---|---|
+| 1 | Pass dependencies as waits for memory values | +0x2484ad0, +0x248ff40 | Found; no safe title patch (layer-side next step) |
+| 2 | The cache-flush list submitted alone, cutting the call | +0x2481e90, +0x2482660 | **Implemented**, `VICTORY_TITLE_SUBMIT_MERGE` (off) |
+| 3 | Our own join limits (8 parts, 48 lists) | layer | Switches exist: try `VICTORY_JOIN_PARTS=16` |
+| 4 | Kicks as passes finish (line found empty) | +0x50bb280 (10 callers) | Not binding: the line waits for the title |
+| 5 | Descriptor tables made afresh every draw | +0x4d9f400, +0x4d9efd0, +0x4eec8e0 | Renderer design: not a load-time patch |
+| 6 | CPU reads of GPU-written data | not traced | Next pass |
+
+## 1. Pass dependencies are waits for memory values (found, not patched)
+
+The waits that end 6-7 passes a frame are the title's render-graph dependencies.
+`vic_GfxWaitLabelGE` (+0x2484ad0) records `Wait64BitValueX(label, GREATER_EQUAL, frame, flags 1)`
+(list slot +0x250; flags 1 is the prefetch parser) into the graphics context (+0x12780 of the
+renderer), `vic_ComputeWaitLabelGE` (+0x248ff40) the same with flags 0 into the compute context
+(+0x12300). The reference is the frame counter (+0xa9437ac), the label a task object's +0x50
+(state +0x20, next +0x28/+0x40, kind +0x48). They are reached from
+`vic_GfxBeginPassAfterTask` (+0x4e39d60, 17 callers) and `vic_ComputeBeginPassAfterTask`
+(+0x5207e20, 10 callers): a pass first declares its resource transitions through a callback
+(+0x5378d50 is one: the depth pyramid and other targets with their states), then waits for the pass
+it depends on. Our layer counts a wait as met when the memory holds the value, when a list already
+in the pass writes it at its bottom of pipe (32 a frame are met that way), or when a flight's write
+will; the 6-7 that are not met are labels written by work not yet in the line, most likely the
+other queue's pass, submitted after the waiting one (on the console the waiting queue simply
+stalls).
+
+No safe title patch: dropping a wait races the producer; making the producer be submitted first
+means reordering the job system's kicks. On the layer side the next steps are a log line of the
+unmet waits by queue and address (who writes them, how late), and, if they are the other queue's
+bottom-of-pipe writes, letting a pass take in the other queue's parts that are already in the line
+and write the label instead of ending. Expected: up to 6 fewer passes a frame (of ~18), each about
+1.5-2 ms of the submitting thread's asking, refresh flushes, snapshots and send.
+
+## 2. The cache-flush list: implemented, `VICTORY_TITLE_SUBMIT_MERGE` (off by default)
+
+`crates/victory-loader/src/submit_merge.rs`. The title's submission thread
+(`vic_SubmitThreadMain`, +0x2481e90, its ring of 96 records at +0x75df2a8 filled by
+`vic_SubmitRingPush` +0x1f6330 from the per-queue kicks) puts lists in a row into one
+ExecuteCommandListsX (queue slot +0x118, up to 256 lists, frame token, flags 3). An entry flagged at
++0x28 wants its queue's cache-flush list first: one of five lists recorded once at start
+(+0x2478440: a sync with wait flags, slot +0x420 `0x700000`, a GPU cache operation, slot +0x418
+`0xc3c0`/`0xc380`, closed; kept at +0x75e7300 by queue). For it the thread submits what it gathered,
+then the flush list alone (`vic_SubmitCacheFlushListAlone`, +0x2482660), then goes on: three calls
+where one does, since lists of one call run in order as successive calls do.
+
+Evidence: of our submit's samples called from the title in the profiles, 14 of 128
+(profile-030558, diagnostics) and 11 of 138 (the release profile) come from +0x2482660, so about a
+tenth of the 50-60 submissions a frame are the flush list alone and about as many again are the
+calls cut before it. Each is a part for our line (8 parts end 1.6-2.2 passes a frame) and, with
+`VICTORY_JOIN_SEND` (38.7 parts a frame sent behind a full wait in run 03:39), a full wait of the
+card where the title asked only for its own sync.
+
+Patch: the flag test at +0x248211b (`jnz` flush, `test dil, dil`, `jz` gather: 7 bytes) jumps to
+code of ours. For a flagged list entry whose queue has a flush list, with room for two more lists
+and the flush list not gathered already, it gathers the flush list (with a do-nothing object for
+the title's after-submission call), clears the flag and gathers the entry's list as usual; anything
+else (a flagged call entry, no room, the list gathered already, a queue past the five) goes where
+the title's bytes went. The window from the type test to the call of the flush list (184 bytes) and
+that function's first 25 bytes (its read of +0x75e7300) are compared first. Tests: the layout's
+consistency, the stub's targets, and the stub run against a harness that sets the loop's registers
+and stack (gathered, flagged, queue without a list, no room, list gathered already).
+
+Expected: 8-12 fewer title submissions a frame (the queue line's "56.5 in 1.0 presents" falls),
+fewer passes ended by the 8-part limit, fewer full waits between parts on the card. Probably 1-3 ms
+of the submitting thread and a little card time. Risk: low to medium. The order of lists on the
+queue is the title's; what changes is that the flush list's sync now stands inside one of our parts
+instead of at a part's edge (it is translated like any title sync), and that the after-submission
+calls of the lists gathered before a flagged entry run after a later call than before (the same
+record).
+
+Verify: log "submissions: the title's submission thread at title+site patched ...". Then the queue
+line: submissions per frame down, "8 parts" ends down, "that thread worked" down; the picture as
+before (no flicker in compute-driven effects, which would mean a lost wait).
+
+## 3. Our join limits (layer switches, no code)
+
+`-Fast` sets `VICTORY_JOIN_PARTS=8`; lists stay at 48. Together they end 2.6-3.3 passes a frame.
+`VICTORY_JOIN_PARTS=16` and `VICTORY_JOIN_LISTS=96` (through `-More`) are the A/B to run next to 2,
+with which the number of parts falls anyway.
+
+## 4-6. Not patched
+
+- **Line found empty** (4.8-6.6 a frame): the title kicks each queue as its passes finish
+  (`vic_QueueKick`, +0x50bb280, from 10 places; it hands the run to the submission thread and, when
+  asked, a fence signal). When our line has nothing more, the submitting thread is ahead of the
+  title, not behind it, so fewer kicks would not save its time.
+- **Descriptor tables**: 112,754 slots told a frame, 95,079 of them new entries of draws' tables;
+  each draw's tables come from the frame allocator (+0x4d9f400) and are filled anew (+0x4d9efd0,
+  +0x4eec8e0, `descriptor_sites.rs`), so every frame is all new to us. Keeping tables across frames
+  would be a change of the renderer, not of a few bytes; the layer's memo already finds 88k of 152k
+  table entries done.
+- **CPU reads of GPU-written data** (1.9-2.2 a frame) and the 90 MB range copied 2.9 times a frame
+  (0xd6b610000+0x5a00000, 273 MB of refreshes) were not traced to title code in this pass.
