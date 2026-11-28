@@ -55,6 +55,12 @@ pub(crate) fn saved(key: &str) -> Option<String> {
     })
 }
 
+/// [`saved`], for the start of a run (the FSR profile and version the
+/// menu chose for the next start, read by the launcher).
+pub fn saved_setting(key: &str) -> Option<String> {
+    saved(key)
+}
+
 /// Saves `key=value`, keeping the other keys.
 pub(crate) fn save(key: &str, value: &str) {
     let Some(path) = settings_file() else { return };

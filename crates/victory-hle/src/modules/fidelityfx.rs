@@ -15,7 +15,10 @@
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! effects the title asks for (frame generation) are refused. Frame
+//! generation of our own (`VICTORY_FSR_FRAMEGEN`, `victory_gpu::framegen`)
+//! takes each upscaling's depth, motion vectors and camera values for its
+//! prepare pass, recorded right behind it on the title's list.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -293,7 +296,22 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
         "FidelityFX: selected PC upscaler (in place of the title's console FidelityFX)"
     );
     victory_gpu::overlay::set_upscaler(format!("AMD FSR {version} (PC FidelityFX)"));
+    // FSR frame generation, if asked for (VICTORY_FSR_FRAMEGEN): its DLL from
+    // the same folder; without it, upscaling only (said which file to copy).
+    victory_gpu::framegen::use_dir(dir);
     Ok(())
+}
+
+/// The run has no PC upscaler: frame generation, if asked for, is not used
+/// (said so).
+pub fn without_upscaler() {
+    victory_gpu::framegen::no_upscaler();
+}
+
+/// A setting the overlay's menu saved (`%LOCALAPPDATA%\victory\overlay.txt`):
+/// the FSR profile and version it chose for the next start.
+pub fn saved_setting(key: &str) -> Option<String> {
+    victory_gpu::overlay::saved_setting(key)
 }
 
 /// Whether the host's FidelityFX serves the title's.
@@ -816,6 +834,9 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        // FSR frame generation's prepare pass, right behind on the same list,
+        // from the same depth and motion vectors in the same states.
+        victory_gpu::framegen::prepare(list, &prepare_inputs(dispatch, &ctx.creation.description));
         ctx.first_dispatch.call_once(|| {
             tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -838,6 +859,40 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// What frame generation's prepare pass takes from an upscaling whose
+/// textures are already the host's: depth and motion vectors as given to the
+/// upscaler, and of the values after the sizes (sharpening, sharpness, frame
+/// time, pre-exposure, reset, near, far, vertical field of view, metres per
+/// unit, flags) the frame time, reset and camera.
+fn prepare_inputs(
+    dispatch: &DispatchUpscale,
+    create: &CreateUpscale,
+) -> victory_gpu::framegen::PrepareInputs {
+    let resource = |r: &Resource| victory_gpu::framegen::Resource {
+        resource: r.resource,
+        description: r.description,
+        state: r.state,
+    };
+    let s = &dispatch.settings;
+    let float = |i: usize| f32::from_bits(s[i]);
+    victory_gpu::framegen::PrepareInputs {
+        depth: resource(&dispatch.resources[1]),
+        motion: resource(&dispatch.resources[2]),
+        render_size: dispatch.render_size,
+        jitter: dispatch.jitter,
+        motion_scale: dispatch.motion_scale,
+        frame_time_ms: float(2),
+        // A C bool: its first byte (the rest is padding).
+        reset: s[4] & 0xff != 0,
+        near: float(5),
+        far: float(6),
+        fov: float(7),
+        meters: float(8),
+        upscaler_flags: create.flags,
+        max_render: create.max_render,
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1009,6 +1064,65 @@ mod tests {
         for v in ["2", "3.0", "5", "quality", "3.1.5"] {
             assert!(FsrVersion::parse(Some(v)).unwrap_err().contains("expected 3"), "{v:?}");
         }
+    }
+
+    /// Frame generation gets the upscaling's depth, motion vectors, frame
+    /// time, reset and camera, read from the right places of the dispatch.
+    #[test]
+    fn the_prepare_pass_takes_the_upscalings_inputs() {
+        let texture = |n: usize, state: u32| Resource {
+            resource: n as *mut c_void,
+            description: [2, n as u32, 1920, 1080, 1, 1, 0, 0],
+            state,
+        };
+        let mut resources = [texture(0, 0); 7];
+        resources[1] = texture(0x11, 0x4);
+        resources[2] = texture(0x22, 0xc);
+        let dispatch = DispatchUpscale {
+            header: header(DISPATCH_UPSCALE, null_mut()),
+            list: null_mut(),
+            resources,
+            jitter: [0.25, -0.5],
+            motion_scale: [-1920.0, 1080.0],
+            render_size: [1920, 1080],
+            upscale_size: [3840, 2160],
+            settings: [
+                1,
+                0.5f32.to_bits(),
+                16.6f32.to_bits(),
+                1.0f32.to_bits(),
+                0xabcd_ef01, // reset: true in its first byte, padding after
+                0.1f32.to_bits(),
+                10000.0f32.to_bits(),
+                0.9f32.to_bits(),
+                1.0f32.to_bits(),
+                0,
+            ],
+        };
+        let create = CreateUpscale {
+            header: header(CREATE_UPSCALE, null_mut()),
+            flags: 0x29,
+            max_render: [2560, 1440],
+            max_output: [3840, 2160],
+            message: 0,
+        };
+        let p = prepare_inputs(&dispatch, &create);
+        assert_eq!(p.depth.resource, 0x11 as *mut c_void);
+        assert_eq!((p.depth.state, p.motion.state), (0x4, 0xc));
+        assert_eq!(p.motion.description[1], 0x22);
+        assert_eq!(
+            (p.render_size, p.jitter, p.motion_scale),
+            ([1920, 1080], [0.25, -0.5], [-1920.0, 1080.0])
+        );
+        assert_eq!(
+            (p.frame_time_ms, p.near, p.far, p.fov, p.meters),
+            (16.6, 0.1, 10000.0, 0.9, 1.0)
+        );
+        assert!(p.reset);
+        assert_eq!((p.upscaler_flags, p.max_render), (0x29, [2560, 1440]));
+        let mut no_reset = dispatch;
+        no_reset.settings[4] = 0xabcd_ef00;
+        assert!(!prepare_inputs(&no_reset, &create).reset);
     }
 
     #[test]

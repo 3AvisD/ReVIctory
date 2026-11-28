@@ -125,6 +125,20 @@ pub(crate) struct Translators {
     pub(crate) latest_ms: f64,
 }
 
+/// Frame generation's rates over the last second (`crate::framegen`).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Generation {
+    /// Frames the swap chain presented, real and generated.
+    pub(crate) presented_fps: f64,
+    /// The game's own frames.
+    pub(crate) real_fps: f64,
+    /// `presented_fps` is the swap chain's count, not real frames times the
+    /// share of them a frame was generated for.
+    pub(crate) measured: bool,
+    /// The share of real frames a frame was generated before.
+    pub(crate) share: f64,
+}
+
 /// What the overlay shows, taken a few times a second.
 #[derive(Clone, Default)]
 pub(crate) struct Stats {
@@ -180,6 +194,23 @@ pub(crate) struct Stats {
     /// Frame times (ms) and when (seconds since the overlay began).
     pub(crate) history: VecDeque<(f32, f32)>,
     pub(crate) now: f32,
+    /// With FSR frame generation's swap chain: its rates (`fps` above is the
+    /// game's frames).
+    pub(crate) generation: Option<Generation>,
+}
+
+/// The frame rate the HUD shows big, and what it says under "FPS": the
+/// presented frames while frames are generated (the game's below), else the
+/// game's.
+pub(crate) fn shown_rate(s: &Stats) -> (f64, Option<String>) {
+    match s.generation {
+        Some(g) if g.share > 0.0 => {
+            // (Estimated: the swap chain's count was not to be had.)
+            let estimated = if g.measured { "" } else { " · est." };
+            (g.presented_fps, Some(format!("real {:.0}{estimated}", g.real_fps)))
+        }
+        _ => (s.fps, None),
+    }
 }
 
 /// What the menu asks the presenter to do.
@@ -222,6 +253,25 @@ pub(crate) struct MenuState {
     pub(crate) title_edits: Vec<(&'static str, u32)>,
     /// How high the tab's content was the frame before (points).
     pub(crate) content_height: f32,
+    /// The FSR upscaler chosen for the next start: profile (`off`,
+    /// `quality`, `balanced`, `performance`) and version (`3`, `4`), read
+    /// from the saved settings once.
+    pub(crate) fsr_next: Option<(String, String)>,
+}
+
+/// The FSR profiles the menu offers for the next start: saved value, label.
+const FSR_PROFILES: [(&str, &str); 4] =
+    [("off", "Off (the game's own)"), ("quality", "Quality · 2560×1440"), ("balanced", "Balanced · 2258×1270"), ("performance", "Performance · 1920×1080")];
+const FSR_VERSIONS: [(&str, &str); 2] = [("3", "FSR 3.1"), ("4", "FSR 4 where the card has it")];
+
+/// What the saved settings say for the next start (`fsr_profile`,
+/// `fsr_version`), with the defaults (off, 3) for anything else.
+pub(crate) fn fsr_next(profile: Option<&str>, version: Option<&str>) -> (String, String) {
+    let pick = |v: Option<&str>, choices: &[(&str, &str)], default: &str| {
+        let v = v.map(str::trim).unwrap_or(default);
+        choices.iter().find(|(k, _)| *k == v).map_or(default, |(k, _)| *k).to_owned()
+    };
+    (pick(profile, &FSR_PROFILES, "off"), pick(version, &FSR_VERSIONS, "3"))
 }
 
 pub(crate) fn gib(bytes: u64) -> f64 {
@@ -453,10 +503,15 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
                     ui.set_width(214.0);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:.0}", stats.fps)).size(32.0).color(fps_color(stats.fps)));
+                        let (fps, real) = shown_rate(stats);
+                        ui.label(RichText::new(format!("{fps:.0}")).size(32.0).color(fps_color(fps)));
                         ui.vertical(|ui| {
-                            ui.add_space(6.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(if real.is_some() { 4.0 } else { 6.0 });
                             ui.label(RichText::new("FPS").size(10.5).color(DIM));
+                            if let Some(real) = real {
+                                ui.label(RichText::new(real).size(10.0).color(DIM));
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.vertical(|ui| {
@@ -529,7 +584,10 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
     let gap = ui.spacing().item_spacing.x;
     let width = (ui.available_width() - 3.0 * gap) / 4.0 - 20.0;
     ui.horizontal(|ui| {
-        tile(ui, width, format!("{:.0}", s.fps), "fps", "frame rate", fps_color(s.fps));
+        match shown_rate(s) {
+            (fps, Some(_)) => tile(ui, width, format!("{fps:.0}"), "fps", "presented", fps_color(fps)),
+            _ => tile(ui, width, format!("{:.0}", s.fps), "fps", "frame rate", fps_color(s.fps)),
+        }
         tile(ui, width, format!("{:.1}", s.frame_ms), "ms", "frame time", frame_color(s.frame_ms as f32));
         tile(ui, width, format!("{:.0}", s.p90_ms), "ms", "90th percentile", frame_color(s.p90_ms as f32));
         tile(ui, width, format!("{:.0}", s.low1_fps), "fps", "1% low", fps_color(s.low1_fps));
@@ -547,6 +605,15 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
         }
         kv(ui, "Picture", format!("{} × {} · {} draws", s.size.0, s.size.1, s.draws), TEXT);
         kv(ui, "Upscaler", super::upscaler().unwrap_or_else(|| "the title's own".to_owned()), TEXT);
+        if let Some(g) = s.generation {
+            let presented = if g.measured { format!("{:.0}", g.presented_fps) } else { format!("about {:.0}", g.presented_fps) };
+            kv(
+                ui,
+                "Frame generation",
+                format!("{presented} presented a second · {:.0} the game's · generated before {:.0}% of them", g.real_fps, g.share * 100.0),
+                TEXT,
+            );
+        }
         if s.dropped > 0 {
             kv(ui, "Draws skipped", format!("{} a frame", s.dropped), AMBER);
         }
@@ -827,7 +894,69 @@ fn knob_choices(k: &TitleKnob) -> std::ops::RangeInclusive<u32> {
     0..=k.max.min(3).max(k.value).max(k.start)
 }
 
+/// FSR frame generation (live where the run allows it) and the PC upscaler
+/// for the next start (its profile sets the game's render size when it
+/// loads, so it cannot change while it runs).
+fn upscaling_card(ui: &mut egui::Ui, state: &mut MenuState) {
+    card(ui, "Upscaling and frame generation", |ui| {
+        if let Some(e) = crate::live::entries().iter().find(|e| e.group == "Frame generation") {
+            entry(ui, e);
+        }
+        let (line, live) = crate::framegen::status_line();
+        if live {
+            ui.label(RichText::new(line).size(11.0).color(FAINT));
+        } else {
+            note(ui, &line, AMBER);
+        }
+        ui.add_space(6.0);
+        let (profile, version) = state
+            .fsr_next
+            .get_or_insert_with(|| {
+                fsr_next(super::saved("fsr_profile").as_deref(), super::saved("fsr_version").as_deref())
+            })
+            .clone();
+        let mut picked = (profile.clone(), version.clone());
+        let label = |choices: &[(&str, &'static str)], v: &str| choices.iter().find(|(k, _)| *k == v).map_or("", |(_, l)| *l);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new("PC FSR upscaler").size(14.0).color(TEXT));
+                ui.label(RichText::new("next start · VICTORY_FSR_4K").size(10.0).monospace().color(FAINT));
+            })
+            .response
+            .on_hover_text("AMD's PC upscaler in place of the game's, 3840×2160 out. The profile sets the game's render size when it loads: it applies at the next start. -Fsr3 / -Fsr4K (VICTORY_FSR_4K, VICTORY_FSR_VERSION) at launch take precedence.");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("fsr version").selected_text(label(&FSR_VERSIONS, &picked.1)).width(150.0).show_ui(ui, |ui| {
+                    for (k, l) in FSR_VERSIONS {
+                        ui.selectable_value(&mut picked.1, k.to_owned(), l);
+                    }
+                });
+                egui::ComboBox::from_id_salt("fsr profile").selected_text(label(&FSR_PROFILES, &picked.0)).width(170.0).show_ui(ui, |ui| {
+                    for (k, l) in FSR_PROFILES {
+                        ui.selectable_value(&mut picked.0, k.to_owned(), l);
+                    }
+                });
+            });
+        });
+        if picked != (profile, version) {
+            super::save("fsr_profile", &picked.0);
+            super::save("fsr_version", &picked.1);
+            tracing::info!("menu: FSR for the next start = {} (version {})", picked.0, picked.1);
+            state.fsr_next = Some(picked);
+        }
+        ui.label(
+            RichText::new(format!(
+                "This run: {}. The choice above applies on restart, unless the launch names a profile.",
+                super::upscaler().unwrap_or_else(|| "the game's own upscaling".to_owned())
+            ))
+            .size(11.0)
+            .color(FAINT),
+        );
+    });
+}
+
 fn title_tab(ui: &mut egui::Ui, state: &mut MenuState) {
+    upscaling_card(ui, state);
     let settings = super::feed::title_settings();
     card(ui, "Quality levels", |ui| {
         let Some(settings) = settings.as_ref() else {
@@ -1257,5 +1386,33 @@ pub(crate) mod tests {
                 assert!(!out.shapes.is_empty());
             }
         }
+        // The HUD with frame generation's rates.
+        let mut stats = stats;
+        stats.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0 });
+        let out = ctx.run(egui::RawInput::default(), |ctx| hud(ctx, &stats));
+        assert!(!out.shapes.is_empty());
+    }
+
+    /// Generating, the big number is the presented frames and the game's
+    /// are said under it; not generating, the game's as before.
+    #[test]
+    fn the_fps_shown_follows_frame_generation() {
+        let mut s = sample_stats();
+        assert_eq!(shown_rate(&s), (s.fps, None));
+        s.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0 });
+        assert_eq!(shown_rate(&s), (118.0, Some("real 60".to_owned())));
+        s.generation = Some(Generation { presented_fps: 90.0, real_fps: 60.0, measured: false, share: 0.5 });
+        assert_eq!(shown_rate(&s), (90.0, Some("real 60 · est.".to_owned())));
+        // Its swap chain, generation switched off.
+        s.generation = Some(Generation { presented_fps: 60.0, real_fps: 60.0, measured: true, share: 0.0 });
+        assert_eq!(shown_rate(&s), (s.fps, None));
+    }
+
+    #[test]
+    fn the_next_starts_fsr_choice_reads_back_with_defaults() {
+        assert_eq!(fsr_next(None, None), ("off".to_owned(), "3".to_owned()));
+        assert_eq!(fsr_next(Some("balanced"), Some("4")), ("balanced".to_owned(), "4".to_owned()));
+        assert_eq!(fsr_next(Some(" performance "), Some("5")), ("performance".to_owned(), "3".to_owned()));
+        assert_eq!(fsr_next(Some("ultra"), None), ("off".to_owned(), "3".to_owned()));
     }
 }
