@@ -628,8 +628,69 @@ showed):
   in the SDK shortens (b). The DirectStorage "swizzle" modes are memory
   channel interleaves, not texture XOR.
 
+## Third pass: what the GDK says about frame time
+
+The headers and the docs in `Documentation\GDK.chm` (GPU synchronization on
+Series X|S, enhanced barriers, the sync and flush flags, `WaitX`, `SignalX`,
+`SetFrameIntervalX`) read for hints the host honours at a cost or ignores.
+Ranked by what they could save, with what was done:
+
+1. **Pipeline syncs by their flags** (`list/syncs.rs`). A sync is separate
+   operations: waits for work (partial flushes, idle, copy engine,
+   coherency, target blocks) and GCR cache operations, which wait for
+   nothing. The title's `0xc280`/`0xc380`/`0xc3c0` are cache operations
+   only, put after its partial flushes. Each was a full wait on the host;
+   now nothing (`VICTORY_SYNC_CACHE_ONLY`, on). A second null UAV barrier
+   back to back costs ~0.45 us on the RX 9070 XT, and `JOIN_BARRIERS`
+   already joins most of them: ~0.1 ms a frame, less CPU on the translators.
+   The barrier line counts them.
+2. **Argument clamp batches and the prefetch parser** (`VICTORY_BATCH_PFP=1`,
+   off). Indirect arguments are read by the prefetch parser, which runs ahead
+   of the micro-engine; only waits that hold it make shader-written arguments
+   readable (`WaitX`'s remarks, the barriers' sync table: only
+   `EXECUTE_INDIRECT` blocks the parser; `PFP_SYNC_ME` and the parser engine
+   controls in syncs). With `VICTORY_INDIRECT_BATCH=2` the batch now ends
+   only at those, not at every wait between compute passes. Saving: the
+   clamp passes and full waits not made; up to some of the ~100 a frame
+   card-time.md counts after the title's waits (~9 us each). Not measurable
+   in a replay (the capture's batches are already made). Risk: a title
+   barrier without the parser before an indirect command that reads what
+   was just written; it would read the batch's clamped (older, bounded)
+   records: objects late by a frame or missing.
+3. **Partial flushes as waits for their own stages** (an enhanced global
+   barrier, compute before, everything after), so the title's draws run past
+   its compute partial flushes as on the console. Measured on the card (200
+   dependent compute passes): the same 4.7 us as the full wait with shader
+   accesses after, 1.1 us more each with the copy and indirect accesses the
+   host's copies need. Not done.
+4. **Frame pipeline depth.** `SetFrameIntervalX`'s period (1 to 4) is how
+   far the CPU may run ahead of the display. The host keeps one present in
+   its line (`VICTORY_SUBMIT_FRAMES=1`); the title's thread waited 5 ms a
+   frame at presents in the last logs, while the submitting thread worked 31
+   of 33 ms: more depth would add latency, not frames, until that thread is
+   lighter. Not changed.
+5. **Queue waits and signals with flush flags** (`SignalX`, `Signal2X`,
+   `WaitX`): the host adds no wait of its own for them; nothing to take
+   away. **Page-mapping copies** run at once (no idle), so `NO_HAZARD` saves
+   nothing either.
+6. **Shaders.** The console compiler's options (`aco_compile_options`) say
+   nothing about float modes; the legacy products stay a question of data
+   (`VICTORY_LEGACY_MUL=data`, card-time.md). Wave sizes measured nothing
+   before (findings.md). Descriptor sizes and layouts were matched by the
+   first two passes.
+
 ## What to test
 
+- **Pipeline syncs** (`VICTORY_SYNC_CACHE_ONLY`, on). The barrier line now
+  says "pipeline syncs per frame: N, of them M cache operations only, left
+  out". Look for flicker or stale data in compute-driven effects (culling,
+  lighting, particles) that `VICTORY_SYNC_CACHE_ONLY=0` does not show;
+  `VICTORY_AB=<s>,VICTORY_SYNC_CACHE_ONLY` swaps it while playing.
+- **Clamp batches** (`VICTORY_BATCH_PFP=1`, with `-Fast`). The same line
+  counts the waits the batch was kept open across. Compare GPU busy and,
+  in a diagnostics build, the clamp passes ("indirect commands bounded" on
+  the line of waits for shader writes, 195 a frame in the last logs) with
+  and without; look for objects that pop in a frame late or vanish.
 - **GPU timing and dynamic resolution.** With 32-bit timestamp writes now
   real (fix 1), watch whether the title's resolution or quality scaling
   behaves differently from before (sharper or blurrier over time, or
