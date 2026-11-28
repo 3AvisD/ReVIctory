@@ -137,7 +137,19 @@ apply would overwrite it.
 ## 4. Other things looked at
 
 - **Cheats**: `+0x3011b60` shows the `CHEAT<n>` / `CHEAT<n>_<m>` feed text when a cheat is
-  activated, so a cheat system exists (entered through gameplay/script); no graphics effect.
+  activated, so a cheat system exists; no graphics effect. Third pass: it is a code-side table
+  the release build cannot reach. The d-pad/button task `+0x1bae8b0` feeds `+0x3013500`, which
+  hashes the last typed characters and compares them with 0 (the code list is empty); a match
+  would show a text, set the save's "cheat used" byte `+0x7f028b3` (saved with the clock and
+  weather block, `+0x2880cb0`/`+0x2880d50`) and queue the dispatcher `+0x30135f0` on the
+  game's task queue 4 (`+0x2e5b80(4, closure)`), which jumps through the table at `+0x63b6d10`:
+  2 heal + repair (`+0x30119e0`), 3 wanted +1 (`+0x2367300`), 4 wanted -1 (`+0x2367cb0`), 6 next
+  weather (`+0x23720a0`), 7-15 vehicles by model hash (`+0x3011d30`); 16-18 toggle bytes nothing
+  reads. The `CHEAT<n>` texts are in no text database (data, common, script archives). The
+  overlay's Cheats tab (`VICTORY_CHEATS`, `victory_hle::title_cheats`) calls the functions inside
+  these cheats the same way (queue 4, from a title thread that has the game's queues); its
+  module comment lists each function, and the Ghidra bookmarks are in category `cheats`. Cash
+  is an inventory item (`joaat("CASH")` in the transaction code `+0x18d6930`); no money cheat.
 - **Settings categories**: `+0x3248bb0` maps a settings item's hashes to a category name
   (`+0x324a170`, `+0x324a230`, `+0x324a400`, `+0x324a580`; six item hashes map to "Graphics":
   0x8e5e1907, 0x9a6f7660, 0x66dc3753, 0xea88dc46, 0x274c585e, 0x299f3ebe, plus 0x9a4ecdb1;
