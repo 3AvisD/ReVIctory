@@ -3675,7 +3675,7 @@ impl HostHeap {
                     at = 0;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let kept = with_own_twin(views.slot(at + 1), || make_twinned(&view, views.slot(at), Some(views.slot(at + 1))))?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -4815,6 +4815,40 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+thread_local! {
+    /// A twin slot of a heap the card does not see that this thread alone
+    /// writes, besides its staged one ([`with_own_twin`]): 0 for none.
+    static OWN_TWIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `make` with `twin` counted as this thread's own twin slot
+/// ([`own_twin`]): the slots of a list's views ([`ListViews`]) and of a
+/// thread's mirror cache ([`MirrorCache`]), heaps the card does not see,
+/// whose descriptors are copied whole into the heaps it sees.
+fn with_own_twin<R>(twin: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce() -> R) -> R {
+    let was = OWN_TWIN.with(|own| own.replace(twin.ptr));
+    let made = make();
+    OWN_TWIN.with(|own| own.set(was));
+    made
+}
+
+/// Whether the twin at `twin` may be moved ([`move_raw`]): this thread's
+/// staged slot, or a slot of its own of a heap the card does not see
+/// ([`with_own_twin`]; `VICTORY_MOVE_CACHED_TWINS`, on; `0`: the staged slot
+/// only, as before).
+///
+/// Twins made in a list's views or a thread's mirror cache were left null
+/// when their view did not begin on 16 bytes, and shaders read zeros through
+/// them: about 200 such twins a frame in play-20261127-225017. A title ring
+/// of 28-byte records in halves 280,028 bytes apart (12 past 16) begins on
+/// 16 bytes in one frame and 4 past it in the next, so what a shader reads
+/// through such a twin was there one frame and zeros the next (capture-1:
+/// the car's per-instance override records, slot [8]+70, frame A).
+fn own_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
+        || (crate::toggled!("VICTORY_MOVE_CACHED_TWINS") && twin.ptr != 0 && OWN_TWIN.with(|own| own.get()) == twin.ptr)
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -4981,7 +5015,7 @@ fn buffer_srv_on(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(own_twin(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5120,7 +5154,7 @@ fn buffer_uav_on(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(own_twin(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6346,6 +6380,21 @@ mod tests {
             assert!(a.two_apart >= 2);
             assert_eq!((b.times, b.why[Unshown::Away as usize]), (3, 3));
         }
+    }
+
+    /// A cache's twin slot counts as the thread's own (movable) only while
+    /// it is being made, and on that thread only.
+    #[test]
+    fn a_cached_twin_is_movable_while_made_on_its_thread() {
+        let twin = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x5eed_0040 };
+        let other = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x5eed_0080 };
+        assert!(!own_twin(twin));
+        with_own_twin(twin, || {
+            assert!(own_twin(twin));
+            assert!(!own_twin(other));
+            assert!(!std::thread::spawn(move || own_twin(twin)).join().unwrap());
+        });
+        assert!(!own_twin(twin));
     }
 
     /// The flap watch counts texture views only: not the title's null view
@@ -8385,7 +8434,7 @@ fn made_view_with(
             }
         }
         let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
-        let Some(kept) = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1))) else {
+        let Some(kept) = with_own_twin(cache.slot(place + 1), || make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))) else {
             return false;
         };
         let twinned = twinned(view);
