@@ -44,12 +44,10 @@
 #               out, 2026-11-27), and the title's texture level pump retiring finished batches
 #               before it issues more (VICTORY_TITLE_PUMP_RETIRE=1: a job list that touches pages
 #               of the last batch no longer waits a second frame for the title to look at it; the
-#               log's "title streaming" line every 5 s says how often the first list was held),
-#               and less of our own card time between the title's work (docs/card-time.md, "What
-#               was changed"): argument clamps in wider batches of one group each
-#               (VICTORY_INDIRECT_BATCH_WIDE=1, VICTORY_CLAMP_SCAN=1) and the parts of a submission
-#               prepared together sent in one call with a full wait between them
-#               (VICTORY_JOIN_SEND=1; the log's "parts of submissions sent in the call" line).
+#               log's "title streaming" line every 5 s says how often the first list was held).
+#               (The wide clamp batches and joined sends of docs/card-time.md are not in -Fast: they
+#               came with the builds that streamed slowly; -More @{VICTORY_INDIRECT_BATCH_WIDE='1';
+#               VICTORY_CLAMP_SCAN='1'; VICTORY_JOIN_SEND='1'} to try them.)
 #               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
 #               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
 # -Cbv          -Fast and port 5 as well (constant buffers read in place, and the tables that hold
@@ -172,7 +170,6 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
-    $settings.VICTORY_INDIRECT_BATCH_WIDE = '1'; $settings.VICTORY_CLAMP_SCAN = '1'; $settings.VICTORY_JOIN_SEND = '1'
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
