@@ -1517,14 +1517,16 @@ impl Player {
                     (i - first < *n).then_some(*s)
                 };
                 let mut current: HashMap<u32, Slot> = HashMap::new();
+                let watched: Option<u32> = std::env::var("VICTORY_REPLAY_TWIN_SLOT").ok().and_then(|v| v.parse().ok());
                 let mut moved = 0u64;
                 if !sampler && h.count > raw {
                     for (first, n, s) in h.runs.iter().filter(|r| r.0 >= raw) {
                         for i in *first..first + n {
-                            if let Some(main) = run_slot(i - raw)
-                                && self.move_twin(&main, s, at(i))
-                            {
-                                moved += 1;
+                            let main = run_slot(i - raw);
+                            let done = main.is_some_and(|main| self.move_twin(&main, s, at(i)));
+                            moved += u64::from(done);
+                            if watched == Some(i) {
+                                tracing::info!(i, done, main = ?main.map(|m| buffer_bytes(&m)), twin = ?buffer_bytes(s), "twin slot (runs)");
                             }
                         }
                     }
@@ -1542,10 +1544,10 @@ impl Player {
                     for (_, i, s) in &mine {
                         if !sampler && *i >= raw && *i < h.count {
                             let main = current.get(&(i - raw)).copied().or_else(|| run_slot(i - raw));
-                            if let Some(main) = main
-                                && self.move_twin(&main, s, at(*i))
-                            {
-                                moved += 1;
+                            let done = main.is_some_and(|main| self.move_twin(&main, s, at(*i)));
+                            moved += u64::from(done);
+                            if watched == Some(*i) {
+                                tracing::info!(i, done, main = ?main.map(|m| buffer_bytes(&m)), twin = ?buffer_bytes(s), "twin slot (a version)");
                             }
                         }
                     }
