@@ -641,8 +641,42 @@ macro_rules! once {
     }};
 }
 
-/// FFX's present thread asks for a generated frame: the title's reset goes
-/// with it, then the dispatch on the context the callback was given.
+/// Every call on a frame generation context, one at a time: the prepare pass
+/// (a title thread, recording its list), the generation (inside the swap
+/// chain's `Present`, on the presenting thread, through [`generate`]),
+/// configuring, making and letting go. The SDK says these are not safe to
+/// run at once, and they are not: its backend appends the context's GPU jobs
+/// to one array without a lock, and a prepare beside a generation left a job
+/// without its pipeline (an access violation in the DLL reading it,
+/// play-20261128-001034 and -001000, a few seconds after the first prepare).
+/// Taken after `STATE` where both are, never held across `Present` (the
+/// generation takes it there).
+static CALLS: Mutex<()> = Mutex::new(());
+
+fn serialized<R>(f: impl FnOnce() -> R) -> R {
+    thread_local! {
+        /// This thread holds [`CALLS`] (FFX calling back into us from inside
+        /// a call of ours goes on without waiting for itself).
+        static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if HOLDING.get() {
+        return f();
+    }
+    let _one = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDING.set(true);
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            HOLDING.set(false);
+        }
+    }
+    let _release = Release;
+    f()
+}
+
+/// FFX's present asks for a generated frame: the title's reset goes with it,
+/// then the dispatch on the context the callback was given, never beside
+/// another call on it ([`CALLS`]).
 unsafe extern "C" fn generate(
     params: *mut ffi::DispatchFrameGeneration,
     context: *mut c_void,
@@ -653,14 +687,17 @@ unsafe extern "C" fn generate(
     if params.is_null() || context.is_null() {
         return ffi::PARAMETER;
     }
-    // SAFETY: FFX passes its description; the context is a live Generator's
-    // handle slot (contexts are taken off the callback before they go).
-    unsafe {
-        if RESET.swap(false, Relaxed) {
-            (*params).reset = true;
+    serialized(|| {
+        // SAFETY: FFX passes its description; the context is a live
+        // Generator's handle slot (contexts are taken off the callback
+        // before they go).
+        unsafe {
+            if RESET.swap(false, Relaxed) {
+                (*params).reset = true;
+            }
+            (api.dispatch)(context.cast(), &raw mut (*params).header)
         }
-        (api.dispatch)(context.cast(), &raw mut (*params).header)
-    }
+    })
 }
 
 /// What the upscaler bridge has for a prepare pass: the textures as it gave
@@ -763,7 +800,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         let mut v1 = v1;
         // SAFETY: a prepare description on a live context, recording on the
         // title's open host list; the textures are held by that list.
-        let code = unsafe { (api.dispatch)(generator.slot(), &mut v1.header) };
+        let code = serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v1.header) });
         if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
             tracing::warn!(
                 code,
@@ -802,7 +839,7 @@ fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare) -> u32
         forward: [0.0, 0.0, 1.0],
     };
     // SAFETY: as for the first form.
-    unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) }
+    serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) })
 }
 
 fn create_generator(api: &Api, key: Key) -> Result<Generator, u32> {
@@ -840,7 +877,7 @@ fn create_generator(api: &Api, key: Key) -> Result<Generator, u32> {
         }
         let mut handle = Box::new(null_mut::<c_void>());
         // SAFETY: a creation chain of live descriptions, read during the call.
-        let code = unsafe { (api.create)(&mut *handle, &mut create.header, null()) };
+        let code = serialized(|| unsafe { (api.create)(&mut *handle, &mut create.header, null()) });
         if code != ffi::OK {
             return Err(code);
         }
@@ -881,7 +918,7 @@ fn quiet(api: &Api, swap_chain: usize, generator: &mut Generator) {
     );
     c.generate = None;
     // SAFETY: a configuration of a live context.
-    let _ = unsafe { (api.configure)(generator.slot(), &mut c.header) };
+    let _ = serialized(|| unsafe { (api.configure)(generator.slot(), &mut c.header) });
 }
 
 fn configuration(
@@ -1240,7 +1277,7 @@ impl Swap {
             for (mut g, _) in gone {
                 // SAFETY: a context of ours that nothing records with or
                 // calls back into any more.
-                let code = unsafe { (api.destroy)(g.slot(), null()) };
+                let code = serialized(|| unsafe { (api.destroy)(g.slot(), null()) });
                 tracing::info!(
                     code,
                     "FidelityFX: a frame generation context made for another size was let go"
@@ -1274,7 +1311,7 @@ impl Swap {
         let mut c = configuration(display.swap_chain, context, on, frame, rect);
         // SAFETY: a configuration of a live context; the callback's context
         // is its handle slot, which lives as long as it.
-        let code = unsafe { (api.configure)(g.slot(), &mut c.header) };
+        let code = serialized(|| unsafe { (api.configure)(g.slot(), &mut c.header) });
         if code != ffi::OK {
             once!(
                 warn,
@@ -1412,6 +1449,35 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), Some(17));
         assert_eq!(surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(4));
         assert_eq!(surface_format(DXGI_FORMAT_R32_FLOAT), None);
+    }
+
+    /// Calls on a context never overlap across threads (the prepare beside
+    /// the generation crashed in the DLL), and one made from inside another
+    /// on the same thread does not wait for itself.
+    #[test]
+    fn calls_on_a_context_take_turns() {
+        use std::sync::atomic::AtomicU32;
+        static INSIDE: AtomicU32 = AtomicU32::new(0);
+        static MOST: AtomicU32 = AtomicU32::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..200 {
+                        serialized(|| {
+                            let now = INSIDE.fetch_add(1, Relaxed) + 1;
+                            MOST.fetch_max(now, Relaxed);
+                            // FFX calling back from inside: no deadlock.
+                            serialized(std::hint::spin_loop);
+                            INSIDE.fetch_sub(1, Relaxed);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(MOST.load(Relaxed), 1);
     }
 
     #[test]
