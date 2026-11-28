@@ -181,7 +181,7 @@ Logs go to `victory-logs\` next to the game.
 ## The in-game overlay
 
 **`F3`** shows the HUD: frame rate, frame time (with the p90 and the longest), GPU busy,
-the submit thread's time, graphics memory (amber 3 points above the target, so above 88%
+the submit thread's time, graphics memory (amber 3 points above the target, so above 93%
 by default), late command lists and, while there are any, pipelines being compiled.
 
 **`F1`** opens the menu; `F1` or `Esc` closes it. While it is open the game gets no input
@@ -287,8 +287,8 @@ Two streaming implementations are built in, chosen once at start
 The layer keeps a GPU copy of what the title streams in, so the card can fill up. The
 policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 
-1. **Target 85%** of the budget Windows reports, and react when that budget changes.
-2. **Fewer detail levels** for new textures above 85%. Full detail returns once there
+1. **Target 90%** of the budget Windows reports, and react when that budget changes.
+2. **Fewer detail levels** for new textures above 90%. Full detail returns once there
    is room again.
 3. **Small textures are still made** when the card is full, in the gaps of existing
    texture blocks.

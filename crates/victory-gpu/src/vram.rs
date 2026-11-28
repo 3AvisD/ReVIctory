@@ -49,20 +49,22 @@ pub(crate) fn on() -> bool {
 }
 
 /// The share of the budget, in percent, the policy keeps what is in use
-/// under (`VICTORY_VRAM_TARGET_PERCENT`, 85; 60 to 98). The system's own
+/// under (`VICTORY_VRAM_TARGET_PERCENT`, 90 by the owner's choice of
+/// 2026-11-28, 85 before; 60 to 98). The system's own
 /// count moves by some 100 MB between two looks a second apart, and the
 /// budget itself by hundreds of MB as other programs take memory: at 90 the
 /// card rode at 93-99 % of the budget in the soft-pages sessions of
 /// 2026-11-28 (play-20261127-233336, play-20261128-010052), and past it the
 /// system moves memory to the PC's. At 85 the room new textures stop at
-/// (`resource::room`, 90) is five points above the line the sweep drains to.
+/// (`resource::room`, 90) is five points above the line the sweep drains to;
+/// at 90 the two are the same.
 pub(crate) fn target_percent() -> u64 {
     static PERCENT: OnceLock<u64> = OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_VRAM_TARGET_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(85, |p| p.clamp(60, 98))
+            .map_or(90, |p| p.clamp(60, 98))
     })
 }
 
