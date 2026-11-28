@@ -1545,6 +1545,11 @@ pub(crate) struct HostList {
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// What its watched draws read (`VICTORY_WATCH_DRAW`): kept in the list,
+    /// which a submission takes by value (`crate::list::Detached`), so its
+    /// address is no name for it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) watched: crate::watchdraw::Noted,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -4592,6 +4597,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                watched: crate::watchdraw::Noted::default(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),

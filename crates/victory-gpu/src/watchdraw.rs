@@ -90,9 +90,13 @@ impl Read {
     }
 }
 
-/// Reads noted, by the list (its address) whose draws noted them: the frame
-/// the list was recorded in, the reads.
-static NOTED: Mutex<Option<HashMap<usize, (u64, Vec<Read>)>>> = Mutex::new(None);
+/// What the watched draws of a list read, kept in the list (`HostList`):
+/// the frame the list was recorded in, the reads. (Kept by the list's
+/// address at first, they were never found: a submission takes the list by
+/// value, `crate::list::Detached`, and the address it is submitted from is
+/// another. play-20261127-200349: draws recorded, nothing looked at.)
+#[derive(Default)]
+pub(crate) struct Noted(Mutex<(u64, Vec<Read>)>);
 
 /// Since the summary: watched draws recorded, per parity.
 static DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -113,26 +117,39 @@ pub(crate) fn bound(list: &HostList, reads: Vec<Read>, what: &str) {
             "watched draw (VICTORY_WATCH_DRAW): the first watched draw was recorded"
         );
     }
-    note(std::ptr::from_ref(list) as usize, frame, reads);
+    list.watched.note(frame, reads);
     // (Here too: a summary saying draws were recorded and nothing looked at
     // is one whose submissions went another way.)
     summary();
 }
 
-/// [`bound`] of the list `key` in `frame`.
-fn note(key: usize, frame: u64, reads: Vec<Read>) {
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    let noted = noted.get_or_insert_with(HashMap::new);
-    // Lists reset unsent: what they noted is of no use.
-    if noted.len() > 256 {
-        noted.retain(|_, (f, _)| *f + 8 >= frame);
+impl Noted {
+    /// A watched draw recorded in `frame` reads `reads`.
+    fn note(&self, frame: u64, reads: Vec<Read>) {
+        let mut entry = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // A list reset unsent: what it noted is of no use.
+        if entry.0 + 8 < frame {
+            *entry = (frame, Vec::new());
+        }
+        if entry.1.is_empty() {
+            entry.0 = frame;
+        }
+        add(&mut entry.1, reads);
     }
-    let entry = noted.entry(key).or_insert_with(|| (frame, Vec::new()));
-    if entry.0 + 8 < frame {
-        *entry = (frame, Vec::new());
+
+    /// What was noted, each with the frame the list was recorded in; none
+    /// from here on.
+    fn take(&self) -> Vec<(u64, Read)> {
+        let mut entry = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (frame, reads) = std::mem::take(&mut *entry);
+        reads.into_iter().map(|r| (frame, r)).collect()
     }
+}
+
+/// `reads` added to `all`, each once.
+fn add(all: &mut Vec<Read>, reads: Vec<Read>) {
     for read in reads {
-        if entry.1.len() >= 4096 {
+        if all.len() >= 4096 {
             break;
         }
         let place = read.place();
@@ -143,8 +160,8 @@ fn note(key: usize, frame: u64, reads: Vec<Read>) {
                     (a, b) => a.kind() == b.kind(),
                 }
         };
-        if place.1 > 0 && !entry.1.iter().any(same) {
-            entry.1.push(read);
+        if place.1 > 0 && !all.iter().any(same) {
+            all.push(read);
         }
     }
 }
@@ -196,23 +213,11 @@ pub(crate) fn submitted(lists: &[&HostList]) {
     if texts().is_empty() {
         return;
     }
-    let keys: Vec<usize> = lists.iter().map(|l| std::ptr::from_ref(*l) as usize).collect();
-    let taken = take(&keys);
+    let taken: Vec<(u64, Read)> = lists.iter().flat_map(|l| l.watched.take()).collect();
     if !taken.is_empty() {
         look(taken);
     }
     summary();
-}
-
-/// What the lists `keys` noted, each with the frame it was recorded in.
-fn take(keys: &[usize]) -> Vec<(u64, Read)> {
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    noted.as_mut().map_or_else(Vec::new, |noted| {
-        keys.iter()
-            .filter_map(|k| noted.remove(k))
-            .flat_map(|(f, v)| v.into_iter().map(move |r| (f, r)))
-            .collect()
-    })
 }
 
 fn look(taken: Vec<(u64, Read)>) {
@@ -353,15 +358,31 @@ mod tests {
         let still = vec![7u8; 256];
         let (a, b) = (turns.as_ptr() as usize, still.as_ptr() as usize);
         let before = COUNTS.each_ref().map(|p| p[1].each_ref().map(|c| c.load(Relaxed)));
+        // A list's notes, in a list that its submission takes by value
+        // (as `crate::list::Detached` takes the host list): moved, they are
+        // found where the list is when it is submitted.
+        struct List {
+            _other: [u64; 4],
+            watched: Noted,
+        }
         for (frame, byte) in [(100u64, 1u8), (101, 2), (102, 1)] {
             turns.fill(byte);
+            let list = List { _other: [0; 4], watched: Noted::default() };
             // The same read twice in one list is noted once.
-            note(0x1000, frame, vec![Read::InPlace(a, 256), Read::InPlace(a, 256), Read::InPlace(b, 256)]);
-            let taken = take(&[0x1000]);
+            list.watched.note(frame, vec![Read::InPlace(a, 256), Read::InPlace(a, 256)]);
+            list.watched.note(frame, vec![Read::InPlace(b, 256)]);
+            let sent = Box::new(list);
+            let taken = sent.watched.take();
             assert_eq!(taken.len(), 2);
-            assert!(take(&[0x1000]).is_empty());
+            assert!(taken.iter().all(|(f, _)| *f == frame));
+            assert!(sent.watched.take().is_empty());
             look(taken);
         }
+        // Noted frames ago and never sent: let go at the next note.
+        let stale = Noted::default();
+        stale.note(10, vec![Read::InPlace(a, 256)]);
+        stale.note(30, vec![Read::InPlace(b, 256)]);
+        assert_eq!(stale.take().iter().map(|(f, r)| (*f, r.place())).collect::<Vec<_>>(), vec![(30, (b, 256))]);
         let after = COUNTS.each_ref().map(|p| p[1].each_ref().map(|c| c.load(Relaxed)));
         let d = |p: usize, k: usize| after[p][k] - before[p][k];
         // Looked at: two places in frames 100 and 102 (even), two in 101.
