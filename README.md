@@ -44,7 +44,7 @@ output), diag build, default launcher settings.
 
 **Working well:** streaming without freezes, TV and phone audio, car lamps, lit
 interiors and outdoor lighting without ray tracing (a stand-in for the title's
-traced indirect light), no popping objects, startup straight into the game.
+traced indirect light), no popping objects, the intro movie playing as it should.
 
 **Known issues:**
 
@@ -56,6 +56,8 @@ traced indirect light), no popping objects, startup straight into the game.
   (raise the lighting stand-in with `F7` or in the menu).
 - The first run of a new build stutters until the driver has made its pipelines
   (see [Quick start](#quick-start), step 4).
+- Mouths don't move with speech in cutscenes and conversations (blinks, brows and
+  bodies do); being investigated.
 
 ## Requirements
 
@@ -69,53 +71,63 @@ traced indirect light), no popping objects, startup straight into the game.
 
 ## Quick start
 
-1. **Get the code and set your paths.**
+1. **Get the code.**
 
    ```powershell
-   git clone https://github.com/Belobug/VIctory-Belobug-AMD
-   cd VIctory-Belobug-AMD
+   git clone https://github.com/ReTerryDavis/ReVIctory
+   cd ReVIctory
    copy victory.example.toml victory.toml
    ```
 
-   Edit `victory.toml` and set `[paths].game_dir` (your game folder) and, if you like,
-   `cache_dir`. Keep both **outside** this folder.
+   Edit `victory.toml` and set `[paths].game_dir` to your game folder (the folder that
+   holds `game_scarlett_master.exe`); steps 3 and 4 read the game's shaders from there.
+   Everything the runtime writes goes to `%LOCALAPPDATA%\victory` unless you set
+   `cache_dir` or `data_dir` (keep them **outside** this folder). AMD's FidelityFX DLLs
+   for `-Fsr3` and `-FrameGen` come with the repository in `bin\fidelityfx-2.4.0`
+   ([FSR](#amd-fsr-upscaling-and-frame-generation)).
 
-2. **Build** (about a minute after the first time):
+2. **Build** (several minutes the first time, about a minute after):
 
    ```powershell
    cargo build --locked --profile diag -p victory --features diagnostics
    ```
 
    The `diag` build logs in detail and is what all measurements are made with. A
-   `release` build (`cargo build --locked --release -p victory`) is about 1 fps faster
-   and logs far less.
+   `release` build (`cargo build --locked --release -p victory`) is slightly faster
+   and logs far less; play it with `-Build release`.
 
 3. **Translate the shaders** (minutes; can be stopped and resumed):
 
    ```powershell
-   scripts\play.ps1 -Shaders
+   .\scripts\play.ps1 -Shaders
    ```
 
 4. **Make the pipelines ahead** (can be stopped and resumed). `-Warm` does the ones
-   earlier runs used. `-WarmAll` does every one ever recorded, which takes about an
+   earlier runs used; `-WarmAll` does every one ever recorded, which takes about an
    hour the first time.
 
    ```powershell
-   scripts\play.ps1 -WarmAll
+   .\scripts\play.ps1 -WarmAll
    ```
 
 5. **Play:**
 
    ```powershell
-   scripts\play.ps1 -Log -Exe C:\Games\GTA6\game_scarlett_master.exe
+   .\scripts\play.ps1 -Exe "C:\Games\GTA6\game_scarlett_master.exe" -Log
    ```
 
    Use your own executable's path. The first line printed names the `victory.exe` it
    runs. Run it from a normal window, not as administrator: the driver then keeps its
-   shader cache in the usual place.
+   shader cache in the usual place. Defaults: capped at 30 fps, the intro plays
+   (`-More @{ VICTORY_SKIP_BINK = '1' }` skips it), the game's own upscaler.
 
 Re-run step 3 only when the shader translator changes (the release notes or a commit
 will say so). Re-run step 4 after a new build or a new GPU driver.
+
+**Before playing,** close what holds the graphics card or a lot of memory (browsers
+with many tabs, Discord or its hardware acceleration, AMD Chat, screen recorders):
+Windows gives the game less video memory while they run. Each copy of the game commits
+about 30 GB of memory, so make sure no earlier copy of `victory.exe` is still running.
 
 ## Launcher options
 
@@ -125,7 +137,7 @@ will say so). Re-run step 4 after a new build or a new GPU driver.
 | Option | What it does |
 |---|---|
 | `-Exe <path>` | The game's executable (needed to play) |
-| `-Log` | Writes the log to `%LOCALAPPDATA%\victory-belobug\logs\play-<time>….log` |
+| `-Log` | Writes the log to `%LOCALAPPDATA%\revictory\logs\play-<time>….log` |
 | `-Safe` | Without the newer, faster ways: the first thing to try when something is wrong |
 | `-NoSoftPages` | The 2026-11-27 11:55 streaming path instead of the software page table ([Streaming](#streaming)) |
 | `-NoFast`, `-NoStream` | Leave out the renderer switches or the raised streaming limits |
@@ -196,46 +208,55 @@ back to the game's own upscaler.
 
 ## AMD FSR upscaling and frame generation
 
-The game's own upscaler is used by default. To use AMD's PC FidelityFX instead:
+The game's own upscaler is used by default. AMD's PC FidelityFX can replace it, and
+can also make a frame between each two of the game's (frame generation).
 
-1. Download the [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
-   and copy these files from `Kits/FidelityFX/signedbin` into one folder:
-   - `amd_fidelityfx_loader_dx12.dll`
-   - `amd_fidelityfx_upscaler_dx12.dll`
-   - `amd_fidelityfx_framegeneration_dx12.dll` (only for frame generation)
+**The DLLs** come with the repository in `bin\fidelityfx-2.4.0`, from AMD's
+[FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+(`Kits/FidelityFX/signedbin`, MIT licence):
 
-2. Name that folder in `victory.toml`, for example
-   `fidelityfx_dir = 'C:\victory-data\fidelityfx-2.4.0'`, or set `VICTORY_FIDELITYFX_DIR`.
-3. Launch with a profile:
+- `amd_fidelityfx_loader_dx12.dll`
+- `amd_fidelityfx_upscaler_dx12.dll`
+- `amd_fidelityfx_framegeneration_dx12.dll` (frame generation)
 
-   ```powershell
-   scripts\play.ps1 -Log -Exe <exe> -Fsr3 quality
-   scripts\play.ps1 -Log -Exe <exe> -Fsr3 quality -FrameGen
-   ```
+`play.ps1` uses that folder by itself. To use other copies, name their folder with
+`VICTORY_FIDELITYFX_DIR` or `fidelityfx_dir` in `victory.toml` (either one wins over
+`bin`). The portable launcher sets the folder in `victory-settings.cmd`.
 
-**Profiles:**
+**Launch with a profile:**
 
-| Profile | Input | Output |
+```powershell
+.\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality
+.\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality -FrameGen
+```
+
+| Profile | The game renders | Output |
 |---|---|---|
 | `quality` | 2560×1440 | 3840×2160 |
 | `balanced` | 2258×1270 | 3840×2160 |
 | `performance` | 1920×1080 | 3840×2160 |
 
 **Version:** `-Fsr3` uses the newest FSR 3.1 the DLL offers, even on a card with FSR 4.
-`-Fsr4K <profile> -FsrVersion 4` uses FSR 4.1.2 where available.
+`-Fsr4K <profile> -FsrVersion 4` uses FSR 4.1.2 where AMD's SDK offers it for the card,
+FSR 3.1 otherwise. The log names the version it picked ("selected PC upscaler").
+
+**From the menu:** `F1` → Game settings → **Upscaling and frame generation** turns frame
+generation on and off live and picks an FSR profile for the next start. A profile
+picked there applies to **every** later run, also without `-Fsr3`; delete the `fsr_`
+lines in `%LOCALAPPDATA%\victory\overlay.txt` to go back to the game's own upscaler.
 
 **Graphics memory:** the 4K output costs about **2 GB** more. On a 16 GB card, watch the
-overlay's memory line.
+overlay's memory line; Windows' budget shrinks while other programs hold the card.
 
 **Frame generation:**
 
-- It needs the frame-generation DLL. Without it, the log names the file and the run
-  only upscales.
+- Needs `-Fsr3` or `-Fsr4K` (it takes the PC upscaler's depth and motion vectors) and the
+  frame-generation DLL; without the DLL the log names the file and the run only upscales.
 - The game's HUD is kept out of interpolation (`VICTORY_FRAMEGEN_HUDLESS`, on), so text
   and the minimap don't smear.
 - It adds about one frame of latency.
 - For even pacing, cap the game at half the display's refresh, e.g.
-  `-More @{ VICTORY_FRAME_INTERVAL_MS = '16.667' }` on 120 Hz.
+  `-More @{ VICTORY_FRAME_INTERVAL_MS = '16.667' }` on 120 Hz (the default cap is 30).
 - The overlay shows presented frames and, below them, the game's real frames.
 
 ## Streaming
@@ -291,11 +312,11 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 
 | What | Where |
 |---|---|
-| Run logs (`-Log`) | `%LOCALAPPDATA%\victory-belobug\logs\play-*.log` |
+| Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
 | The runtime's crash records | `%LOCALAPPDATA%\victory\data\<title id>\crashes.log` |
 | The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\victory\data\<title id>\dumps\` |
 | Menu settings | `%LOCALAPPDATA%\victory\overlay.txt` |
-| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\victory-belobug\cache`) |
+| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\victory\cache`) |
 
 **Something is wrong:**
 

@@ -93,7 +93,7 @@
 #               log's "blocks of textures under half full" line every 5 s says how much of those
 #               blocks nothing holds and how much was emptied; "video memory by what made it" says
 #               where the rest of the card's memory goes.
-# -Log        also write the log to %LOCALAPPDATA%\victory-belobug\logs\play-<time>.log
+# -Log        also write the log to %LOCALAPPDATA%\revictory\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
 # -StreamLog    also write the streaming log (every DirectStorage request with its times, and each
 #               second what the title's page-mapping calls cost) to the same folder, stream-<time>.log
@@ -212,11 +212,11 @@ if ($SoftPages) { $settings.VICTORY_SOFT_PAGES = '1' }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'
-    $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "victory-belobug\logs\$name"
+    $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "revictory\logs\$name"
     Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
 }
 if ($StreamLog) {
-    $dir = Join-Path $env:LOCALAPPDATA 'victory-belobug\logs'
+    $dir = Join-Path $env:LOCALAPPDATA 'revictory\logs'
     New-Item -ItemType Directory -Force $dir | Out-Null
     $settings.VICTORY_DSTORAGE_LOG = Join-Path $dir ('stream-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
     Write-Host "Streaming log: $($settings.VICTORY_DSTORAGE_LOG)"
