@@ -1578,6 +1578,143 @@ mod tests {
         }
     }
 
+    /// Files read into the pool (the kernel writes it) beside askings about
+    /// the table's pages, which guard the pool's on their behalf, and about
+    /// the pool's own: no read meets a read-only page, and each is told to
+    /// who asks about the table's page after it.
+    #[test]
+    fn no_read_into_the_pool_meets_a_guard() {
+        use std::os::windows::fs::FileExt;
+        use std::sync::atomic::AtomicUsize;
+        let _one = crate::watch::one_test_at_a_time();
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        const PAGES: usize = 8;
+        const READERS: usize = 4;
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // SAFETY: a pagefile-backed section of our own, a view of all of it
+        // (the pool) and a reservation (the heap the table shows it at).
+        let (section, pool, heap) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (PAGES * PAGE) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let pool = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE).Value as usize;
+            let heap =
+                VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(pool != 0 && heap != 0);
+            (section, pool, heap)
+        };
+        crate::watch::title_memory_remapped(pool, PAGES * PAGE);
+        crate::inplace::title_memory_view(pool, PAGES * PAGE, section as usize, 0);
+        for k in 0..PAGES {
+            FAKE.lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(heap + k * PAGE, vec![0; PAGE]);
+        }
+        crate::watch::title_memory_unmapping(heap, PAGES * PAGE);
+        title_memory_soft(heap, PAGES * PAGE, true);
+        crate::watch::title_memory_remapped(heap, PAGES * PAGE);
+        crate::inplace::title_memory_view(heap, PAGES * PAGE, section as usize, 0);
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        let (met, reads, left) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(READERS));
+        let (met, reads, left) = (&met, &reads, &left);
+        struct Done<'a>(&'a AtomicUsize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let rng = |seed: u64| {
+            let mut seed = seed * 7919 + 1;
+            move |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            }
+        };
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                crate::watch::PORT_GUARD_IN_TEST.set(true);
+                while left.load(Ordering::SeqCst) != 0 {
+                    look_again();
+                    std::thread::yield_now();
+                }
+            });
+            for t in 0..4usize {
+                let mut next = rng(100 + t as u64);
+                s.spawn(move || {
+                    crate::watch::PORT_GUARD_IN_TEST.set(true);
+                    while left.load(Ordering::SeqCst) != 0 {
+                        let at = if t == 0 { pool } else { heap };
+                        let from = next(PAGES);
+                        let to = from + 1 + next(PAGES - from);
+                        assert!(crate::watch::writes(at + from * PAGE, at + to * PAGE, true).is_some());
+                        if t == 3 {
+                            // SAFETY: the pool's, this thread's own word; a
+                            // guard there is opened by the fault.
+                            unsafe { ((pool + from * PAGE) as *mut u64).write_volatile(1) };
+                        }
+                    }
+                });
+            }
+            for t in 0..READERS {
+                let mut next = rng(t as u64);
+                s.spawn(move || {
+                    let _done = Done(left);
+                    crate::watch::PORT_GUARD_IN_TEST.set(true);
+                    let mut file = tempfile::tempfile().unwrap();
+                    std::io::Write::write_all(&mut file, &[7; 64]).unwrap();
+                    let mut last = [0u64; PAGES];
+                    for _ in 0..3000 {
+                        let page = next(PAGES);
+                        let into = pool + page * PAGE + 4096 * (t + 1);
+                        {
+                            let _writing = crate::watch::kernel_writing(into, 64);
+                            reads.fetch_add(1, Ordering::SeqCst);
+                            // SAFETY: the pool's, this thread's alone.
+                            let out = unsafe { std::slice::from_raw_parts_mut(into as *mut u8, 64) };
+                            if file.seek_read(out, 0).is_err() {
+                                met.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            }
+                        }
+                        let (now, written) =
+                            crate::watch::writes(heap + page * PAGE, heap + (page + 1) * PAGE, true).expect("the table's");
+                        let number = written.iter().find(|w| w.0 == heap / PAGE + page).map_or(0, |w| w.1);
+                        assert!(number > last[page], "page {page}: {number} is not after {}", last[page]);
+                        last[page] = now;
+                    }
+                });
+            }
+        });
+        crate::watch::title_memory_unmapping(heap, PAGES * PAGE);
+        title_memory_soft(heap, PAGES * PAGE, false);
+        crate::watch::title_memory_unmapping(pool, PAGES * PAGE);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool as *mut _,
+            });
+            CloseHandle(section);
+            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+        }
+        println!("reads into the pool that met a guard: {met:?} of {reads:?}");
+        assert_eq!(met.load(Ordering::SeqCst), 0, "of {reads:?} reads met a guard");
+    }
+
     /// A page is noted quiet ([`QUIET`]) while every other view of its
     /// physical page is guarded, and not a moment longer: views of the same
     /// physical pages mapped (registered with the census, guarded for the
