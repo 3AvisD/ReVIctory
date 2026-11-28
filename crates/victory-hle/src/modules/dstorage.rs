@@ -182,16 +182,21 @@ extern "system" fn create_status_array(
     put(out, array)
 }
 
-/// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// The queue's description (`dstorage_xs.h`, `DSTORAGE_QUEUE_DESC1`, which
+/// queue creation 0x50 takes): source type, capacity, priority, name, then
+/// the queue options, whose bit 0 turns auto-submission off. The title sets
+/// it: its queues run only what it submits ([`half_submits`]).
 #[repr(C)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    options: u64,
 }
+
+/// `DSTORAGE_QUEUE_OPTIONS` bit 0.
+const AUTO_SUBMIT_DISABLED: u64 = 1;
 
 extern "system" fn create_queue(
     _: Factory,
@@ -209,7 +214,7 @@ extern "system" fn create_queue(
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.options,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -219,7 +224,8 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -599,6 +605,9 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Whether the queue may submit itself once half full (its options
+    /// allow it, [`AUTO_SUBMIT_DISABLED`]); only with [`half_submits`].
+    auto_submit: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -1093,6 +1102,7 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            auto_submit: true,
         }
     }
 
@@ -1514,7 +1524,10 @@ pub(super) fn aliases_done_now() {
 /// submit). So 2,079 requests, three or four times a load, ran on lists of
 /// page 0, or, worse, of the pages the addresses had shown before: their
 /// data went into whatever those pages belonged to by then, and the pages it
-/// was for stayed as they were.
+/// was for stayed as they were. The title's queues also disable
+/// auto-submission in their options (`DSTORAGE_QUEUE_OPTIONS`), so even with
+/// the switch on, those queues wait for the submit as on the console; only
+/// queues that leave it enabled submit themselves at half.
 fn half_submits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
@@ -1557,7 +1570,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    if half_submits() && lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
     }
@@ -2068,7 +2081,7 @@ mod tests {
             capacity: 0x80,
             priority: 0,
             name: c"test".as_ptr(),
-            unknown: 1,
+            options: AUTO_SUBMIT_DISABLED,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2147,7 +2160,30 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source), 0x20);
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
-        assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+        assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+    }
+
+    /// A queue whose options disable auto-submission never submits itself
+    /// at half; one that leaves it on may (with `VICTORY_DSTORAGE_HALF=1`).
+    #[test]
+    fn queue_options_say_whether_it_submits_itself() {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        for (options, auto) in [(AUTO_SUBMIT_DISABLED, false), (0, true)] {
+            let desc = QueueDesc {
+                source_type: 0,
+                capacity: 0x80,
+                priority: 0,
+                name: c"options".as_ptr(),
+                options,
+            };
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+            // SAFETY: a queue we just created.
+            let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+            let lanes = scheduler().expect("scheduler").lock();
+            assert_eq!(lanes.lanes[&id].auto_submit, auto, "options {options}");
+        }
     }
 
     fn compress_zlib(plain: &[u8]) -> Vec<u8> {
@@ -2292,7 +2328,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"small".as_ptr(),
-            unknown: 1,
+            options: AUTO_SUBMIT_DISABLED,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
