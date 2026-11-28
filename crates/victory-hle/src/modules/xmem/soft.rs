@@ -100,8 +100,9 @@ thread_local! {
 /// 8 pages handed back to ordinary mapping (the title mapped them itself),
 /// 9 pages mapped before a kernel write into them, 10 faults on pages the
 /// table showed and could not map, 11 faults of the title's own code (its
-/// image).
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// image), 12 reads through the table answered with zeros because the page
+/// was never committed anywhere, 13 reads through it that found only zeros.
+static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
@@ -593,6 +594,7 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             != 0;
     if !write && !committed {
         // Never written anywhere: zeros.
+        count(12, 1);
         // SAFETY: the caller's `len` writable bytes.
         unsafe { host.write_bytes(0, len) };
         return true;
@@ -615,6 +617,11 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             None => return false,
         },
     }
+    // (For the line: what our GPU side reads there is all zeros.)
+    // SAFETY: the caller's `len` bytes, filled just now.
+    if !write && unsafe { std::slice::from_raw_parts(host.cast_const(), len) }.iter().all(|&b| b == 0) {
+        count(13, 1);
+    }
     true
 }
 
@@ -623,8 +630,8 @@ pub(super) fn line(secs: f64) -> Option<String> {
     if level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let n: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    let [read, written, passed, told_elsewhere, through_other] = victory_gpu::soft_counts();
+    let n: [u64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let [read, written, passed, told_elsewhere, through_other, gpu_only] = victory_gpu::soft_counts();
     let (pages, mapped) = {
         let table = table();
         (table.len(), table.values().filter(|e| e.mapped).count())
@@ -633,8 +640,8 @@ pub(super) fn line(secs: f64) -> Option<String> {
     Some(format!(
         "streamed pages in our table (VICTORY_SOFT_PAGES={}) per second: {:.0} pages changed ({:.0} of them the same page again) by {:.1} page-mapping copies and {:.1} maps of the title's; \
          {:.1} pages touched and mapped ({:.1} by the title's code, the rest by ours; {:.2} ms in those faults; the GPU side's handler passed {:.1}; {:.1} could not be mapped), {:.1} so mapped unmapped again, \
-         {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write; our GPU side read {:.0} and wrote {:.0} pages through it; \
-         {:.1} pages written through the title's other view of them (its page pool: {:.1} told, {:.1} faulted on a guard set for them); now {} pages in it, {} of them mapped",
+         {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write; our GPU side read {:.0} and wrote {:.0} pages through it \
+         (reads that found only zeros {:.0}, {:.0} of them of pages never committed); {:.1} pages written through the title's other view of them (its page pool: {:.1} told, {:.1} faulted on a guard set for them); {:.1} pages put in it in memory only the GPU uses; now {} pages in it, {} of them mapped",
         level(),
         per(n[0]),
         per(n[1]),
@@ -651,9 +658,12 @@ pub(super) fn line(secs: f64) -> Option<String> {
         per(n[9]),
         per(read),
         per(written),
+        per(n[12] + n[13]),
+        per(n[12]),
         per(told_elsewhere + through_other),
         per(told_elsewhere),
         per(through_other),
+        per(gpu_only),
         pages,
         mapped
     ))
