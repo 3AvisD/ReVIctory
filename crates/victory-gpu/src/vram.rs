@@ -48,24 +48,86 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_VRAM_POLICY")
 }
 
+/// Whether the line new textures stop at lies above the line the sweep
+/// drains to by eight points (`VICTORY_VRAM_GAP`, on; `0`: both at 90, as in
+/// the build that played play-20261128-164643; A/B-able): [`lines_for`].
+///
+/// With both at 90 the sweep let go only from the very line at which new
+/// textures were refused, so a texture that needed room waited until others
+/// had been let go for it, and those were wanted again: in
+/// play-20261128-164643-fast-softpages (four minutes, the card at 85 to 91 %
+/// of the budget once the world was up) 257,313 copies were let go, 112,771
+/// of them made again (9.4 GB), and 16,246 passes over the textures picked
+/// by index made none for want of room. A margin between what is drained to
+/// and what is admitted up to lets the sweep work while new textures still
+/// have room.
+pub(crate) fn gap_on() -> bool {
+    crate::toggled!("VICTORY_VRAM_GAP")
+}
+
+/// The least number of points between the two lines ([`lines_for`]). The
+/// system's own count moves by some 100 MB between two looks a second apart
+/// (1 % of an 11 GB budget), and the sweep takes a second or more to empty
+/// and give back a block.
+const LEAST_GAP: u64 = 3;
+
+/// The line the sweep drains to and the line new textures stop at, in
+/// percent of the budget, by what `VICTORY_VRAM_TARGET_PERCENT` (`target`)
+/// and `VICTORY_TEXTURE_ROOM_PERCENT` (`room`) say.
+///
+/// With `gap` ([`gap_on`]): 85 and 93 unless set (60 to 94, and 50 to 97),
+/// and the second at least [`LEAST_GAP`] above the first whatever is set.
+/// Without: 90 and 90 unless set, as they are.
+fn lines_for(target: Option<u64>, room: Option<u64>, gap: bool) -> (u64, u64) {
+    if !gap {
+        return (target.map_or(90, |p| p.clamp(60, 98)), room.map_or(90, |p| p.clamp(50, 97)));
+    }
+    let drain = target.map_or(85, |p| p.clamp(60, 97 - LEAST_GAP));
+    (drain, room.map_or(93, |p| p.clamp(50, 97)).max(drain + LEAST_GAP))
+}
+
+/// [`lines_for`] with what the environment says.
+fn lines() -> (u64, u64) {
+    static SET: OnceLock<[Option<u64>; 2]> = OnceLock::new();
+    let [target, room] = *SET.get_or_init(|| {
+        ["VICTORY_VRAM_TARGET_PERCENT", "VICTORY_TEXTURE_ROOM_PERCENT"]
+            .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()))
+    });
+    lines_for(target, room, gap_on())
+}
+
 /// The share of the budget, in percent, the policy keeps what is in use
-/// under (`VICTORY_VRAM_TARGET_PERCENT`, 90 by the owner's choice of
-/// 2026-11-28, 85 before; 60 to 98). The system's own
+/// under (`VICTORY_VRAM_TARGET_PERCENT`, 85; 60 to 94). The system's own
 /// count moves by some 100 MB between two looks a second apart, and the
 /// budget itself by hundreds of MB as other programs take memory: at 90 the
 /// card rode at 93-99 % of the budget in the soft-pages sessions of
 /// 2026-11-28 (play-20261127-233336, play-20261128-010052), and past it the
-/// system moves memory to the PC's. At 85 the room new textures stop at
-/// (`resource::room`, 90) is five points above the line the sweep drains to;
-/// at 90 the two are the same.
+/// system moves memory to the PC's.
 pub(crate) fn target_percent() -> u64 {
-    static PERCENT: OnceLock<u64> = OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_VRAM_TARGET_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |p| p.clamp(60, 98))
-    })
+    lines().0
+}
+
+/// The share of the budget, in percent, up to which new textures are made
+/// (`VICTORY_TEXTURE_ROOM_PERCENT`, 93; 50 to 97, at least [`LEAST_GAP`]
+/// above [`target_percent`]): `resource::room`.
+pub(crate) fn room_percent() -> u64 {
+    lines().1
+}
+
+/// From this share of the budget in use, in percent, the overlay shows it
+/// amber: past the line new textures stop at, and three points above the
+/// line the sweep drains to.
+pub(crate) fn warn_percent() -> u64 {
+    let (drain, room) = lines();
+    room.max(drain + 3)
+}
+
+/// The most that may be in use, by the system's count, for new textures to
+/// be made still: the line at `percent` of `budget` less the bytes `kept` for
+/// card copies and render targets not made yet, with the `free` bytes of the
+/// texture blocks that new textures take without any more of the card.
+pub(crate) fn admits_to(budget: u64, percent: u64, kept: u64, free: u64) -> u64 {
+    (budget / 100 * percent).saturating_sub(kept).saturating_add(free)
 }
 
 /// Whether a texture the card had no room for has copies nothing holds let
@@ -500,10 +562,12 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let rest = used.saturating_sub(known);
     let rest_parts = rest_split(rest, used, crate::ledger::on().then(|| crate::ledger::totals()[0]));
     tracing::info!(
-        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
+        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%; new textures made up to {}%, VICTORY_VRAM_GAP={}), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
         mb(budget),
         mb(line),
         target_percent(),
+        room_percent(),
+        u8::from(gap_on()),
         mb(used),
         percent(used),
         mb(shared),
@@ -539,7 +603,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
     let pressed = crate::resource::PRESSED.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
-        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN); copies made with fewer levels than their view shows for the card's pressure (512 from the policy's line, or halfway to the room's with VICTORY_LEVELS_MIDWAY=1): {} at most 1,024 texels a side, {} at 512, {} at 256, {} by VICTORY_TEXTURE_MAX",
+        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN); copies made with fewer levels than their view shows for the card's pressure (512 from halfway between the line drained to and the one new textures stop at, or with VICTORY_LEVELS_MIDWAY=0 from the former): {} at most 1,024 texels a side, {} at 512, {} at 256, {} by VICTORY_TEXTURE_MAX",
         again[0],
         mb(again[1]),
         again[2],
@@ -608,6 +672,40 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    /// What new textures are admitted up to must lie above what the sweep
+    /// drains to, whatever is set and whatever is kept for targets (256 MB
+    /// once a world is up, up to 3 GB before): both count the same `kept`.
+    /// At a use in between, textures are made and the sweep lets go.
+    #[test]
+    fn new_textures_have_room_above_the_line_the_sweep_drains_to() {
+        let between = |budget: u64, kept: u64, (drain, room): (u64, u64)| {
+            let admits = admits_to(budget, room, kept, 0);
+            // The last byte that is admitted, and one a point of the budget
+            // lower: the sweep is at work at both.
+            [admits.saturating_sub(1), admits.saturating_sub(budget / 100)]
+                .into_iter()
+                .all(|used| plan(budget, used, 0, kept, 0, drain).drain && plan(budget, used, 0, kept, 0, drain).most > 0)
+        };
+        for budget in [4_096 * MB, 8_192 * MB, 11_354 * MB, 15_419 * MB, 24_576 * MB] {
+            for kept in [0, 256 * MB, 1_024 * MB, 3_072 * MB] {
+                assert!(between(budget, kept, lines_for(None, None, true)), "{budget} {kept}");
+                for target in [0, 60, 85, 90, 95, 98, 200] {
+                    for room in [0, 50, 85, 90, 93, 97, 200] {
+                        let lines = lines_for(Some(target), Some(room), true);
+                        assert!(lines.1 >= lines.0 + LEAST_GAP, "{target} {room}: {lines:?}");
+                        assert!(between(budget, kept, lines), "{budget} {kept} {target} {room}: {lines:?}");
+                    }
+                }
+            }
+            // The two lines at 90, of before: the sweep is idle at every use
+            // at which a texture is admitted.
+            assert!(!between(budget, 256 * MB, lines_for(None, None, false)));
+            assert!(!between(budget, 256 * MB, lines_for(Some(90), Some(88), false)));
+        }
+        assert_eq!(lines_for(None, None, true), (85, 93));
+        assert_eq!(lines_for(None, None, false), (90, 90));
+    }
 
     #[test]
     fn under_the_line_the_rule_of_before_with_only_usable_room_free() {

@@ -37,7 +37,7 @@ output), diag build, default launcher settings.
 | Frame rate | **25–30 fps** while driving, capped at 30; dips in the busiest areas |
 | Frame time | The thread that prepares the title's work for the card (~25–35 ms) and the card itself (~85–95% busy) are now about equally the limit |
 | Streaming | No freezes; textures and models keep up at normal speeds and catch up quickly at high speed |
-| Graphics memory | ~80–88% of the budget Windows gives, with headroom kept on purpose |
+| Graphics memory | ~80–90% of the budget Windows gives, with headroom kept on purpose |
 | Ray tracing (`-RayTracing`) | Works, ~15 fps; being optimised |
 | Shaders | Every shader the title uses translates |
 | Audio | Music, effects, TV and phone-call speakers, reverb |
@@ -181,7 +181,7 @@ Logs go to `victory-logs\` next to the game.
 ## The in-game overlay
 
 **`F3`** shows the HUD: frame rate, frame time (with the p90 and the longest), GPU busy,
-the submit thread's time, graphics memory (amber 3 points above the target, so above 93%
+the submit thread's time, graphics memory (amber past the point where new textures stop, so above 93%
 by default), late command lists and, while there are any, pipelines being compiled.
 
 **`F1`** opens the menu; `F1` or `Esc` closes it. While it is open the game gets no input
@@ -287,15 +287,18 @@ Two streaming implementations are built in, chosen once at start
 The layer keeps a GPU copy of what the title streams in, so the card can fill up. The
 policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 
-1. **Target 90%** of the budget Windows reports, and react when that budget changes.
-2. **Fewer detail levels** for new textures above 90%. Full detail returns once there
+1. **Evict above 85%** of the budget Windows reports, **load up to 93%**, and react when
+   that budget changes. The gap is what lets textures load while others are let go
+   (`VICTORY_VRAM_GAP`; `0`: both at 90%).
+2. **Fewer detail levels** for new textures above 89%. Full detail returns once there
    is room again.
 3. **Small textures are still made** when the card is full, in the gaps of existing
    texture blocks.
 4. **Idle textures are evicted** before anything is refused, and half-empty texture
    blocks are repacked so whole blocks can be released.
-5. **A slot never shows another texture's data.** It shows a neutral gray until its own
-   texture is ready.
+5. **A slot never shows another texture's data, nor black.** It shows a neutral gray
+   until its own texture is ready (`VICTORY_WAIT_STANDIN`; textures of numbers rather
+   than colors, such as depths and heights, read zero).
 
 Other programs using the GPU (browsers, chat apps) take from the same budget. Closing
 them gives the game more room.

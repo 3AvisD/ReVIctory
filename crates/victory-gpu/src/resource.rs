@@ -1346,19 +1346,21 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
 
 /// [`pressure_side`] at `percent` of the budget in use with the lines as
 /// they are set: the policy's (`crate::vram::target_percent`), moved
-/// halfway to the room's with `VICTORY_LEVELS_MIDWAY=1` ([`midway`]).
+/// halfway to the room's with `VICTORY_LEVELS_MIDWAY` ([`midway`]).
 #[cfg(windows)]
 fn pressure_side_now(percent: u64) -> u64 {
-    static MIDWAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *MIDWAY.get_or_init(|| crate::switch::on("VICTORY_LEVELS_MIDWAY"));
-    let stop = room_percent();
+    static MIDWAY: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = *MIDWAY.get_or_init(|| std::env::var_os("VICTORY_LEVELS_MIDWAY").map(|v| v != "0"));
+    let on = set.unwrap_or_else(crate::vram::gap_on);
+    let stop = crate::vram::room_percent();
     let line = crate::vram::on().then(crate::vram::target_percent);
     pressure_side(percent, line.map(|line| midway(line, stop, on)), stop)
 }
 
 /// Where the 512-texel step of [`pressure_side`] begins: at the policy's
 /// `line`, or with `on` halfway from it to `stop`, the line new textures
-/// stop at (`VICTORY_LEVELS_MIDWAY=1`; off by default).
+/// stop at (`VICTORY_LEVELS_MIDWAY`, `1` or `0`; unset, on with the gap of
+/// [`crate::vram::gap_on`] and off without it).
 ///
 /// The sweep holds what is in use at its line, not under it: after the
 /// budget fell to 11,810 MB in play-20261128-105108-fast-softpages every one
@@ -1367,10 +1369,12 @@ fn pressure_side_now(percent: u64) -> u64 {
 /// copy made in that time got at most 512 texels a side, a quarter of the
 /// texels of one at 1,024, and kept them until it was let go (only a new
 /// view of the title's, `want_level`, makes it again). Halfway (87 % at 85
-/// and 90) the step falls where the room new textures take is short. It
-/// spends up to four times the memory on a copy made between the two lines,
-/// which the sweep takes back from idle copies; off until a session shows
-/// that the card then stays under the line where new textures stop.
+/// and 90, 89 % at 85 and 93) the step falls where the room new textures
+/// take is short. It spends up to four times the memory on a copy made
+/// between the two lines, which the sweep takes back from idle copies. With
+/// the gap the card stands between the two lines by design, so there the
+/// step at the drain's line would hold every new copy to 512 texels for
+/// good, and the room the gap opens would go unused.
 #[cfg(any(windows, test))]
 fn midway(line: u64, stop: u64, on: bool) -> u64 {
     if on && stop > line { line + (stop - line) / 2 } else { line }
@@ -1409,8 +1413,8 @@ fn note_pressed(desc: &ResourceDesc, first: u32, base: u32) {
 ///
 /// Under `VICTORY_VRAM_POLICY` (`line`: its [`crate::vram::target_percent`])
 /// fewer levels come before refusing: 1,024 under the policy's line, 512
-/// from it, 256 from the line where new textures stop ([`room`]'s
-/// `room_percent`), so a texture made then is a sixteenth of one made at
+/// from it, 256 from the line where new textures stop
+/// ([`crate::vram::room_percent`]), so a texture made then is a sixteenth of one made at
 /// 1,024 and is made rather than held back black (`draw.rs`
 /// `small_on_full_card`). The title rewrites a texture's view as it streams
 /// its levels in, and the copy is made again with them then
@@ -1930,8 +1934,8 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
+/// memory in use by this process is under the share of the budget the system
+/// gives it that [`crate::vram::room_percent`] says (`VICTORY_TEXTURE_BUDGET_MB`
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
 #[cfg(windows)]
@@ -1963,36 +1967,33 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // drains, `crate::vram`.)
         // (`VICTORY_ROOM_HOLES`: and the holes of sparse blocks while the
         // card is under 95 % of its budget, [`policy_free`].)
-        Some([budget, used, ..]) => {
-            let (line, need) = room_need(budget, used, true);
-            need < line
-        }
+        Some([budget, used, ..]) => used < room_to(budget, used, true),
         None => filled < WITHOUT_BUDGET,
     }
 }
 
 /// [`room`]'s measure with the card's `budget` and the `used` the system
-/// counts: the line new textures stop at, and what counts against it (what
-/// is in use less the room blocks have for new textures, with what is kept
-/// for card copies of buffers and render targets not made yet). `count`:
-/// note the askings only the holes answered.
+/// counts: what may be in use for new textures to be made still
+/// ([`crate::vram::admits_to`], by the room blocks have for new textures and
+/// what is kept for card copies of buffers and render targets not made yet).
+/// `count`: note the askings only the holes answered.
 #[cfg(windows)]
-fn room_need(budget: u64, used: u64, count: bool) -> (u64, u64) {
+fn room_to(budget: u64, used: u64, count: bool) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     let kept = crate::shadow::card_room_kept() + targets_room_kept();
-    let line = budget / 100 * room_percent();
+    let percent = crate::vram::room_percent();
     let free = if crate::vram::on() {
         let (usable, sparse) = crate::pool::room_parts();
         let free = policy_free(budget, used, kept, usable, sparse, room_holes());
         // How often only the holes said yes (for the line).
-        if count && used.saturating_sub(usable) + kept >= line && used.saturating_sub(free) + kept < line {
+        if count && used >= crate::vram::admits_to(budget, percent, kept, usable) && used < crate::vram::admits_to(budget, percent, kept, free) {
             ROOM_BY_HOLES.fetch_add(1, Relaxed);
         }
         free
     } else {
         crate::pool::texture_room()
     };
-    (line, used.saturating_sub(free) + kept)
+    crate::vram::admits_to(budget, percent, kept, free)
 }
 
 /// The bytes new textures may still take before [`room`] says no (0 with
@@ -2002,8 +2003,7 @@ fn room_need(budget: u64, used: u64, count: bool) -> (u64, u64) {
 pub(crate) fn room_left(memory: Option<[u64; 4]>) -> u64 {
     match memory {
         Some([budget, used, ..]) if budget > 0 => {
-            let (line, need) = room_need(budget, used, false);
-            line.saturating_sub(need)
+            room_to(budget, used, false).saturating_sub(used)
         }
         _ => 0,
     }
@@ -2140,24 +2140,6 @@ pub(crate) fn room_lately() -> bool {
     let room = room(crate::host::host().and_then(|h| h.video_memory()));
     LAST.store((tenth << 1) | u64::from(room), Relaxed);
     room
-}
-
-/// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
-#[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
