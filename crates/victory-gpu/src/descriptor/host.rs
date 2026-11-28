@@ -651,10 +651,16 @@ fn flap_note(heap: usize, index: u32, view: &View, why: Unshown) {
         .take(16)
         .map(|((_, index), f)| {
             let next = match &f.next {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => format!(
-                    "; then written with a view of texture {r:#x} (host copy {})",
-                    if crate::resource::host_waits(*r as crate::object::This) { "not made" } else { "made" }
-                ),
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => {
+                    let this = *r as crate::object::This;
+                    let (memory, desc) = crate::resource::texture_memory(this).map_or((std::ptr::null(), None), |(m, d)| (m, Some(d)));
+                    format!(
+                        "; then written with a view of texture {r:#x} (host copy {}, memory {memory:?}, title fills {}, alias of {:?}, {desc:?})",
+                        if crate::resource::host_waits(this) { "not made" } else { "made" },
+                        crate::resource::title_fills(this),
+                        crate::resource::alias_of(this),
+                    )
+                }
                 Some(View::Placed(_, _, desc)) => format!("; then written with a placed view at {:#x}", u64::from(desc[10]) | u64::from(desc[11]) << 32),
                 Some(_) => "; then written with another view".into(),
                 None => String::new(),
