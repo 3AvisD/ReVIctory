@@ -3430,24 +3430,39 @@ fn run(cases: Vec<Case>) -> Vec<String> {
             failures.push(format!("{}: does not decode: {e}", case.label));
             continue;
         }
-        // (host RDNA bits, lanes outside EXEC, f16 results rounded to nearest)
-        let mut runs = vec![(super::rdna::ALL, false, false)];
+        // (host RDNA bits, lanes outside EXEC, f16 results rounded to nearest,
+        // the form of legacy products)
+        use lower::LegacyMul;
+        // (a test's own form of legacy products, if it set one)
+        let outer = lower::TEST_LEGACY_MUL.get();
+        let base = outer.unwrap_or(LegacyMul::Exact);
+        let mut runs = vec![(super::rdna::ALL, false, false, base)];
         if !case.label.starts_with("s_") {
             // (scalar operations: nothing the RDNA settings change)
-            runs.insert(0, (0, false, false));
+            runs.insert(0, (0, false, false, base));
         }
         if !case.lanes {
-            runs.push((super::rdna::ALL, true, false));
+            runs.push((super::rdna::ALL, true, false, base));
         }
         if case.label.contains("f16") {
-            runs.push((super::rdna::ALL, false, true));
+            runs.push((super::rdna::ALL, false, true, base));
         }
-        for (rdna, masked, nearest) in runs {
+        if case.label.contains("legacy") {
+            // (`VICTORY_LEGACY_MUL=or` is exact too)
+            runs.push((super::rdna::ALL, false, false, LegacyMul::Or));
+        }
+        for (rdna, masked, nearest, legacy) in runs {
             let what = format!(
-                "{} [rdna {rdna}{}{}]",
+                "{} [rdna {rdna}{}{}{}]",
                 case.label,
                 if masked { ", masked" } else { "" },
-                if nearest { ", f16 nearest" } else { "" }
+                if nearest { ", f16 nearest" } else { "" },
+                match legacy {
+                    LegacyMul::Exact => "",
+                    LegacyMul::Or => ", legacy or",
+                    LegacyMul::Data => ", legacy data",
+                    LegacyMul::Plain => ", legacy plain",
+                }
             );
             RTZ_OK.store(!nearest, std::sync::atomic::Ordering::Relaxed);
             RDNA_LEGACY.store(
@@ -3456,12 +3471,14 @@ fn run(cases: Vec<Case>) -> Vec<String> {
             );
             lower::TEST_RDNA.set(Some(rdna));
             lower::TEST_F16_NEAREST.set(Some(nearest));
+            lower::TEST_LEGACY_MUL.set(Some(legacy));
             let built = super::intersect_tests::build_compute_shader(&native(
                 &program(&case.body, masked),
                 case.group,
             ));
             lower::TEST_RDNA.set(None);
             lower::TEST_F16_NEAREST.set(None);
+            lower::TEST_LEGACY_MUL.set(outer);
             let shader = match built {
                 Ok((s, _)) => s,
                 Err(e) => {
@@ -3568,4 +3585,74 @@ fn single_instructions_give_what_rdna2_gives() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The legacy products of a program and the zero tests each form keeps: two
+/// factors read from memory (`v1 × v2`), and a reciprocal the program computes
+/// times one read (`(1 / v1) × v2`). `data` takes what is read to be finite
+/// (the clean-up drops the first product's tests) and keeps the reciprocal's
+/// product tested, so 0 times the infinity
+/// `1 / 0` is still 0 there (on the device below).
+#[test]
+fn legacy_products_test_the_factors_each_form_asks() {
+    use lower::LegacyMul;
+    let body = [
+        e32("v_rcp_f32", 9, &[v(1)], None),
+        e32("v_mul_legacy_f32", 10, &[v(9), v(2)], None),
+        e32("v_mul_legacy_f32", 11, &[v(1), v(2)], None),
+        e32("v_add_f32", 0, &[v(10), v(11)], None),
+    ]
+    .concat();
+    let native = native(&program(&body, false), LANES);
+    let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = crate::structure::structure(&p).expect("structure");
+    let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = crate::io::raise(&p, &native).expect("io::raise");
+    // (zero tests made, then dropped by the clean-up once every join is known)
+    for (form, rdna, tests, dropped) in [
+        (LegacyMul::Exact, 0, 2, 0),
+        (LegacyMul::Exact, super::rdna::ALL, 2, 0),
+        (LegacyMul::Or, super::rdna::ALL, 2, 0),
+        (LegacyMul::Data, super::rdna::ALL, 2, 1),
+        (LegacyMul::Plain, super::rdna::ALL, 0, 0),
+    ] {
+        super::bitcode::opt::LEGACY_DROPPED.set(0);
+        lower::TEST_RDNA.set(Some(rdna));
+        lower::TEST_LEGACY_MUL.set(Some(form));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        lower::TEST_RDNA.set(None);
+        lower::TEST_LEGACY_MUL.set(None);
+        let lowered = lowered.unwrap_or_else(|e| panic!("{form:?}: {e}"));
+        assert_eq!(lowered.zero_tests, tests, "{form:?}, rdna {rdna}");
+        assert_eq!(super::bitcode::opt::LEGACY_DROPPED.get(), dropped, "{form:?}, rdna {rdna}");
+    }
+    // On the device: lanes whose v1 is 0 get 0 + 0 (the reciprocal's
+    // infinity times v2 = 0 is 0, as on the console).
+    let zeros = |x: [u32; 4], _| {
+        let (a, b) = (f32::from_bits(x[0]), f32::from_bits(x[1]));
+        let r = if a == 0.0 && b == 0.0 { 0.0 } else { legacy_mul(1.0 / a, b) + legacy_mul(a, b) };
+        vec![Want::F32 { bits: r.to_bits(), ulp: 2, zs: true }]
+    };
+    let inputs: Vec<[u32; 4]> = [(0.0f32, 0.0f32), (0.0, 2.0), (2.0, 0.0), (4.0, 3.0), (-0.0, 0.0), (0.5, -1.0)]
+        .iter()
+        .map(|&(a, b)| [a.to_bits(), b.to_bits(), 0, 0])
+        .collect();
+    let mut failures = Vec::new();
+    for form in [LegacyMul::Exact, LegacyMul::Or, LegacyMul::Data] {
+        let c = case(format!("legacy pair {form:?}"), body.clone(), inputs.clone(), zeros);
+        lower::TEST_LEGACY_MUL.set(Some(form));
+        failures.extend(run(vec![c]));
+        lower::TEST_LEGACY_MUL.set(None);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
