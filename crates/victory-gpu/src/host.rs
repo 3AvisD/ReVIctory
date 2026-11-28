@@ -2664,7 +2664,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ReadBack, usize, [usize; 3])>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -7881,7 +7881,7 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+    pub(crate) fn defer_read_back(&self, buffer: ReadBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
@@ -9960,7 +9960,27 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining);
             break;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        if (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS)
+            && crate::soft::any(at as usize, at as usize + n)
+        {
+            // Not mapped, but pages of it the runtime shows through its table
+            // (`crate::soft`, VICTORY_SOFT_PAGES): those are read through it,
+            // page by page, zeros for the others. (Zeros here were the
+            // copy's bytes of streamed pages in a window that also holds a
+            // real hole, until the next change of the page: the ground and
+            // the body missing, play-20261127-232330.)
+            for_pieces(at as usize, n, 64 << 10, |piece, k| {
+                let into = to.wrapping_add(piece - at as usize);
+                if crate::soft::any(piece, piece + k) {
+                    if !read(piece as *const u8, into, k) {
+                        read_pieces(piece as *const u8, into, k);
+                    }
+                } else {
+                    // SAFETY: as below, a writable host destination.
+                    unsafe { into.write_bytes(0, k) };
+                }
+            });
+        } else if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
@@ -10057,6 +10077,15 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // Pages the runtime shows through its table (`crate::soft`): read there.
+    if let Some(done) = crate::soft::through(src as usize, dst, len, false, |at, to, n| read_plain(at as *const u8, to, n)) {
+        return done;
+    }
+    read_plain(src, dst, len)
+}
+
+/// [`read`] of memory the runtime's table does not show.
+fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -10122,25 +10151,42 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
-    if len == 0 || write(dst as usize, len) {
+    let all = |start: usize, len: usize| {
+        if write(start, len) {
+            return;
+        }
+        for_pieces(start, len, 64 << 10, |at, n| {
+            if !write(at, n) {
+                for_pieces(at, n, 4 << 10, |at, n| {
+                    if write(at, n) {
+                        return;
+                    }
+                    // The kernel's write (`VICTORY_SAFE_COPY=0`) fails where a
+                    // refresh guarded the block again since the caller opened
+                    // it; and any where the runtime was changing a mapping.
+                    crate::watch::writing(at, n);
+                    if !write(at, n) && !crate::watch::again_after_change(since, || write(at, n)) {
+                        crate::watch::lost("a host copy's bytes", at, n);
+                    }
+                });
+            }
+        });
+    };
+    if len == 0 {
         return;
     }
-    for_pieces(dst as usize, len, 64 << 10, |at, n| {
-        if !write(at, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                if write(at, n) {
-                    return;
-                }
-                // The kernel's write (`VICTORY_SAFE_COPY=0`) fails where a
-                // refresh guarded the block again since the caller opened
-                // it; and any where the runtime was changing a mapping.
-                crate::watch::writing(at, n);
-                if !write(at, n) && !crate::watch::again_after_change(since, || write(at, n)) {
-                    crate::watch::lost("a host copy's bytes", at, n);
-                }
-            });
-        }
-    });
+    // Pages the runtime shows through its table (`crate::soft`): written
+    // there (a page it does not show any more is left alone, as one that
+    // is not mapped); the others as before.
+    if crate::soft::through(dst as usize, src.cast_mut(), len, true, |at, _, n| {
+        all(at, n);
+        true
+    })
+    .is_some()
+    {
+        return;
+    }
+    all(dst as usize, len);
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -10155,12 +10201,91 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
     }
 }
 
+/// A read-back buffer of a list's ([`Host::read_back_pooled`]): given back to
+/// [`READ_BACKS`] when the list lets go of it, which it does once it has run
+/// and its bytes went to the title (where the buffer was released before).
+pub(crate) struct ReadBack {
+    buffer: Option<ID3D12Resource>,
+    /// Its size class (a power of two); 0: not kept.
+    class: u64,
+}
+
+impl ReadBack {
+    /// Classes kept: from 64 KiB to 16 MiB.
+    const LEAST: u64 = 64 << 10;
+    const MOST: u64 = 16 << 20;
+    /// Kept at most, and bytes kept at most.
+    const KEPT: usize = 64;
+    const KEPT_BYTES: u64 = 64 << 20;
+}
+
+impl std::ops::Deref for ReadBack {
+    type Target = ID3D12Resource;
+
+    fn deref(&self) -> &ID3D12Resource {
+        // (Taken out only when dropped.)
+        self.buffer.as_ref().unwrap_or_else(|| unreachable!("a read-back buffer let go of"))
+    }
+}
+
+impl Drop for ReadBack {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else { return };
+        if self.class == 0 {
+            return;
+        }
+        let mut kept = READ_BACKS.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: u64 = kept.iter().map(|k| k.0).sum();
+        if kept.len() < Self::KEPT && bytes + self.class <= Self::KEPT_BYTES {
+            kept.push((self.class, buffer));
+        }
+    }
+}
+
+/// Read-back buffers lists let go of, by size class, for the next to need one.
+static READ_BACKS: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+
+/// Read backs given a buffer let go of before, and given one made, since the
+/// start ([`Host::read_back_pooled`]).
+pub(crate) static READ_BACK_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl Host {
     /// The queue everything of ours runs on, for a call that must go to it
     /// in order with the lists (`crate::tiles`: a texture's levels are
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    /// [`Host::read_back_buffer`] of at least `size` bytes for a list's read
+    /// back, given back for another when the list lets go of it
+    /// ([`ReadBack`]; `VICTORY_READ_BACK_POOL`, on; `0`: made each time and
+    /// released, as before).
+    ///
+    /// Made each time, the driver made the buffer resident there and then,
+    /// waiting for the card's paging on the translating thread at the close
+    /// of every list whose shaders wrote a texture copied back
+    /// ([`crate::texback`]) and for every read back of the exposure metering:
+    /// most of the translating threads' waits inside D3D12, 2.3 % of their
+    /// wall time over the profile of play-20261127-152416, each at the end
+    /// of a list the submitting thread may stand at.
+    pub(crate) fn read_back_pooled(&self, size: u64) -> Option<ReadBack> {
+        if !crate::toggled!("VICTORY_READ_BACK_POOL") {
+            return self.read_back_buffer(size).map(|b| ReadBack { buffer: Some(b), class: 0 });
+        }
+        let class = size.max(1).next_power_of_two().max(ReadBack::LEAST);
+        if class <= ReadBack::MOST {
+            let mut kept = READ_BACKS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = kept.iter().position(|k| k.0 == class) {
+                let (_, buffer) = kept.swap_remove(at);
+                READ_BACK_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+                return Some(ReadBack { buffer: Some(buffer), class });
+            }
+        }
+        READ_BACK_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        let _made = crate::list::thin::timed(crate::list::thin::Cost::ReadBack);
+        let buffer = self.read_back_buffer(class)?;
+        Some(ReadBack { buffer: Some(buffer), class: if class <= ReadBack::MOST { class } else { 0 } })
     }
 
     /// A buffer in the upload heap, mapped for writing.

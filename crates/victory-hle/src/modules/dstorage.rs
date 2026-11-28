@@ -21,12 +21,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
@@ -182,16 +182,21 @@ extern "system" fn create_status_array(
     put(out, array)
 }
 
-/// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// The queue's description (`dstorage_xs.h`, `DSTORAGE_QUEUE_DESC1`, which
+/// queue creation 0x50 takes): source type, capacity, priority, name, then
+/// the queue options, whose bit 0 turns auto-submission off. The title sets
+/// it: its queues run only what it submits ([`half_submits`]).
 #[repr(C)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    options: u64,
 }
+
+/// `DSTORAGE_QUEUE_OPTIONS` bit 0.
+const AUTO_SUBMIT_DISABLED: u64 = 1;
 
 extern "system" fn create_queue(
     _: Factory,
@@ -209,7 +214,7 @@ extern "system" fn create_queue(
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.options,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -219,7 +224,8 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -571,6 +577,14 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
+    /// Since the last summary: microseconds with reads waiting while a
+    /// worker stood idle, and with a start refused for staging until the
+    /// next start; when this was last looked at, and since when starts are
+    /// refused ([`Lanes::tick`]).
+    queued_idle_us: u64,
+    starved_us: u64,
+    ticked: Option<std::time::Instant>,
+    starved_since: Option<std::time::Instant>,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -591,6 +605,9 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Whether the queue may submit itself once half full (its options
+    /// allow it, [`AUTO_SUBMIT_DISABLED`]); only with [`half_submits`].
+    auto_submit: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -630,6 +647,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; 3],
                     done: Default::default(),
                     refused: 0,
+                    queued_idle_us: 0,
+                    starved_us: 0,
+                    ticked: None,
+                    starved_since: None,
                     bcpack: Default::default(),
                     since: None,
                 }),
@@ -825,6 +846,15 @@ pub(crate) mod counts {
         add(&SEEN, us);
     }
 
+    /// Entries written while copies asked before them were still to be done
+    /// (`xmem`'s `VICTORY_ALIAS_PRECISE`: they did not wait for those), and
+    /// the others.
+    static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    pub(crate) fn early(early: bool) {
+        EARLY[usize::from(!early)].fetch_add(1, Relaxed);
+    }
+
     /// How many, their mean and the longest in ms, since the last taking.
     fn take(timed: &Timed) -> (u64, f64, f64) {
         let n = timed[0].swap(0, Relaxed);
@@ -838,8 +868,10 @@ pub(crate) mod counts {
         let (w, w_mean, w_max) = take(&WRITTEN);
         let (h, h_mean, h_max) = take(&HELD);
         let (s, s_mean, s_max) = take(&SEEN);
+        let early = EARLY[0].swap(0, Relaxed);
         format!(
             "{w} status entries written {w_mean:.1} ms after their enqueue on average (longest {w_max:.0}); \
+             {early} of them before copies asked earlier were done, not theirs (VICTORY_ALIAS_PRECISE); \
              {h} of them held for page-mapping copies {h_mean:.1} ms on average (longest {h_max:.0}); \
              the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0})"
         )
@@ -880,7 +912,9 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            IDLE_WORKERS.fetch_sub(1, Ordering::Relaxed);
             continue;
         };
         drop(lanes);
@@ -904,7 +938,24 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+/// Workers standing in `work`'s wait for something to start.
+static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
 impl Lanes {
+    /// At every start, finish and submission: the time since the last one
+    /// counts as reads waiting while a worker stood idle if both were so
+    /// (`queued_idle_us`, for the 5-second line: reads queued with workers
+    /// idle and no staging refusal behind it would be a start not made).
+    fn tick(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.ticked.replace(now)
+            && IDLE_WORKERS.load(Ordering::Relaxed) > 0
+            && self.lanes.values().any(|l| !l.reads.is_empty())
+        {
+            self.queued_idle_us += now.duration_since(last).as_micros() as u64;
+        }
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
@@ -935,6 +986,8 @@ impl Lanes {
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                staging_starved_ms = std::mem::take(&mut self.starved_us) / 1000,
+                queued_with_idle_workers_ms = std::mem::take(&mut self.queued_idle_us) / 1000,
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -951,6 +1004,7 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        self.tick();
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
@@ -963,7 +1017,11 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
+            self.starved_since.get_or_insert_with(std::time::Instant::now);
             return None;
+        }
+        if let Some(since) = self.starved_since.take() {
+            self.starved_us += since.elapsed().as_micros() as u64;
         }
         lane.reads.pop_front();
         lane.running.insert(seq);
@@ -983,6 +1041,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        self.tick();
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -996,6 +1055,7 @@ impl Lanes {
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
     fn submit(&mut self, id: u64, early: bool) {
+        self.tick();
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -1042,6 +1102,7 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            auto_submit: true,
         }
     }
 
@@ -1060,11 +1121,15 @@ impl Lane {
             }
             // The page-mapping copies asked before it, still to be done
             // beside the title: written when they are (`aliases_done_now`).
-            if status.aliases > super::xmem::aliases_done() {
+            if !super::xmem::status_ready(status.aliases, status.need.as_deref()) {
+                super::xmem::status_held(status.aliases, status.need.as_deref());
                 if let Some((_, status)) = self.statuses.front_mut()
                     && status.held_us == 0
                 {
                     status.held_us = counts::now_us();
+                    if super::xmem::copier_idle() {
+                        super::xmem::held_while_idle();
+                    }
                 }
                 return;
             }
@@ -1072,6 +1137,7 @@ impl Lane {
                 return;
             };
             let now_us = counts::now_us();
+            counts::early(status.aliases > super::xmem::aliases_done());
             counts::written(now_us.saturating_sub(status.enqueued_us), (status.held_us != 0).then(|| now_us.saturating_sub(status.held_us)));
             status.written_us().store(now_us, Ordering::Relaxed);
             let later = self.failures.split_off(&seq);
@@ -1375,6 +1441,9 @@ struct Status {
     /// it is written only once they are done (the title then uses what the
     /// batch streamed into those pages).
     aliases: u64,
+    /// The copies it waits for (`xmem::status_needs`); `None`: every copy up
+    /// to `aliases`.
+    need: Option<Vec<u64>>,
     /// When it was enqueued, and when it was first held back for those
     /// copies (0: never), [`counts::now_us`].
     enqueued_us: u64,
@@ -1426,8 +1495,9 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     add_ref_instance(array);
     let enqueued = stream_log::now();
     let aliases = super::xmem::aliases_asked();
+    let need = super::xmem::status_needs();
     let enqueued_us = counts::now_us();
-    queue(this, Command::Status(Status { array, index, enqueued, aliases, enqueued_us, held_us: 0 }));
+    queue(this, Command::Status(Status { array, index, enqueued, aliases, need, enqueued_us, held_us: 0 }));
 }
 
 /// Page-mapping copies done beside the title (`xmem::map_aliases_later`):
@@ -1454,7 +1524,10 @@ pub(super) fn aliases_done_now() {
 /// submit). So 2,079 requests, three or four times a load, ran on lists of
 /// page 0, or, worse, of the pages the addresses had shown before: their
 /// data went into whatever those pages belonged to by then, and the pages it
-/// was for stayed as they were.
+/// was for stayed as they were. The title's queues also disable
+/// auto-submission in their options (`DSTORAGE_QUEUE_OPTIONS`), so even with
+/// the switch on, those queues wait for the submit as on the console; only
+/// queues that leave it enabled submit themselves at half.
 fn half_submits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
@@ -1497,7 +1570,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    if half_submits() && lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
     }
@@ -1562,21 +1635,29 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    thread_local! {
+        static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    with_source(request, &SOURCE, |source| {
+        let source = source.map_err(|hr| fail(hr, "reading the source"))?;
+        // The console's order: zlib first, then BCPack.
+        let unpack = |source: &[u8]| {
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        };
+        if bc != 0 && options & ZLIB != 0 {
+            scratch(&PACKED, request.intermediate_size as usize, |packed| {
+                let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                unpack(&packed[..n])
+            })
+        } else {
+            unpack(source)
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1674,18 +1755,39 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// Runs `f` on a compressed request's source: borrowed from memory, or read
+/// from the file into this thread's buffer `buffer`.
+fn with_source<R>(
+    request: &Request,
+    buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
+    f: impl FnOnce(Result<&[u8], HRESULT>) -> R,
+) -> R {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return f(Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) }));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    scratch(buffer, size, |bytes| match read_into(request, bytes) {
+        Ok(()) => f(Ok(bytes)),
+        Err(hr) => f(Err(hr)),
+    })
+}
+
+/// Runs `f` on `len` bytes of this thread's buffer `buffer` (what they hold
+/// is left from before). A buffer is kept between requests up to
+/// `SCRATCH_KEPT` bytes: a fresh one of a few MB costs its allocation and,
+/// as the host maps such blocks anew each time, a page fault per 4 KiB.
+fn scratch<R>(buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const SCRATCH_KEPT: usize = 16 << 20;
+    buffer.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut kept) if len <= SCRATCH_KEPT => {
+            if kept.len() < len {
+                kept.resize(len, 0);
+            }
+            f(&mut kept[..len])
+        }
+        _ => f(&mut vec![0; len]),
+    })
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1756,6 +1858,7 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
+        super::xmem::before_kernel_write(request.destination as usize, len);
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
@@ -1893,8 +1996,11 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 }
 
 /// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called),
+/// and the GDK's gen9 header has (with the newer queue interfaces' event
+/// set and second query after them, so that a call to either logs instead
+/// of jumping past the table).
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1907,6 +2013,8 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    missing::<12> as *const (),   // 0x60 set an event
+    missing::<13> as *const (),   // 0x68 queue info, newer
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1973,7 +2081,7 @@ mod tests {
             capacity: 0x80,
             priority: 0,
             name: c"test".as_ptr(),
-            unknown: 1,
+            options: AUTO_SUBMIT_DISABLED,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2052,7 +2160,30 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source), 0x20);
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
-        assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+        assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+    }
+
+    /// A queue whose options disable auto-submission never submits itself
+    /// at half; one that leaves it on may (with `VICTORY_DSTORAGE_HALF=1`).
+    #[test]
+    fn queue_options_say_whether_it_submits_itself() {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        for (options, auto) in [(AUTO_SUBMIT_DISABLED, false), (0, true)] {
+            let desc = QueueDesc {
+                source_type: 0,
+                capacity: 0x80,
+                priority: 0,
+                name: c"options".as_ptr(),
+                options,
+            };
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+            // SAFETY: a queue we just created.
+            let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+            let lanes = scheduler().expect("scheduler").lock();
+            assert_eq!(lanes.lanes[&id].auto_submit, auto, "options {options}");
+        }
     }
 
     fn compress_zlib(plain: &[u8]) -> Vec<u8> {
@@ -2197,7 +2328,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"small".as_ptr(),
-            unknown: 1,
+            options: AUTO_SUBMIT_DISABLED,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2372,6 +2503,10 @@ mod tests {
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            queued_idle_us: 0,
+            starved_us: 0,
+            ticked: None,
+            starved_since: None,
             bcpack: Default::default(),
             since: None,
         }
@@ -2438,7 +2573,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0, aliases: 0, enqueued_us: counts::now_us(), held_us: 0 })
+            Command::Status(Status { array, index, enqueued: 0, aliases: 0, need: None, enqueued_us: counts::now_us(), held_us: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2706,5 +2841,91 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    /// The source buffer a thread keeps comes back for the next request,
+    /// at any size up to what it keeps; past that, or while in use, a fresh
+    /// one stands in.
+    #[test]
+    fn scratch_buffers_are_kept_between_requests() {
+        thread_local! {
+            static KEPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let first = scratch(&KEPT, 100_000, |b| {
+            b.fill(7);
+            b.as_ptr() as usize
+        });
+        assert_eq!(scratch(&KEPT, 5_000, |b| (b.as_ptr() as usize, b.len(), b[4_999])), (first, 5_000, 7));
+        assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
+        let (outer, inner) = scratch(&KEPT, 10, |b| (b.as_ptr() as usize, scratch(&KEPT, 10, |b| b.as_ptr() as usize)));
+        assert_eq!(outer, first);
+        assert_ne!(inner, first);
+        assert_eq!(scratch(&KEPT, 32 << 20, |b| b.len()), 32 << 20);
+        assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
+    }
+
+    /// Inflate throughput on real streams of the title's: `VICTORY_ZLIB_SAMPLES`
+    /// names a folder of request sources, `<name>_<destination size>.zlib`
+    /// (game data, never in the repository). Each must fill its destination
+    /// exactly; then all are inflated on one thread, into the destination
+    /// from a source buffer made for the request (as before) and from the
+    /// thread's kept one:
+    /// `cargo test --release -p victory-hle zlib_samples -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs samples of the title's zlib streams"]
+    fn zlib_samples_throughput() {
+        let dir = std::env::var_os("VICTORY_ZLIB_SAMPLES").expect("VICTORY_ZLIB_SAMPLES");
+        let mut samples = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "zlib") {
+                continue;
+            }
+            let len: usize = path.file_stem().unwrap().to_str().unwrap().rsplit('_').next().unwrap().parse().unwrap();
+            let src = std::fs::read(&path).unwrap();
+            let mut out = vec![0u8; len];
+            assert_eq!(inflate(&src, &mut out), Ok(len), "{}", path.display());
+            samples.push((src, len));
+        }
+        assert!(!samples.is_empty());
+        let (src, out): (usize, usize) = samples.iter().fold((0, 0), |a, s| (a.0 + s.0.len(), a.1 + s.1));
+        let mut outs: Vec<Vec<u8>> = samples.iter().map(|s| vec![0u8; s.1]).collect();
+        thread_local! {
+            static KEPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let mut best = [0f64; 3];
+        for _ in 0..(64 << 20) / out + 3 {
+            for (k, best) in best.iter_mut().enumerate() {
+                let started = Instant::now();
+                for ((src, _), out) in samples.iter().zip(&mut outs) {
+                    match k {
+                        // Inflating alone.
+                        0 => {
+                            let _ = inflate(std::hint::black_box(src), out);
+                        }
+                        // A source buffer per request, filled as a read would.
+                        1 => {
+                            let mut bytes = vec![0; src.len()];
+                            bytes.copy_from_slice(src);
+                            let _ = inflate(&bytes, out);
+                        }
+                        _ => scratch(&KEPT, src.len(), |bytes| {
+                            bytes.copy_from_slice(src);
+                            let _ = inflate(bytes, out);
+                        }),
+                    }
+                }
+                *best = best.max(out as f64 / started.elapsed().as_secs_f64() / 1e6);
+            }
+        }
+        println!(
+            "zlib: {} streams, {:.1} MB in, {:.1} MB out; MB out/s on one thread: inflating {:.0}, with a source buffer per request {:.0}, with the kept one {:.0}",
+            samples.len(),
+            src as f64 / 1e6,
+            out as f64 / 1e6,
+            best[0],
+            best[1],
+            best[2]
+        );
     }
 }

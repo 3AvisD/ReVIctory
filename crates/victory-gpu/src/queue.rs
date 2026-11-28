@@ -1241,6 +1241,20 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// `VICTORY_COPY_IN_ORDER=1`: see [`copy_page_mappings`].
+fn in_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COPY_IN_ORDER").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "page-mapping copies wait until the submissions made before them are prepared (VICTORY_COPY_IN_ORDER=1, a diagnostic)"
+            );
+        }
+        on
+    })
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1262,6 +1276,15 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // On the console the copy is on the queue's timeline, after a flush of
+    // the pipeline: what was submitted before it sees the mappings of before.
+    // Here what our thread has not prepared yet of those submissions would
+    // read the new ones (VICTORY_SOFT_PAGES makes the change at once).
+    // `VICTORY_COPY_IN_ORDER=1` (a diagnostic, off by default) has those
+    // prepared first.
+    if in_order() {
+        before_sync();
+    }
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
