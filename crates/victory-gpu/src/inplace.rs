@@ -381,6 +381,9 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
+        if let Some(&(bytes, section, offset)) = v.views.get(&at) {
+            forget_aliases(&v, at, bytes, section, offset);
+        }
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -388,6 +391,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
+        forget_aliases(&v, at, len, section, offset);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -407,6 +411,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
     for base in gone {
+        if let Some(&(bytes, section, offset)) = v.views.get(&base) {
+            forget_aliases(&v, base, bytes, section, offset);
+        }
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
@@ -497,6 +504,118 @@ pub(crate) fn shown_elsewhere_into(
             }
         }
     }
+}
+
+/// The other addresses of a 64 KiB page, as [`alias_of`] answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Alias {
+    /// Shown at no other address (or not a view at all).
+    Alone,
+    /// Shown at one other address.
+    One(usize),
+    /// Shown at two or more: ask [`pages_of`].
+    Many,
+}
+
+/// What [`alias_of`] found of each 64 KiB page, by page number: 0 not known,
+/// 1 [`Alias::Alone`], 2 [`Alias::Many`], else the other address's page
+/// number plus 3. Kept by pieces of 4 GiB made when first needed and never
+/// let go. A page's entry is put in holding [`VIEWS`] shared and only if
+/// none is there, and cleared holding it alone whenever a view showing the
+/// same physical page as the page, or the page's own view, is mapped or
+/// unmapped ([`forget_aliases`]): an entry read with no lock is what the
+/// census said at some moment before it changed, as a look holding the lock
+/// shared would be.
+struct AliasSlots([std::sync::atomic::AtomicPtr<AliasPiece>; ALIAS_PIECES]);
+type AliasPiece = [std::sync::atomic::AtomicU64; ALIAS_IN_PIECE];
+const ALIAS_IN_PIECE: usize = 1 << 16;
+/// 128 TiB of address space.
+const ALIAS_PIECES: usize = 1 << 15;
+
+impl AliasSlots {
+    fn slot(&self, page: usize, make: bool) -> Option<&std::sync::atomic::AtomicU64> {
+        use std::sync::atomic::Ordering;
+        let place = self.0.get(page / ALIAS_IN_PIECE)?;
+        if place.load(Ordering::Acquire).is_null() {
+            if !make {
+                return None;
+            }
+            let piece: Box<AliasPiece> = (0..ALIAS_IN_PIECE)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()?;
+            let piece = Box::into_raw(piece);
+            if place.compare_exchange(std::ptr::null_mut(), piece, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                // SAFETY: made just now; another thread's is there.
+                drop(unsafe { Box::from_raw(piece) });
+            }
+        }
+        // SAFETY: a piece made above or by another thread, never freed.
+        unsafe { place.load(Ordering::Acquire).as_ref() }.map(|piece| &piece[page % ALIAS_IN_PIECE])
+    }
+}
+
+static ALIASES: AliasSlots = AliasSlots([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; ALIAS_PIECES]);
+
+/// The census changes for the view `[base, base + bytes)` of `section` from
+/// `offset` (mapped or unmapped; called holding [`VIEWS`] alone): the
+/// entries of [`ALIASES`] of every address that shows one of its physical
+/// pages, its own included, are forgotten.
+fn forget_aliases(v: &Views, base: usize, bytes: usize, section: usize, offset: u64) {
+    use std::sync::atomic::Ordering;
+    let forget = |at: usize| {
+        if let Some(slot) = ALIASES.slot(at / K64, false) {
+            slot.store(0, Ordering::Release);
+        }
+    };
+    for k in 0..bytes.div_ceil(K64) {
+        forget(base + k * K64);
+        if let Some(shown) = v.pages.get(&(section, offset + (k * K64) as u64)) {
+            shown.iter().copied().for_each(forget);
+        }
+    }
+}
+
+/// The other addresses of the 64 KiB page at `page`, as the census has them
+/// ([`pages_of`] but `page`): from [`ALIASES`] with no lock once known.
+/// The refreshes' askings about memory the runtime's table shows look up
+/// every table page of what they copy, ~50,000 a frame, nearly all with the
+/// same answer as the frame before (`crate::watch::guard_soft_aliases`).
+pub(crate) fn alias_of(page: usize) -> Alias {
+    use std::sync::atomic::Ordering;
+    let decode = |n: u64| match n {
+        1 => Alias::Alone,
+        2 => Alias::Many,
+        n => Alias::One((n as usize - 3) * K64),
+    };
+    let Some(slot) = ALIASES.slot(page / K64, true) else {
+        return Alias::Many;
+    };
+    let known = slot.load(Ordering::Acquire);
+    if known != 0 {
+        return decode(known);
+    }
+    let v = views();
+    let found = (|| {
+        let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+        let within = page.wrapping_sub(base);
+        if within >= bytes || !within.is_multiple_of(K64) {
+            return None;
+        }
+        let shown = v.pages.get(&(section, offset + within as u64))?;
+        let mut others = shown.iter().copied().filter(|&at| at != page);
+        Some(match (others.next(), others.next()) {
+            (None, _) => 1,
+            (Some(other), None) => other as u64 / K64 as u64 + 3,
+            (Some(_), Some(_)) => 2,
+        })
+    })()
+    .unwrap_or(1);
+    // (Holding the census shared: a change of it clears the entry after.)
+    let _ = slot.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire);
+    decode(found)
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

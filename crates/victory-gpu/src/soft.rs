@@ -1193,15 +1193,19 @@ mod tests {
         title_memory_soft(heap, PAGES * PAGE, true);
         crate::watch::title_memory_remapped(heap, PAGES * PAGE);
         crate::inplace::title_memory_view(heap, PAGES * PAGE, section as usize, 0);
-        for mode in [2u8, 1, 0] {
+        for mode in [2u8, 3, 1, 0] {
             std::thread::scope(|s| {
                 for t in 0..THREADS {
                     s.spawn(move || {
                         crate::watch::PORT_GUARD_IN_TEST.set(t % 2 == 1);
-                        // 0: all quick; 1: every other thread as before; 2:
-                        // all as before.
+                        // 0: all quick, with no lock first; 1: every other
+                        // thread as before, and of the quick ones every
+                        // other under the lock; 2: all as before; 3: all
+                        // quick, under the lock.
                         crate::watch::SOFT_QUICK_OFF_IN_TEST
                             .set(mode == 2 || mode == 1 && t % 4 < 2);
+                        crate::watch::SOFT_FREE_OFF_IN_TEST
+                            .set(mode == 3 || mode == 1 && t % 8 >= 6);
                         let mut last = [0u64; PAGES];
                         let mut seed = t as u64 * 7919 + u64::from(mode) * 104_729 + 1;
                         let mut next = |n: usize| {
@@ -1253,6 +1257,118 @@ mod tests {
         crate::watch::title_memory_unmapping(heap, PAGES * PAGE);
         title_memory_soft(heap, PAGES * PAGE, false);
         crate::watch::title_memory_unmapping(pool, PAGES * PAGE);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool as *mut _,
+            });
+            CloseHandle(section);
+            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The askings remember each table page's other address
+    /// (`crate::inplace::alias_of`, `VICTORY_SOFT_GUARD_FREE`). A second view
+    /// of the same physical page mapped after that is guarded at the next
+    /// asking all the same, and a write through it is a change of the table's
+    /// page; once it is unmapped again, the first view alone is looked at.
+    /// (Had the remembered address stayed, the new view would never have been
+    /// guarded, and the write through it never told.)
+    #[test]
+    fn a_view_mapped_after_the_table_page_was_looked_at_is_guarded_too() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // SAFETY: a pagefile-backed section of our own, two views of it and
+        // a reservation (the heap the table shows it at).
+        let (section, pool, heap) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let pool = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize;
+            let heap = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(pool != 0 && heap != 0);
+            (section, pool, heap)
+        };
+        crate::inplace::title_memory_view(pool, PAGE, section as usize, 0);
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(heap, vec![0; PAGE]);
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, true);
+        crate::watch::title_memory_remapped(heap, PAGE);
+        crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
+        let page = heap / PAGE;
+        let newer = |answer: &(u64, Vec<(usize, u64)>), than: u64| {
+            answer.1.iter().any(|&(p, w)| p == page && w > than)
+        };
+        assert_eq!(
+            crate::inplace::alias_of(heap),
+            crate::inplace::Alias::One(pool)
+        );
+        let _ = crate::watch::writes(heap, heap + PAGE, true).expect("the table's");
+        let calm = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+
+        // A second view of the page, mapped now.
+        // SAFETY: a view of our section.
+        let second = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE) }.Value as usize;
+        assert_ne!(second, 0);
+        crate::watch::title_memory_remapped(second, PAGE);
+        crate::inplace::title_memory_view(second, PAGE, section as usize, 0);
+        assert_eq!(crate::inplace::alias_of(heap), crate::inplace::Alias::Many);
+        // The next asking guards it (and takes what the mapping told).
+        let mapped = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        let _ = calm;
+        let quiet = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(!newer(&quiet, mapped.0), "nothing new");
+        // SAFETY: mapped read-write (read-only by a guard of ours, which the
+        // fault opens).
+        unsafe { (second as *mut u64).write_volatile(0x5eed) };
+        let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(
+            newer(&after, quiet.0),
+            "a write through a view mapped after the page was looked at is a change of it"
+        );
+
+        // Unmapped again: the first view alone.
+        {
+            let _changing = crate::watch::title_memory_remapping();
+            crate::watch::title_memory_unmapping(second, PAGE);
+            // SAFETY: our view, nothing uses it any more.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: second as *mut _,
+                })
+            };
+        }
+        assert_eq!(
+            crate::inplace::alias_of(heap),
+            crate::inplace::Alias::One(pool)
+        );
+        let _ = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        let calm = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        // SAFETY: as above.
+        unsafe { (pool as *mut u64).write_volatile(0xfeed) };
+        let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(newer(&after, calm.0), "and through the first one still");
+
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, false);
+        crate::watch::title_memory_unmapping(pool, PAGE);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
