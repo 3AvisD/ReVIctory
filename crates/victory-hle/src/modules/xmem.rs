@@ -1939,11 +1939,8 @@ impl Op {
 }
 
 /// Whether pages side by side that show slices side by side of one section
-/// are mapped as one view (`VICTORY_MAP_RUNS=1`; off: a view per page, as
-/// before): [`change_runs`]. Off by default: in game few runs formed (2.25
-/// calls a page copied either way) and 1,800-4,000 runs a run failed to map
-/// (os error 487, "not a placeholder") and were done page by page after a
-/// split and two failed calls (runs play-20261127-182610 to -183100).
+/// are mapped as one view (`VICTORY_MAP_RUNS`, on; `0`: a view per page, as
+/// before): [`change_runs`].
 ///
 /// Every page was an unmapping, often a cut of its placeholder, a mapping
 /// and maybe a commit, each a system call that waits for the process's
@@ -1954,7 +1951,7 @@ impl Op {
 /// page-mapping copies move runs of consecutive pages from runs of
 /// consecutive slices.
 fn map_runs() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_RUNS").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_RUNS").is_none_or(|v| v != "0"));
     *ON
 }
 
