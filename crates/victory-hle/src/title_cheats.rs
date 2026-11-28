@@ -20,6 +20,9 @@
 //! | Repair vehicle | the heal cheat's vehicle part: `+0x1d1b1c0(vehicle)`, then `+0x3d2e580` on each part of `+0x50572a0(id)` (+0xc4 count, +0xc8 list, 0x14 each) |
 //! | Next weather | `+0x23720a0()`. Read back: `+0xab46190` / `+0xab46194` (the weather types blended from and to) |
 //! | Time of day | `+0x30139e0(hour, 0, 0)`: the clock moved on to that hour, the date a day on when the hour has passed (what scripts skipping time reach through `+0x3cde620`), then set by `+0x1ab9b20` (also what loading a save calls, `+0x2880d50`). Read back: `+0xab5cdd0` hours, +4 minutes |
+//! | Spawn a cheat vehicle | `+0x3011d30(model hash)`: the spawner cheats 7-15 call (their wrappers, compared at load, hold the hashes; 12 is 7's model again). It looks the model up (`+0x0bf810`), has it loaded at once (`+0x3b25440`) and, with more than 4 free slots in the pool `[+0xabbe8c8]` (+0xc minus +0x10), makes the vehicle 10 m in front of the player and 2 m up. Cheats 7 and 10 keep their wrappers' guard (not while `+0x98f78a9` is set or the player's vehicle's kind, +0xfa, is 12-14). Read back: the model index (`+0x0bf810`), the pool's free slots before and after |
+//! | Add cash | the game's reward packages (`[+0xabb81f8]`, looked up by `+0x312600`): one whose only output is cash (item 0x7c407083), with no inputs, conditions or requirements, given to the player's inventory (`+0x2ede700`) as `+0x332fdd0` gives a package: `+0x1bdfa40(inventory, &id, &request, &flags)`, the request a `+0x670ed20` one (its transaction, `+0x1ce8d10`, adds the outputs). As many times as reach $100,000, at most 20. Read back: cash in the areas 0x96f2de61 and 0x545aa73a (`+0x2ee6510(inventory id, area)`, what the game's own payments read), the transaction ids (`[+0xab3cd80]`: refused) |
+//! | God mode | while on, the heal's refill (`+0x2b83c90`, with its guard) whenever the health is below its most, at most every 250 ms on the game's update. Read back: the health before and after the last refill, how many so far |
 //!
 //! The player's ped is `[+0xab56e38]` (what every cheat acts on), the player's
 //! vehicle `[+0xab760c8]`; an entity's id is at +0x9c. Every function and
@@ -33,7 +36,7 @@
 //! it at once, at a random point), and only while the tab is on.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use victory_gpu::overlay::feed::{self, Cheat, Outcome};
@@ -78,6 +81,89 @@ const ADVANCE_CLOCK: usize = 0x301_39e0;
 /// The clock's time of day: hours, minutes, seconds (u32 each).
 const CLOCK_TIME: usize = 0xab5_cdd0;
 
+/// `+0x3011d30(model hash)`: the dormant cheats' vehicle spawner (cheats
+/// 7-15 of the table at `+0x63b6d10` call it with a 64-bit model hash). It
+/// looks the model up ([`MODEL_LOOKUP`]), asks for it to be loaded at once
+/// (`+0x3b25440`) and, when the pool [`SPAWN_POOL`] has more than 4 free
+/// slots and the model is loaded, has the vehicle made (`+0x7920b0`) 10 m
+/// in front of the player (the ped's forward vector, +0x50, times 10) and
+/// 2 m up. It starts with the cheats' per-frame notice `+0x30119a0` (an
+/// interface of `[+0xa922f98]`, its vtable +0x30 then +0x180, at most once
+/// a frame; what it records was not traced).
+const SPAWN_VEHICLE: usize = 0x301_1d30;
+/// `+0x0bf810(hash, &index, 0)`: the model registry's lookup (the hash map
+/// at `+0x76d5cd0`): the model index (low 22 bits; all ones: none) and the
+/// model's info (`+0x4e929d0`), or null.
+const MODEL_LOOKUP: usize = 0x0b_f810;
+/// A model index that names no model.
+const NO_MODEL: u32 = 0x3f_ffff;
+/// `[+0xabbe8c8]`: the pool the spawner checks: it spawns only while +0xc
+/// minus +0x10 (u32 each) is more than 4.
+const SPAWN_POOL: usize = 0xabb_e8c8;
+/// A byte that, when set, stops cheats 7 and 10 (their wrappers' guard).
+const SPAWN_BLOCKED: usize = 0x98f_78a9;
+/// A vehicle's kind (a byte); cheats 7 and 10 do nothing while the
+/// player's vehicle's is 12-14.
+const VEHICLE_KIND: usize = 0xfa;
+
+/// One of the game's cheat vehicles: its cheat number, its wrapper in the
+/// cheat table (compared at load: it holds the hash), the model hash, and
+/// whether the wrapper guards it ([`SPAWN_BLOCKED`], [`VEHICLE_KIND`]).
+struct CheatVehicle {
+    number: u8,
+    wrapper: usize,
+    hash: u64,
+    guarded: bool,
+}
+
+/// The cheat vehicles, in the order of `feed::CHEAT_VEHICLES` (cheat 12,
+/// `+0x30133e0`, spawns 7's model and is left out).
+const VEHICLES: [CheatVehicle; 8] = [
+    CheatVehicle { number: 7, wrapper: 0x301_1ce0, hash: 0x1d27_91ce_e56c_976b, guarded: true },
+    CheatVehicle { number: 8, wrapper: 0x301_3300, hash: 0x3b9b_283a_5603_d341, guarded: false },
+    CheatVehicle { number: 9, wrapper: 0x301_3330, hash: 0x4e86_41a5_68ee_2d15, guarded: false },
+    CheatVehicle { number: 10, wrapper: 0x301_3360, hash: 0x71c4_65a1_4056_5342, guarded: true },
+    CheatVehicle { number: 11, wrapper: 0x301_33b0, hash: 0xc39f_87f8_ecbd_a3fb, guarded: false },
+    CheatVehicle { number: 13, wrapper: 0x301_3410, hash: 0x76e8_a9ba_e0c0_7d92, guarded: false },
+    CheatVehicle { number: 14, wrapper: 0x301_3440, hash: 0x53b4_cee6_bf57_a0ac, guarded: false },
+    CheatVehicle { number: 15, wrapper: 0x301_3470, hash: 0x10d3_23d5_55ac_74db, guarded: false },
+];
+
+/// `+0x2ede700()`: the player's inventory (`+0x4dd470(player id)`), or
+/// null. Its vtable slot 1 gives its id (what `+0x3d5e030` passes on).
+const PLAYER_INVENTORY: usize = 0x2ed_e700;
+/// `+0x2ee6510(inventory id, area)`: how much cash (item [`CASH_ITEM`],
+/// set at `+0x2ee6540`) the inventory holds in an area (`+0xb1ef00`).
+const CASH_IN: usize = 0x2ee_6510;
+/// The cash item (also what prices are paid in, `+0x2ee6090`).
+const CASH_ITEM: u32 = 0x7c40_7083;
+/// The areas the game's own payments read cash from (`+0x3d5e030`: the
+/// first, then the second).
+const CASH_AREAS: [u32; 2] = [0x96f2_de61, 0x545a_a73a];
+/// `+0x1bdfa40(inventory, &transaction id, &request, &flags)`: hands a
+/// reward-package request to the inventory as a transaction (`+0x1bdfab0`,
+/// then `+0xdaac10`); how `+0x332fdd0` gives the player a package.
+const GRANT_REWARD: usize = 0x1bd_fa40;
+/// The reward request's vtable; its transaction (`+0x1ce8d10`) checks the
+/// package and adds its outputs to the inventory.
+const REWARD_REQUEST: usize = 0x670_ed20;
+/// The request's reason, as `+0x332fdd0` passes it.
+const REWARD_REASON: u32 = 0x43b7_248b;
+/// `[+0xabb81f8]`: the reward packages: +0x18 the entries (0x70 bytes,
+/// sorted by id at +0, the package at +8), +0x20 their count (u16), as
+/// `+0x312600` reads them.
+const REWARD_PACKAGES: usize = 0xabb_81f8;
+/// `[+0xab3cd80]`: the transaction id a refused transaction gets.
+const NO_TRANSACTION: usize = 0xab3_cd80;
+/// What one click of Add cash aims at, and at most how many packages it
+/// gives for it.
+const CASH_TARGET: i64 = 100_000;
+const CASH_MAX_GRANTS: i64 = 20;
+/// God mode refills the health at most this often.
+const GOD_EVERY: Duration = Duration::from_millis(250);
+/// The closure capture of a god mode refill (no cheat's code).
+const GOD_TICK: u32 = 0xffff_fffe;
+
 /// Code of the game's, compared at load: what, where, the bytes (hex).
 struct Check {
     what: &'static str,
@@ -85,7 +171,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 21] = [
+const CHECKS: [Check; 39] = [
     // Its first instructions, with the TLS index and the per-thread queues
     // (TLS slot 0 + 0x1400).
     Check {
@@ -161,6 +247,73 @@ const CHECKS: [Check; 21] = [
         at: 0x1ab_9b20,
         hex: "5657534883ec50c5fc100591320a094589c14189d089ca488d742430488d0d8d320a09488d3d76320a09c5fc1106c744242000000000c5f877e8c21b4003c605",
     },
+    // The spawner up to its read of the player: the model lookup, the
+    // per-frame notice, the pool it checks ([`SPAWN_POOL`] at +0x5f).
+    Check {
+        what: "vehicle spawner",
+        at: SPAWN_VEHICLE,
+        hex: "564881ece0070000c5f829b424d0070000488d74242c4531c04889f2c706ffff3f00e8b9da0afd8b06f7d0a9ffff3f000f8420020000e835fcffff8b0dbf14a803e85aeedb014885c074144889c131d2e85b8a9dfd810da114a803ffff0100488b0532cbba078b480c2b481083f9050f82e10100008b54242c488d7424284889f1e88a36b1004889f1e80237b10084c00f84b6010000488b056b50b407",
+    },
+    Check {
+        what: "model lookup",
+        at: MODEL_LOOKUP,
+        hex: "565755534885c9744b448b15b46461074d85d2743f4989d14889c831d249f7f24c8d1599646107486bd258428b44120c4885c0741f4a8d54120848c1e0034c8b",
+    },
+    // Each cheat vehicle's wrapper, all of it: its guard (7 and 10), the
+    // hash it passes, its number.
+    Check {
+        what: "cheat vehicle 7",
+        at: 0x301_1ce0,
+        hex: "4883ec28803dbe5b8e06007518488b05d443b6074885c074118a80fa00000004f43c0373054883c428c348b96b976ce5ce91271de817000000b907000000baffffffff4883c428e934feffff",
+    },
+    Check { what: "cheat vehicle 8", at: 0x301_3300, hex: "4883ec2848b941d303563a289b3be81deaffffb908000000baffffffff4883c428e93ae8ffff" },
+    Check { what: "cheat vehicle 9", at: 0x301_3330, hex: "4883ec2848b9152dee68a541864ee8ede9ffffb909000000baffffffff4883c428e90ae8ffff" },
+    Check {
+        what: "cheat vehicle 10",
+        at: 0x301_3360,
+        hex: "4883ec28803d3e458e06007518488b05542db6074885c074118a80fa00000004f43c0373054883c428c348b942535640a165c471e897e9ffffb90a000000baffffffff4883c428e9b4e7ffff",
+    },
+    Check { what: "cheat vehicle 11", at: 0x301_33b0, hex: "4883ec2848b9fba3bdecf8879fc3e86de9ffffb90b000000baffffffff4883c428e98ae7ffff" },
+    Check { what: "cheat vehicle 13", at: 0x301_3410, hex: "4883ec2848b9927dc0e0baa9e876e80de9ffffb90d000000baffffffff4883c428e92ae7ffff" },
+    Check { what: "cheat vehicle 14", at: 0x301_3440, hex: "4883ec2848b9aca057bfe6ceb453e8dde8ffffb90e000000baffffffff4883c428e9fae6ffff" },
+    Check { what: "cheat vehicle 15", at: 0x301_3470, hex: "4883ec2848b9db74ac55d523d310e8ade8ffffb90f000000baffffffff4883c428e9cae6ffff" },
+    // All of it: the player's ped, its id, the inventory lookup.
+    Check { what: "player inventory", at: PLAYER_INVENTORY, hex: "488b053187c7074885c0740b8b889c000000e959ed5ffd31c0c3" },
+    Check { what: "cash count", at: CASH_IN, hex: "564883ec2089d689ca488b0db8c6a307e8aba6fdff4889c189f24883c4205ee90c000000" },
+    // Where the count jumps to: the cash item, then the item count.
+    Check { what: "cash item", at: 0x2ee_6540, hex: "4189d0ba8370407ce9b389c3fd" },
+    // All of it: the flags it adds (2), the refused id it gives.
+    Check {
+        what: "reward grant",
+        at: GRANT_REWARD,
+        hex: "41565657534883ec284d89ce4c89c74889d64889cbe886643f0384c074154889d9e8fa9754fe4883380074254883780800741e458a0e4889d94889f24989f84180c9024883c4285b5f5e415ee91f0000008b05e9d2f50889064883c4285b5f5e415ec3",
+    },
+    // Its start: the request copied, the reward request's vtable.
+    Check {
+        what: "reward transaction",
+        at: 0x1bd_fab0,
+        hex: "41574156415541545657534881ec80000000c5f82974247044884c242f4889cfc5c857f64889d6498b4008498b480d488944243848894c243d488d0d30f2b204",
+    },
+    // All of it: the packages' entries (+0x18, 0x70 bytes), count (+0x20).
+    Check {
+        what: "reward lookup",
+        at: 0x31_2600,
+        hex: "4885c9744c440fb741204d85c07442488b49184d89c24d89c14889c849d1e94d6bd97042391418730b49f7d14a8d4418704d01d14d89ca4d85c97fe04d6bc0704c01c14839c87409391075054883c008c331c0c3",
+    },
+    // How the game builds the request (inside `+0x332fdd0`): the table,
+    // the vtable, the reason, the package at +0x18, the rest zero.
+    Check {
+        what: "reward request",
+        at: 0x332_fe45,
+        hex: "488b0dac8388074889c389ea488d05c8ee3d03c5f857c048c744243000000000c74424388b24b743c644243c004889442428896c2440c5fc11442444c744246400000000c5f877e86f27fefc4885c0",
+    },
+    // The package transaction's start: the package from the request +0x18,
+    // looked up in the table.
+    Check {
+        what: "reward package",
+        at: 0x1ce_8d10,
+        hex: "4157415641554154565755534881ec98010000c5f829b42480010000488d05eddbec084889cf4d89ce4c89c689d548898424880000008b591889d9e870641e018b1085d274244889f1c5f828b424800100004881c4980100005b5d5f5e415c415d415e415fe986ce1c01488b0d77f4ec0889dae8789862fe4885c00f84f80600",
+    },
 ];
 
 /// The checks every cheat needs (the queue and the player).
@@ -176,6 +329,29 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::RepairVehicle => &["vehicle repair cheat", "vehicle repair", "vehicle parts", "part repair"],
         Cheat::NextWeather => &["next weather"],
         Cheat::SetHour(_) => &["advance clock", "set clock thunk", "set clock"],
+        Cheat::SpawnVehicle(_) => &[
+            "vehicle spawner",
+            "model lookup",
+            "cheat vehicle 7",
+            "cheat vehicle 8",
+            "cheat vehicle 9",
+            "cheat vehicle 10",
+            "cheat vehicle 11",
+            "cheat vehicle 13",
+            "cheat vehicle 14",
+            "cheat vehicle 15",
+        ],
+        Cheat::AddCash => &[
+            "player inventory",
+            "cash count",
+            "cash item",
+            "reward grant",
+            "reward transaction",
+            "reward lookup",
+            "reward request",
+            "reward package",
+        ],
+        Cheat::GodMode(_) => &["heal cheat", "heal guard", "health refill", "health component", "health values"],
     }
 }
 
@@ -293,11 +469,22 @@ fn block_has_queues(tls: usize, index: u32) -> bool {
 fn thread_point() {
     if !feed::cheats_enabled() {
         feed::drop_cheat_requests("Not made: the Cheats tab was turned off.");
+        if GOD.swap(false, Relaxed) {
+            god_mode_set(false);
+            tracing::info!("title cheats: god mode off (the Cheats tab was turned off)");
+            feed::cheat_outcome(Cheat::GodMode(false), Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
+        }
         return;
     }
     let base = BASE.load(Relaxed);
     let Some(allowed) = ALLOWED.get() else { return };
     if base == 0 {
+        return;
+    }
+    // God mode alone: nothing to do until its next refill is due (checked
+    // before the TLS reads, the title calls in often).
+    let god_due = GOD.load(Relaxed) && god_due();
+    if !feed::cheats_pending() && !god_due {
         return;
     }
     if !thread_has_queues() {
@@ -314,6 +501,34 @@ fn thread_point() {
             None => {}
         }
     }
+    if god_due && GOD.load(Relaxed) {
+        GOD_LAST.store(millis_since_start(), Relaxed);
+        hand_to_game(base, GOD_TICK);
+    }
+}
+
+/// Whether god mode is on (what the game's update refills for).
+static GOD: AtomicBool = AtomicBool::new(false);
+/// When god mode's last refill was handed to the game (ms since start).
+static GOD_LAST: AtomicU64 = AtomicU64::new(0);
+/// How many times god mode refilled the health, and when it last logged.
+static GOD_REFILLS: AtomicU64 = AtomicU64::new(0);
+static GOD_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+fn millis_since_start() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Whether god mode's next refill is due.
+fn god_due() -> bool {
+    millis_since_start().saturating_sub(GOD_LAST.load(Relaxed)) >= GOD_EVERY.as_millis() as u64
+}
+
+/// God mode on or off, for the menu and the title's calls into ours.
+fn god_mode_set(on: bool) {
+    feed::set_god_mode(on);
+    feed::set_cheat_ticking(on);
 }
 
 /// A closure as the game's task queue takes it: the capture, the function
@@ -328,11 +543,16 @@ struct Closure {
 
 /// Hands `cheat` to the game's task queue 4, as its own cheat entry does.
 fn queue(base: usize, cheat: Cheat) {
-    let code = cheat.code();
-    let closure = Closure { data: &code, invoke: run, manage: base + COPY_U32, finish: base + NOTHING };
     tracing::info!(cheat = cheat.label(), thread = crate::title_settings::thread_id(), "title cheats: handed to the game's task queue");
     // Said before: inside the phase, the queue runs it at once.
     feed::cheat_outcome(cheat, Outcome::Waiting, "Handed to the game's update; waiting for it to run.".to_owned());
+    hand_to_game(base, cheat.code());
+}
+
+/// Hands the capture `code` (a cheat's, or [`GOD_TICK`]) to the game's
+/// task queue 4, for [`run`].
+fn hand_to_game(base: usize, code: u32) {
+    let closure = Closure { data: &code, invoke: run, manage: base + COPY_U32, finish: base + NOTHING };
     type RunInPhase = unsafe extern "system" fn(i32, *const Closure);
     // SAFETY: the game's queue function (its bytes compared at load), as its
     // cheat entry calls it, on one of its threads that has its queues; it
@@ -346,8 +566,14 @@ fn queue(base: usize, cheat: Cheat) {
 /// The game's update runs a cheat handed to it ([`queue`]).
 extern "system" fn run(code: *const u32) {
     // SAFETY: the capture the queue copied from ours.
-    let Some(cheat) = Cheat::from_code(unsafe { code.read() }) else { return };
+    let code = unsafe { code.read() };
     let base = BASE.load(Relaxed);
+    if code == GOD_TICK {
+        // (A panic must not unwind into the game's code.)
+        let _ = std::panic::catch_unwind(|| god_tick(base));
+        return;
+    }
+    let Some(cheat) = Cheat::from_code(code) else { return };
     // (A panic must not unwind into the game's code.)
     let done = std::panic::catch_unwind(|| apply(base, cheat)).unwrap_or_else(|_| Err("a panic in our code".to_owned()));
     match done {
@@ -398,7 +624,7 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
 /// game did, read back.
 fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
     let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
-    if ped == 0 && !matches!(cheat, Cheat::NextWeather | Cheat::SetHour(_)) {
+    if ped == 0 && !matches!(cheat, Cheat::NextWeather | Cheat::SetHour(_) | Cheat::GodMode(false)) {
         return Err("No player in the world yet (the game's player pointer is empty).".to_owned());
     }
     // SAFETY (each call below): the game's own function, its bytes compared
@@ -476,6 +702,267 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 _ => Ok("Set (the clock could not be read back).".to_owned()),
             }
         }
+        Cheat::SpawnVehicle(i) => spawn_vehicle(base, i),
+        Cheat::AddCash => add_cash(base),
+        Cheat::GodMode(on) => {
+            GOD.store(on, Relaxed);
+            god_mode_set(on);
+            if !on {
+                return Ok(format!("Off ({} refills while on).", GOD_REFILLS.load(Relaxed)));
+            }
+            GOD_REFILLS.store(0, Relaxed);
+            GOD_LAST.store(0, Relaxed);
+            Ok(match health(base, ped) {
+                Some((now, most)) => format!("On: the health ({now:.0} of {most:.0}) is refilled whenever it drops, at most every 250 ms."),
+                None => "On (the health could not be read).".to_owned(),
+            })
+        }
+    }
+}
+
+/// God mode's refill, on the game's update: the heal's refill when the
+/// health is below its most and the heal's guard allows it.
+fn god_tick(base: usize) {
+    if !GOD.load(Relaxed) {
+        return;
+    }
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    let Some(id) = (ped != 0).then(|| peek(ped + ENTITY_ID, 4)).flatten() else { return };
+    type Guard = unsafe extern "system" fn(u32) -> u8;
+    // SAFETY (both calls): the heal's guard and refill (compared at load),
+    // as the heal cheat calls them, on the game's update.
+    if unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) } & 1 != 0 {
+        return;
+    }
+    let Some((was, most)) = health(base, ped) else { return };
+    if was >= most {
+        return;
+    }
+    unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
+    let n = GOD_REFILLS.fetch_add(1, Relaxed) + 1;
+    let now = health(base, ped).map_or(f32::NAN, |h| h.0);
+    let text = format!("On: health refilled {n} times so far (the last {was:.0} -> {now:.0} of {most:.0}).");
+    // The log at most every 10 s (the refills can come several a second).
+    let ms = millis_since_start();
+    if ms.saturating_sub(GOD_LOGGED.load(Relaxed)) >= 10_000 {
+        GOD_LOGGED.store(ms, Relaxed);
+        tracing::info!(refills = n, was, now, most, "title cheats: god mode refilled the player's health");
+    }
+    feed::cheat_outcome(Cheat::GodMode(true), Outcome::Applied, text);
+}
+
+/// The free slots of the pool the spawner checks.
+fn spawn_pool_free(base: usize) -> Option<i64> {
+    let pool = peek(base + SPAWN_POOL, 8)? as usize;
+    Some(peek(pool + 0xc, 4)? as u32 as i64 - peek(pool + 0x10, 4)? as u32 as i64)
+}
+
+/// Names in a model's info, if any (read only for the log: what the
+/// vehicle is called is not known from the code).
+fn model_strings(info: usize) -> Vec<String> {
+    let Some(bytes) = (info != 0).then(|| read(info, 0x600)).flatten() else { return Vec::new() };
+    let mut out = Vec::new();
+    for run in bytes.split(|b| *b == 0) {
+        if (3..=24).contains(&run.len()) && run.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') && run.iter().any(u8::is_ascii_alphabetic) {
+            out.push(String::from_utf8_lossy(run).into_owned());
+            if out.len() == 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Spawns cheat vehicle `i` (in [`VEHICLES`]) with the game's spawner.
+fn spawn_vehicle(base: usize, i: u8) -> Result<String, String> {
+    let v = VEHICLES.get(usize::from(i)).ok_or("No such cheat vehicle.")?;
+    if v.guarded {
+        if peek(base + SPAWN_BLOCKED, 1).unwrap_or(0) != 0 {
+            return Err(format!("The game's own cheat {} does nothing now (its guard byte is set); not spawned.", v.number));
+        }
+        let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+        let kind = if vehicle == 0 { None } else { peek(vehicle + VEHICLE_KIND, 1) };
+        if let Some(kind) = kind.filter(|k| (12..=14).contains(k)) {
+            return Err(format!("The game's own cheat {} does nothing while you are in this kind of vehicle (kind {kind}); not spawned.", v.number));
+        }
+    }
+    type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
+    let mut index = NO_MODEL;
+    // SAFETY: the model registry's lookup (compared at load), as the
+    // spawner calls it; it writes the index into ours.
+    let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(v.hash, &mut index, 0) };
+    if index & NO_MODEL == NO_MODEL {
+        return Err(format!("The game has no model registered for cheat {}'s hash {:#018x} now; not spawned.", v.number, v.hash));
+    }
+    let before = spawn_pool_free(base);
+    if before.is_some_and(|free| free <= 4) {
+        return Err(format!("The game's pool is full ({} free; its spawner wants more than 4); not spawned.", before.unwrap_or(0)));
+    }
+    tracing::info!(
+        cheat = v.number,
+        wrapper = format_args!("+{:#x}", v.wrapper),
+        hash = format_args!("{:#018x}", v.hash),
+        model_index = index & NO_MODEL,
+        info = format_args!("{info:#x}"),
+        strings = ?model_strings(info),
+        "title cheats: the cheat vehicle's model, before the spawn"
+    );
+    type Spawn = unsafe extern "system" fn(u64);
+    // SAFETY: the game's spawner (compared at load) with the hash its own
+    // cheat passes, on the game's update, with a player (checked above).
+    unsafe { game::<Spawn>(base, SPAWN_VEHICLE)(v.hash) };
+    let after = spawn_pool_free(base);
+    let what = format!("cheat vehicle {} (model {:#018x}, index {})", v.number, v.hash, index & NO_MODEL);
+    Ok(match (before, after) {
+        (Some(was), Some(now)) if now < was => format!("Spawned {what} in front of you: the pool's free slots {was} -> {now}."),
+        (Some(was), Some(_)) => format!(
+            "Handed {what} to the game's spawner; no slot taken yet ({was} free). If nothing appears, the model was not loaded in time: click again."
+        ),
+        _ => format!("Handed {what} to the game's spawner (the pool could not be read back)."),
+    })
+}
+
+/// A reward package that gives cash and nothing else: its id, how much,
+/// and the area the cash goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CashPackage {
+    id: u32,
+    amount: i64,
+    area: u32,
+}
+
+/// The game's reward packages that give only cash: one output, the cash
+/// item, a positive amount, no condition or modifiers on it, and no
+/// inputs, removals or requirements on the package (the lists
+/// `+0x1ce8d10` goes through: +0x18 outputs of 0x30 bytes, +0x28 inputs,
+/// +0x38 removals, +0x48 requirements, each with a u16 count 8 bytes on).
+fn cash_packages(base: usize) -> Vec<CashPackage> {
+    let Some(table) = peek(base + REWARD_PACKAGES, 8).filter(|t| *t != 0) else { return Vec::new() };
+    let table = table as usize;
+    let (Some(entries), Some(count)) = (peek(table + 0x18, 8), peek(table + 0x20, 2)) else { return Vec::new() };
+    let Some(all) = read(entries as usize, count as usize * 0x70) else { return Vec::new() };
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let mut out = Vec::new();
+    for entry in all.chunks_exact(0x70) {
+        let id = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());
+        let package = &entry[8..];
+        if u16_at(package, 0x20) != 1 || u16_at(package, 0x30) != 0 || u16_at(package, 0x40) != 0 || u16_at(package, 0x50) != 0 {
+            continue;
+        }
+        let outputs = u64::from_le_bytes(package[0x18..0x20].try_into().unwrap_or_default()) as usize;
+        let Some(output) = (outputs != 0).then(|| read(outputs, 0x30)).flatten() else { continue };
+        let word = |at: usize| u32::from_le_bytes(output[at..at + 4].try_into().unwrap_or_default());
+        let amount = word(8) as i32;
+        if word(0) == CASH_ITEM && amount > 0 && word(0xc) == 0 && word(0x14) == 0 {
+            out.push(CashPackage { id, amount: i64::from(amount), area: word(4) });
+        }
+    }
+    out
+}
+
+/// The package Add cash gives: the largest at most [`CASH_TARGET`], else
+/// the smallest; and how many times.
+fn pick_cash_package(packages: &[CashPackage]) -> Option<(CashPackage, i64)> {
+    let best = packages
+        .iter()
+        .filter(|p| p.amount <= CASH_TARGET)
+        .max_by_key(|p| (p.amount, std::cmp::Reverse(p.id)))
+        .or_else(|| packages.iter().min_by_key(|p| (p.amount, p.id)))?;
+    let times = ((CASH_TARGET + best.amount - 1) / best.amount).clamp(1, CASH_MAX_GRANTS);
+    Some((*best, times))
+}
+
+/// `n` dollars, with thousands separators.
+fn dollars(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{}${out}", if n < 0 { "-" } else { "" })
+}
+
+/// A reward request as the game builds it (`+0x332fdd0`): the vtable, a
+/// zero, the reason, a zero byte, the package, the rest zero (two empty
+/// lists at +0x20 and +0x30).
+#[repr(C)]
+struct RewardRequest {
+    vtable: usize,
+    zero: u64,
+    reason: u32,
+    flag: u8,
+    pad: [u8; 3],
+    package: u32,
+    rest: [u32; 9],
+}
+
+/// Adds cash with the game's reward transaction.
+fn add_cash(base: usize) -> Result<String, String> {
+    type Inventory = unsafe extern "system" fn() -> usize;
+    type InventoryId = unsafe extern "system" fn(usize) -> u32;
+    type CashIn = unsafe extern "system" fn(u32, u32) -> i64;
+    type Grant = unsafe extern "system" fn(usize, *mut u32, *const RewardRequest, *mut u8);
+    // SAFETY: the game's getter (compared at load), on its update.
+    let inventory = unsafe { game::<Inventory>(base, PLAYER_INVENTORY)() };
+    if inventory == 0 {
+        return Err("The player has no inventory yet (the game's lookup gave none).".to_owned());
+    }
+    let id_fn = peek(inventory, 8).and_then(|vtable| peek(vtable as usize + 8, 8)).filter(|f| *f != 0).ok_or("The player's inventory cannot be read.")?;
+    // SAFETY: the inventory's vtable slot 1, its id, as the game's own
+    // payments call it (`+0x3d5e030`), on its update.
+    let inventory_id = unsafe { std::mem::transmute::<usize, InventoryId>(id_fn as usize)(inventory) };
+    let Some((package, times)) = pick_cash_package(&cash_packages(base)) else {
+        return Err("No reward package of the game's gives cash only (or the table could not be read); nothing given.".to_owned());
+    };
+    let mut areas = CASH_AREAS.to_vec();
+    if package.area != 0 && !areas.contains(&package.area) {
+        areas.push(package.area);
+    }
+    // SAFETY: the game's cash count (compared at load) for the inventory's
+    // id, as its payments read it, on its update.
+    let cash = || areas.iter().map(|area| unsafe { game::<CashIn>(base, CASH_IN)(inventory_id, *area) }).sum::<i64>();
+    let before = cash();
+    let refused_id = peek(base + NO_TRANSACTION, 4).map(|v| v as u32);
+    let request = RewardRequest {
+        vtable: base + REWARD_REQUEST,
+        zero: 0,
+        reason: REWARD_REASON,
+        flag: 0,
+        pad: [0; 3],
+        package: package.id,
+        rest: [0; 9],
+    };
+    let mut taken = 0;
+    for _ in 0..times {
+        let mut transaction = 0u32;
+        let mut flags = 0u8;
+        // SAFETY: the game's grant (compared at load), with a request laid
+        // out as its own (`+0x332fdd0`), on its update; it copies the
+        // request and writes the transaction id into ours.
+        unsafe { game::<Grant>(base, GRANT_REWARD)(inventory, &mut transaction, &request, &mut flags) };
+        if Some(transaction) != refused_id {
+            taken += 1;
+        }
+    }
+    let after = cash();
+    let what = format!("{taken} of {times} x the game's cash reward {:#010x} ({} each, area {:#010x})", package.id, dollars(package.amount), package.area);
+    tracing::info!(
+        before,
+        after,
+        package = format_args!("{:#010x}", package.id),
+        amount = package.amount,
+        times,
+        taken,
+        inventory_id = format_args!("{inventory_id:#x}"),
+        "title cheats: cash asked of the game's reward transactions"
+    );
+    match (taken, after - before) {
+        (0, _) => Err(format!("The game refused every transaction ({what}); cash stays {}.", dollars(before))),
+        (_, 0) => Ok(format!("The game took {what}; cash reads {} still: it should show after the game's next update.", dollars(before))),
+        (_, gained) => Ok(format!("Cash {} -> {} (+{}): {what}.", dollars(before), dollars(after), dollars(gained))),
     }
 }
 
@@ -516,6 +1003,64 @@ mod tests {
         assert_eq!(target(NEXT_WEATHER, 0xf8, 0xfc), WEATHER_TO);
         // lea rcx, [rip+d] at +0x26 of the clock's advance: its time.
         assert_eq!(target(ADVANCE_CLOCK, 0x29, 0x2d), CLOCK_TIME);
+        // The spawner's pool and player; the guarded wrappers' globals.
+        assert_eq!(target(SPAWN_VEHICLE, 0x62, 0x66), SPAWN_POOL);
+        assert_eq!(target(SPAWN_VEHICLE, 0x99, 0x9d), PLAYER_PED);
+        for wrapper in [0x301_1ce0, 0x301_3360] {
+            // cmp byte [rip+d], 0 (one immediate byte after the displacement).
+            assert_eq!(target(wrapper, 6, 0xb), SPAWN_BLOCKED);
+            assert_eq!(target(wrapper, 0x10, 0x14), PLAYER_VEHICLE);
+        }
+        // Each wrapper passes its hash (mov rcx, imm64) and its number (mov
+        // ecx, imm32), and is the one the table lists.
+        for v in &VEHICLES {
+            let b = bytes(CHECKS.iter().find(|c| c.at == v.wrapper).unwrap().hex);
+            let at = b.windows(2).position(|w| w == [0x48, 0xb9]).unwrap() + 2;
+            assert_eq!(u64::from_le_bytes(b[at..at + 8].try_into().unwrap()), v.hash, "{}", v.number);
+            let at = b.windows(1).rposition(|w| w == [0xb9]).unwrap() + 1;
+            assert_eq!(b[at], v.number);
+            assert_eq!(v.guarded, b[4] == 0x80);
+        }
+        assert_eq!(VEHICLES.len(), feed::CHEAT_VEHICLES.len());
+        for (v, (n, _)) in VEHICLES.iter().zip(feed::CHEAT_VEHICLES) {
+            assert_eq!(v.number, n);
+        }
+        // The inventory getter's player; the grant's refused id; the reward
+        // request's vtable (in the transaction and where the game builds
+        // it) and the packages' table (there and in the package's start).
+        assert_eq!(target(PLAYER_INVENTORY, 3, 7), PLAYER_PED);
+        assert_eq!(target(GRANT_REWARD, 0x53, 0x57), NO_TRANSACTION);
+        assert_eq!(target(0x1bd_fab0, 0x3c, 0x40), REWARD_REQUEST);
+        assert_eq!(target(0x332_fe45, 0xf, 0x13), REWARD_REQUEST);
+        assert_eq!(target(0x332_fe45, 3, 7), REWARD_PACKAGES);
+        assert_eq!(target(0x1ce_8d10, 0x6d, 0x71), REWARD_PACKAGES);
+        // The reason (mov dword [rsp+38h], imm32) and the cash item.
+        let request = bytes(CHECKS.iter().find(|c| c.at == 0x332_fe45).unwrap().hex);
+        assert_eq!(u32::from_le_bytes(request[0x24..0x28].try_into().unwrap()), REWARD_REASON);
+        let item = bytes(CHECKS.iter().find(|c| c.at == 0x2ee_6540).unwrap().hex);
+        assert_eq!(u32::from_le_bytes(item[4..8].try_into().unwrap()), CASH_ITEM);
+        assert_eq!(std::mem::size_of::<RewardRequest>(), 0x40);
+        assert_eq!(std::mem::offset_of!(RewardRequest, package), 0x18);
+    }
+
+    #[test]
+    fn dollars_have_separators() {
+        assert_eq!(dollars(0), "$0");
+        assert_eq!(dollars(999), "$999");
+        assert_eq!(dollars(100_000), "$100,000");
+        assert_eq!(dollars(-1_234_567), "-$1,234,567");
+    }
+
+    /// Add cash gives the largest cash-only package up to the target as
+    /// many times as reach it (at most 20), else the smallest once.
+    #[test]
+    fn the_cash_package_is_the_largest_up_to_the_target() {
+        let p = |id, amount| CashPackage { id, amount, area: 0 };
+        assert_eq!(pick_cash_package(&[]), None);
+        assert_eq!(pick_cash_package(&[p(1, 500), p(2, 5000), p(3, 250_000)]), Some((p(2, 5000), 20)));
+        assert_eq!(pick_cash_package(&[p(1, 100)]), Some((p(1, 100), 20)));
+        assert_eq!(pick_cash_package(&[p(1, 30_000)]), Some((p(1, 30_000), 4)));
+        assert_eq!(pick_cash_package(&[p(3, 250_000), p(4, 150_000)]), Some((p(4, 150_000), 1)));
     }
 
     /// Memory of our own standing in for the image: reserved as large as
@@ -527,7 +1072,7 @@ mod tests {
     impl Fake {
         fn new() -> Fake {
             // SAFETY: a reservation of our own.
-            let base = unsafe { VirtualAlloc(std::ptr::null(), PLAYER_VEHICLE + 0x1000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+            let base = unsafe { VirtualAlloc(std::ptr::null(), SPAWN_POOL + 0x1000, MEM_RESERVE, PAGE_READWRITE) } as usize;
             assert_ne!(base, 0);
             Fake { base }
         }
@@ -663,7 +1208,89 @@ mod tests {
         fake.write(WANTED_UP, &up);
         queue(b, Cheat::WantedUp);
         assert_eq!(feed::last_cheat_outcome(Cheat::WantedUp), Some((Outcome::Applied, "Wanted level 2 -> 3.".to_owned())));
-        drop(ped);
-        drop(component);
+
+        // A cheat vehicle: a "lookup" that writes model index 0x1234, a
+        // "spawner" that takes one slot of the pool (+0x10 up by one).
+        fake.write(MODEL_LOOKUP, &[0xc7, 0x02, 0x34, 0x12, 0, 0, 0x31, 0xc0, 0xc3]);
+        let mut pool = vec![0u8; 0x20];
+        pool[0xc] = 100;
+        pool[0x10] = 10;
+        fake.write(SPAWN_POOL, &(pool.as_ptr() as u64).to_le_bytes());
+        let mut spawn = vec![0x48, 0xb8];
+        spawn.extend((pool.as_ptr() as u64 + 0x10).to_le_bytes());
+        spawn.extend([0xff, 0x00, 0xc3]);
+        fake.write(SPAWN_VEHICLE, &spawn);
+        queue(b, Cheat::SpawnVehicle(1));
+        assert_eq!(
+            feed::last_cheat_outcome(Cheat::SpawnVehicle(0)),
+            Some((
+                Outcome::Applied,
+                "Spawned cheat vehicle 8 (model 0x3b9b283a5603d341, index 4660) in front of you: the pool's free slots 90 -> 89.".to_owned()
+            ))
+        );
+        // A full pool: refused before the spawner.
+        pool[0x10] = 97;
+        queue(b, Cheat::SpawnVehicle(1));
+        assert_eq!(feed::last_cheat_outcome(Cheat::SpawnVehicle(0)).map(|d| d.0), Some(Outcome::Refused));
+        // SAFETY: our vector (the fake spawner was not called).
+        assert_eq!(unsafe { std::ptr::read_volatile(&pool[0x10]) }, 97);
+
+        // Cash: an inventory whose vtable slot 1 gives id 77; a "cash count"
+        // that reads a value of ours for the first area; a "grant" that adds
+        // 5000 to it and gives transaction id 1; two packages, one of them
+        // cash only.
+        let mut cash = Box::new(1000i64);
+        let id_fn = 0x2000;
+        fake.write(id_fn, &[0xb8, 77, 0, 0, 0, 0xc3]);
+        let vtable = vec![0usize, b + id_fn];
+        let inventory = vec![vtable.as_ptr() as usize];
+        let mut get = vec![0x48, 0xb8];
+        get.extend((inventory.as_ptr() as u64).to_le_bytes());
+        get.push(0xc3);
+        fake.write(PLAYER_INVENTORY, &get);
+        let mut count = vec![0x31, 0xc0, 0x81, 0xfa];
+        count.extend(CASH_AREAS[0].to_le_bytes());
+        count.extend([0x75, 0x0d, 0x48, 0xb8]);
+        count.extend((&*cash as *const i64 as u64).to_le_bytes());
+        count.extend([0x48, 0x8b, 0x00, 0xc3]);
+        fake.write(CASH_IN, &count);
+        let mut grant = vec![0x48, 0xb8];
+        grant.extend((&mut *cash as *mut i64 as u64).to_le_bytes());
+        grant.extend([0x48, 0x81, 0x00]);
+        grant.extend(5000u32.to_le_bytes());
+        grant.extend([0xc7, 0x02, 1, 0, 0, 0, 0xc3]);
+        fake.write(GRANT_REWARD, &grant);
+        fake.write(NO_TRANSACTION, &[0; 4]);
+        let output = |item: u32| {
+            let mut o = vec![0u8; 0x30];
+            o[..4].copy_from_slice(&item.to_le_bytes());
+            o[4..8].copy_from_slice(&CASH_AREAS[0].to_le_bytes());
+            o[8..12].copy_from_slice(&5000u32.to_le_bytes());
+            o
+        };
+        let outputs = [output(CASH_ITEM), output(0x1234)];
+        let mut entries = vec![0u8; 2 * 0x70];
+        for (i, o) in outputs.iter().enumerate() {
+            let e = &mut entries[i * 0x70..];
+            e[..4].copy_from_slice(&(0x10 * (i as u32 + 1)).to_le_bytes());
+            e[0x20..0x28].copy_from_slice(&(o.as_ptr() as u64).to_le_bytes());
+            e[0x28] = 1;
+        }
+        let mut table = vec![0u8; 0x28];
+        table[0x18..0x20].copy_from_slice(&(entries.as_ptr() as u64).to_le_bytes());
+        table[0x20] = 2;
+        fake.write(REWARD_PACKAGES, &(table.as_ptr() as u64).to_le_bytes());
+        assert_eq!(cash_packages(b), vec![CashPackage { id: 0x10, amount: 5000, area: CASH_AREAS[0] }]);
+        queue(b, Cheat::AddCash);
+        assert_eq!(
+            feed::last_cheat_outcome(Cheat::AddCash),
+            Some((
+                Outcome::Applied,
+                "Cash $1,000 -> $101,000 (+$100,000): 20 of 20 x the game's cash reward 0x00000010 ($5,000 each, area 0x96f2de61).".to_owned()
+            ))
+        );
+        // SAFETY: our box, written by the fake grant.
+        assert_eq!(unsafe { std::ptr::read_volatile(&*cash) }, 101_000);
+        drop((ped, component, pool, vtable, inventory, outputs, entries, table));
     }
 }
