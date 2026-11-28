@@ -1,8 +1,9 @@
 //! Skipping the title's Bink movies (`VICTORY_SKIP_BINK`). The title's own
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
-//! skipped is put on its last frame before its first one is shown and no
-//! frame of it is decoded, so the title's own end-of-movie check ends it at
-//! once. On by default for the full-screen movies that do not loop (logos,
+//! skipped has its first frame decoded by the title's own call (so what the
+//! title draws over it has a picture under it) and is then put on its last
+//! frame, decoding nothing more, so the title's own end-of-movie check ends it
+//! at once. On by default for the full-screen movies that do not loop (logos,
 //! intros; `1`; narrower ones, the world's TVs and phone calls, play),
 //! `all` those that loop too (menu backgrounds, which then stay dark), `0`
 //! none.
@@ -91,6 +92,10 @@ const NAMES: [&str; 9] = [
     "BinkGoto",
 ];
 const CLOSE: usize = 0;
+const DO_FRAME: usize = 3;
+const DO_FRAME_ASYNC: usize = 4;
+const DO_FRAME_ASYNC_MULTI: usize = 5;
+const DO_FRAME_ASYNC_WAIT: usize = 6;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -110,8 +115,8 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and whether each is skipped.
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Open movies seen so far, and where each is ([`Phase`]).
+static MOVIES: Mutex<Option<HashMap<usize, Seen>>> = Mutex::new(None);
 /// When the wrappers were first bound (the title loading).
 static BOUND_AT: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -197,49 +202,71 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+/// Where a movie the title opened is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Not skipped: every call goes to the DLL.
+    Played,
+    /// Skipped, its first frame not decoded yet: the title's own decode of
+    /// it goes to the DLL ([`skip_decodes_first`]).
+    First,
+    /// Skipped, the title's asynchronous decode of its first frame started:
+    /// its wait goes to the DLL.
+    Started,
+    /// Skipped and on its last frame; the DLL is not called for it any more
+    /// (except to close it).
+    Settled,
+}
+
+/// A movie seen: its phase and the calls of the title's for it while its
+/// first frame was waited for.
+#[derive(Clone, Copy)]
+struct Seen {
+    phase: Phase,
+    calls: u32,
+}
+
+/// Calls of the title's for a skipped movie after which it is settled even
+/// if its first frame was never decoded (the title asks for a decode right
+/// after its first wait; 2 s of 60 calls a second).
+const FIRST_CALLS: u32 = 120;
+
+fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, Seen>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether a skipped movie's last frame is decoded once, so that what the
-/// title draws over it while it is shown has a picture under it
-/// (`VICTORY_SKIP_BINK_LAST`, on unless `0`). Without it the frame buffers
+/// Whether a skipped movie's first frame is decoded, by the title's own
+/// call for it, before the movie is put on its last frame
+/// (`VICTORY_SKIP_BINK_FIRST`, on unless `0`). Without it the frame buffers
 /// hold whatever they were made with: the title's opening credits, drawn
 /// over a 3840x2160 movie for its own 15 s, showed green and coloured noise
-/// (2026-11-28; fine with `VICTORY_SKIP_BINK=0`).
-fn skip_shows_last() -> bool {
+/// (2026-11-28; fine with `VICTORY_SKIP_BINK=0`). Seeking to the last frame
+/// and decoding that instead (`BinkGoto`) crashed in the DLL (a null mutex
+/// in its wait, `BinkGoto` -> `BinkWait`): the title's own decode is what
+/// the DLL is set up for.
+fn skip_decodes_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_BINK_LAST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_BINK_FIRST").is_none_or(|v| v != "0"))
 }
 
-/// Seeks the skipped `movie` to its last frame (`frames`, counted from 1)
-/// and decodes it, by the DLL's own `BinkGoto` and `BinkDoFrame`: once, on
-/// the first call of the title's for it, before anything was decoded.
-fn show_last_frame(movie: *mut Movie, frames: u32) {
-    const GOTO: usize = 8;
-    const DO_FRAME: usize = 3;
-    if ORIGINALS[GOTO].load(Ordering::Acquire) == 0 || ORIGINALS[DO_FRAME].load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let began = std::time::Instant::now();
-    forward(GOTO, movie, frames as usize, 0, 0);
-    forward(DO_FRAME, movie, 0, 0, 0);
-    tracing::info!(
-        frames,
-        ms = began.elapsed().as_millis() as u64,
-        "Bink movie skipped: its last frame decoded once, for what the title draws over it (VICTORY_SKIP_BINK_LAST)"
-    );
+/// What a wrapper does with a call.
+#[derive(PartialEq, Eq, Debug)]
+enum Action {
+    /// Calls the DLL (a movie played, or a skipped one's first decode).
+    Forward,
+    /// Answers for the DLL.
+    Skip,
 }
 
-/// Whether `movie` is skipped, deciding it the first time; a skipped movie
-/// is (kept) on its last frame.
-fn skipped(movie: *mut Movie) -> bool {
+/// What wrapper `i` does for `movie`, deciding whether it is skipped the
+/// first time. A settled movie is (kept) on its last frame.
+fn decide(i: usize, movie: *mut Movie) -> Action {
     if movie.is_null() {
-        return false;
+        return Action::Forward;
     }
     let mut movies = movies();
     let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
+    let seen = movies.entry(movie as usize).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -258,21 +285,64 @@ fn skipped(movie: *mut Movie) -> bool {
             skip,
             "Bink movie"
         );
-        if skip && skip_shows_last() {
-            show_last_frame(movie, m.frames);
-        }
-        skip
+        let phase = match (skip, skip_decodes_first()) {
+            (false, _) => Phase::Played,
+            (true, true) => Phase::First,
+            (true, false) => Phase::Settled,
+        };
+        Seen { phase, calls: 0 }
     });
-    if skip {
-        // SAFETY: as above; the title reads these fields, the DLL does not
-        // run for this movie any more (except to close it).
-        unsafe {
-            let frames = (*movie).frames;
-            (*movie).frame_num = frames;
-            (*movie).last_frame_num = frames;
+    let action = match (seen.phase, i) {
+        (Phase::Played, _) => Action::Forward,
+        // The first decode: synchronous, or an asynchronous one started.
+        (Phase::First, DO_FRAME | DO_FRAME_ASYNC | DO_FRAME_ASYNC_MULTI) => Action::Forward,
+        (Phase::Started, DO_FRAME_ASYNC_WAIT) => Action::Forward,
+        _ => Action::Skip,
+    };
+    if matches!(seen.phase, Phase::First | Phase::Started) && action == Action::Skip {
+        seen.calls += 1;
+        if seen.calls >= FIRST_CALLS {
+            tracing::warn!(phase = ?seen.phase, "Bink movie skipped without its first frame decoded: no decode was asked for");
+            seen.phase = Phase::Settled;
         }
     }
-    skip
+    if seen.phase == Phase::Settled {
+        settle(movie);
+    }
+    action
+}
+
+/// Moves `movie` on after the DLL ran export `i` for it: a skipped movie
+/// whose first frame is decoded (`result` nonzero for an asynchronous
+/// wait: finished) is settled on its last frame.
+fn decoded(i: usize, movie: *mut Movie, result: usize) {
+    let mut movies = movies();
+    let Some(seen) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize))) else {
+        return;
+    };
+    let next = match (seen.phase, i) {
+        (Phase::First, DO_FRAME) => Phase::Settled,
+        (Phase::First, DO_FRAME_ASYNC | DO_FRAME_ASYNC_MULTI) => Phase::Started,
+        (Phase::Started, DO_FRAME_ASYNC_WAIT) if result != 0 => Phase::Settled,
+        (phase, _) => phase,
+    };
+    if next == Phase::Settled && seen.phase != Phase::Settled {
+        tracing::info!("Bink movie skipped: its first frame decoded, now on its last (VICTORY_SKIP_BINK_FIRST)");
+        settle(movie);
+    }
+    seen.phase = next;
+}
+
+/// Puts a skipped `movie` on its last frame, where the title's own
+/// end-of-movie check ends it.
+fn settle(movie: *mut Movie) {
+    // SAFETY: as in [`decide`]; the title reads these fields, the DLL does
+    // not run for this movie any more (except to close it).
+    unsafe {
+        let frames = (*movie).frames;
+        (*movie).frame_num = frames;
+        (*movie).last_frame_num = frames;
+    }
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -283,14 +353,19 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
 }
 
 /// Generates the wrapper of export `$i` (in [`NAMES`]): it answers
-/// `$skipped` for a skipped movie and calls the DLL for any other.
+/// `$skipped` for a skipped movie and calls the DLL for any other (and for
+/// a skipped one's first decode).
 macro_rules! wrapper {
-    ($name:ident, $i:literal, $skipped:expr) => {
+    ($name:ident, $i:expr, $skipped:expr) => {
         extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-            if skipped(movie) {
+            if decide($i, movie) == Action::Skip {
                 return $skipped;
             }
-            forward($i, movie, a, b, c)
+            let result = forward($i, movie, a, b, c);
+            if !movie.is_null() {
+                decoded($i, movie, result);
+            }
+            result
         }
     };
 }
@@ -360,6 +435,12 @@ mod tests {
         unsafe { (*movie).frame_num += 1 };
         0
     }
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(1);
+    extern "system" fn dll_done(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        DONE.load(Ordering::Relaxed)
+    }
     extern "system" fn dll_close(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CLOSED.fetch_add(1, Ordering::Relaxed);
         0
@@ -397,6 +478,7 @@ mod tests {
         let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
         let close = bind(Mode::NotLooping, dll, "BinkClose", dll_close);
         let do_async = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncMulti", dll_wait);
+        let async_wait = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncWait", dll_done);
         assert_ne!(wait as usize, dll_wait as *const () as usize);
         // A second Bink DLL keeps its own exports.
         assert_eq!(
@@ -404,19 +486,44 @@ mod tests {
             0x2000
         );
 
-        // A movie that plays once is on its last frame at its first wait,
-        // and stays there; the DLL is not called until it is closed.
+        // A movie that plays once has its first frame decoded by the
+        // title's own (asynchronous) decode, then is on its last frame and
+        // stays there; the DLL is not called for it again until it is
+        // closed.
         let mut intro = movie(300, 0);
         // (A full-screen intro: narrower ones play in the world.)
         intro.width = 3840;
         intro.height = 2160;
         let intro_ptr: *mut Movie = &mut *intro;
         assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
+        assert_eq!(intro.frame_num, 1);
+        assert_eq!(do_async(intro_ptr, 0, 0, 0), 7);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(next(intro_ptr, 0, 0, 0), 0);
+        assert_eq!(intro.frame_num, 1);
+        // Not finished yet: still waited for; then finished.
+        DONE.store(0, Ordering::Relaxed);
+        assert_eq!(async_wait(intro_ptr, 0, 0, 0), 0);
+        assert_eq!(intro.frame_num, 1);
+        DONE.store(1, Ordering::Relaxed);
+        assert_eq!(async_wait(intro_ptr, 0, 0, 0), 1);
         assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
         assert_eq!(do_async(intro_ptr, 0, 0, 0), 1);
+        assert_eq!(async_wait(intro_ptr, 0, 0, 0), 1);
         assert_eq!(next(intro_ptr, 0, 0, 0), 0);
         assert_eq!(intro.frame_num, 300);
-        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(WAITS.load(Ordering::Relaxed), 2);
+
+        // One whose decode is never asked for is settled all the same.
+        let mut logo = movie(90, 0);
+        logo.width = 3840;
+        let logo_ptr: *mut Movie = &mut *logo;
+        for _ in 0..FIRST_CALLS {
+            assert_eq!(wait(logo_ptr, 0, 0, 0), 0);
+        }
+        assert_eq!(logo.frame_num, 90);
+        close(logo_ptr, 0, 0, 0);
 
         // A looping one plays.
         let mut menu = movie(120, WILL_LOOP);
@@ -424,7 +531,7 @@ mod tests {
         assert_eq!(wait(menu_ptr, 0, 0, 0), 7);
         next(menu_ptr, 0, 0, 0);
         assert_eq!(menu.frame_num, 2);
-        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
 
         // So does a 1920x1080 one that plays once (a TV channel, a phone
         // call's face), whatever the mode.
@@ -436,7 +543,7 @@ mod tests {
 
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 3);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
         assert!(movies().as_ref().unwrap().is_empty());
 
         // With `all`, looping movies are skipped too (decided per movie,
@@ -445,6 +552,9 @@ mod tests {
         let mut menu = movie(120, WILL_LOOP);
         let menu_ptr: *mut Movie = &mut *menu;
         assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
+        assert_eq!(menu.frame_num, 1);
+        do_async(menu_ptr, 0, 0, 0);
+        assert_eq!(async_wait(menu_ptr, 0, 0, 0), 1);
         assert_eq!(menu.frame_num, 120);
         close(menu_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
