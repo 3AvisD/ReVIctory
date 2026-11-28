@@ -1015,6 +1015,16 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState) {
             if ui.add_enabled(n > 0, egui::Button::new(RichText::new("Revert").size(13.5)).corner_radius(8.0).min_size(vec2(0.0, 28.0))).clicked() {
                 state.title_edits.clear();
             }
+            // A change the game's settings update has not taken (in the
+            // game it runs while loading only): made at the next frame.
+            let waiting = matches!(settings.done, Some((super::feed::Outcome::Waiting, _, _)));
+            if editable
+                && waiting
+                && !super::feed::title_settings_forced()
+                && ui.add(egui::Button::new(RichText::new("Force apply").size(13.5)).corner_radius(8.0).min_size(vec2(0.0, 28.0))).clicked()
+            {
+                super::feed::force_title_settings();
+            }
             let changed: Vec<_> = settings.knobs.iter().filter(|k| k.value != k.start).collect();
             if editable && !changed.is_empty() && ui.add(egui::Button::new(RichText::new("Launch values").size(13.5)).corner_radius(8.0).min_size(vec2(0.0, 28.0))).clicked() {
                 super::feed::request_title_settings(changed.iter().map(|k| (k.name, k.start)).collect());

@@ -155,6 +155,27 @@ pub(crate) fn request_title_settings(changes: Vec<(&'static str, u32)>) {
     title_settings_outcome(Outcome::Waiting, "Asked; waiting for the game's settings update to take it.".to_owned());
 }
 
+/// The menu's "Force apply": the waiting change may be made at the next
+/// call of the title's into our layer on any of its threads (its frame
+/// wait, its input reading), not only on the thread its settings update
+/// last ran on. In the game that update runs while loading only, and that
+/// thread never calls into ours afterwards: a change waited for ever.
+static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The menu forces the waiting change ([`FORCE`]).
+pub(crate) fn force_title_settings() {
+    if PENDING.load(Relaxed) {
+        tracing::info!("menu: the waiting change of the title's quality levels is forced (made at the title's next call into ours, on its frame or input thread)");
+        FORCE.store(true, Relaxed);
+        title_settings_outcome(Outcome::Waiting, "Forced; making it at the game's next frame.".to_owned());
+    }
+}
+
+/// Whether the waiting change is forced ([`FORCE`]).
+pub fn title_settings_forced() -> bool {
+    FORCE.load(Relaxed)
+}
+
 /// Whether a change waits (one load: the title's settings update asks
 /// every frame).
 #[inline]
@@ -167,6 +188,7 @@ pub fn take_title_settings_request() -> Option<Vec<(&'static str, u32)>> {
     if !PENDING.swap(false, Relaxed) {
         return None;
     }
+    FORCE.store(false, Relaxed);
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
@@ -192,5 +214,14 @@ mod tests {
         assert!(title_settings_pending());
         assert_eq!(take_title_settings_request(), Some(vec![("localShadowQuality", 3)]));
         assert_eq!(take_title_settings_request(), None);
+        // (One test: the request is shared.) Forcing needs a waiting
+        // change, and taking it ends the force.
+        force_title_settings();
+        assert!(!title_settings_forced());
+        request_title_settings(vec![("hairQuality", 1)]);
+        force_title_settings();
+        assert!(title_settings_forced());
+        assert_eq!(take_title_settings_request(), Some(vec![("hairQuality", 1)]));
+        assert!(!title_settings_forced());
     }
 }

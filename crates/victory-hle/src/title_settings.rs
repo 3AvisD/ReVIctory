@@ -199,7 +199,15 @@ fn title_thread_point() {
     let thread = UPDATE_THREAD.load(Relaxed);
     let since_update = now_ms().saturating_sub(UPDATE_LAST_MS.load(Relaxed));
     let waited = victory_gpu::overlay::feed::title_settings_request_age().unwrap_or_default();
-    if thread == 0 || thread != thread_id() || since_update < 1000 || waited < Duration::from_millis(1500) {
+    // The menu's "Force apply": on whichever of the title's threads calls
+    // first (its frame wait or input reading), as long as the update is not
+    // running right now (it ran at least a second ago).
+    let forced = victory_gpu::overlay::feed::title_settings_forced();
+    if forced {
+        if thread == 0 || since_update < 1000 {
+            return;
+        }
+    } else if thread == 0 || thread != thread_id() || since_update < 1000 || waited < Duration::from_millis(1500) {
         return;
     }
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -217,7 +225,7 @@ fn title_thread_point() {
     let Some(changes) = victory_gpu::overlay::feed::take_title_settings_request() else {
         return;
     };
-    tracing::info!(thread, since_update_s = since_update / 1000, "title settings: the game's settings update has not run lately; the change is made on its thread at a call of the title's into ours");
+    tracing::info!(thread, on = thread_id(), forced, since_update_s = since_update / 1000, "title settings: the game's settings update has not run lately; the change is made at a call of the title's into ours");
     take(base, manager as usize as *mut u8, &changes, Path::Fallback);
 }
 
