@@ -101,7 +101,7 @@ these conditions but chosen in code, and the Graphics page's texts are missing: 
 ## 3. Changing settings while the game runs
 
 The settings manager (reached as the object whose interface `*(*[+0xaad3ce0]+8)` returns the
-live settings through vfunc +0x48; vtable `+0x6194c50`) keeps several copies of the settings
+live settings through vfunc +0x48; vtable `+0x6194cc0`, not `+0x6194c50` as first written: the getter +0x5073a10 is at +0x6194d08) keeps several copies of the settings
 wrapper (0x6f8 bytes each, the `rage__fwSystemSettingsCollection` at +0x450 in each):
 
 | mgr+ | |
@@ -114,14 +114,14 @@ wrapper (0x6f8 bytes each, the `rage__fwSystemSettingsCollection` at +0x450 in e
 | 0x2470/0x2478 | preset map: joaat(name) -> preset (read by `+0x1d704f0`; who fills it not traced) |
 | 0x2488 / 0x2489 / 0x248b | flags: apply 0xf40 / `+0x22437a0` (probably saves settings.xml) / deferred apply pending |
 
-- **Request** (`+0x2244bf0`, thunk `+0x22427f0`, vtable slot +0xb0): if the new settings differ
-  from the current ones (`+0x5925ae0`), `+0x22429a0` (slot +0x110, `+0x22448c0`) decides whether
+- **Request** (`+0x2244bf0`, thunk `+0x22427f0`, vtable slot +0x40): if the new settings differ
+  from the current ones (`+0x5925ae0`), `+0x22429a0` (slot +0xa0, `+0x22448c0`) decides whether
   the change needs a deferred apply. If not: copy to +0xf40, set +0x2488. If so: copy to +0x1638,
   set +0x248b and call `[+0x75de450]` vfunc +0x98.
-- **Per-update** (`+0xcab420`, slot +0x88): +0x2488 -> `+0x2246720` applies +0xf40 through
+- **Per-update** (`+0xcab420`, slot +0x18, called through `+0xcab240` by the system update `+0xcab0f0` and a task `+0x22b1ee0` registers; whether it runs every frame in play is not known: the overlay counts its calls): +0x2488 -> `+0x2246720` applies +0xf40 through
   `SetSystemSettingsAndApply` (+0x1d70c40) unless a deferred apply is pending; +0x2489 ->
   `+0x22437a0`.
-- **Deferred** (`+0x22429d0`, slot +0x118): +0x248b -> apply +0x1638, clear flags.
+- **Deferred** (`+0x22429d0`, slot +0xa8): +0x248b -> apply +0x1638, clear flags.
 - `SetSystemSettingsAndApply` copies the settings, tells the listeners at +0x2450 (old, new), and
   calls the apply function `+0x22434a0`. Listeners rebuild what depends on the settings (~50,
   registered by `+0x21b7a40`: render size, sun shadow map, GI...; `docs/title-patch-candidates.md`,
@@ -217,7 +217,11 @@ for one look in the menu (and the settings probe's log line after changing it).
   before the update looks at +0x2488. The copy function (`+0x1d70750`) copies field by field and
   the one string (+0x668, `+0x47eb00`) by value, so a byte copy of the current wrapper is a valid
   argument and can be freed after. The update's, the thunk's and the request's bytes are
-  compared at load, the manager's vtable slot +0xb0 before each call.
+  compared at load, the manager's vtable slot +0x40 before each call. If the update has not run
+  for a second while a change waits 1.5 s, the change is made on the thread the update last ran
+  on, at the title's next frame wait or input reading, and applied there as the update would
+  (`+0x2246720`, then +0x2488 cleared; `VICTORY_TITLE_SETTINGS_FALLBACK`, on unless `0`). The
+  levels are read back 1.5 s later and the menu says whether they held.
 - If in-game graphics control is wanted later, the realistic routes are the console's own
   graphics-mode slider (section 5) and, beyond it, a layer-side switch built on the request
   function (section 3) with the levels `VICTORY_TITLE_QUALITY` already knows.

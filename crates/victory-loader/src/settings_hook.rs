@@ -6,15 +6,17 @@
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets;
 //! docs/title-menus.md, section 3):
 //!
-//! - Its settings manager (vtable +0x6194c50) keeps the current settings
+//! - Its settings manager (vtable +0x6194cc0) keeps the current settings
 //!   wrapper at +0x848 (0x6f8 bytes; the settings collection at +0x450 of
 //!   it, where the quality levels are: `title_quality::KNOBS`).
 //! - The request (+0x2244bf0, through the thunk +0x22427f0 in vtable slot
-//!   +0xb0): `request(manager, wrapper)` compares the wrapper with the
+//!   +0x40): `request(manager, wrapper)` compares the wrapper with the
 //!   current one; if it differs, it copies it (field by field, its one
 //!   string by value) to +0xf40 and sets the flag +0x2488, or, for a change
 //!   that must wait, to +0x1638 with the flag +0x248b.
-//! - The update (+0xcab420, slot +0x88), once a frame on the title's
+//! - The update (+0xcab420, slot +0x18; called through +0xcab240 from the
+//!   game's system updates, +0xcab0f0, and a task registered by +0x22b1ee0),
+//!   on the title's
 //!   thread: with +0x2488 set it applies +0xf40 (`SetSystemSettingsAndApply`:
 //!   the current copy, the ~50 listeners that remake render targets, the
 //!   apply function) and clears the flag.
@@ -49,9 +51,32 @@ pub struct Layout {
 pub const PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
 
 /// The manager's vtable and the slots of the update and the request.
-pub const VTABLE_AT: usize = 0x619_4c50;
-pub const UPDATE_SLOT: usize = 0x88;
-pub const REQUEST_SLOT: usize = 0xb0;
+///
+/// The vtable starts at +0x6194cc0, not +0x6194c50 as first written down:
+/// the getter's slot +0x48 (+0x5073a10, which the settings probe finds in
+/// the live manager) is at +0x6194d08, the update at +0x6194cd8 (slot
+/// +0x18, which the per-frame `jmp [vtable+18h]` of +0xcab240 takes), the
+/// request's thunk at +0x6194d00 (slot +0x40). With the old base the
+/// request was refused as "not the manager expected" every time.
+pub const VTABLE_AT: usize = 0x619_4cc0;
+pub const UPDATE_SLOT: usize = 0x18;
+pub const REQUEST_SLOT: usize = 0x40;
+/// The getter's slot and function (+0x48: `lea rax, [rcx+848h]`).
+pub const SETTINGS_OF_SLOT: usize = 0x48;
+pub const SETTINGS_OF_AT: usize = 0x507_3a10;
+/// The manager's global (the manager is `[[+0xaad3ce0] + 8]`).
+pub const MANAGER_AT: usize = 0xaad_3ce0;
+/// The function the update calls with +0x2488 set: applies +0xf40 unless
+/// a deferred apply waits (`SetSystemSettingsAndApply(manager, +0xf40)`),
+/// and the flags.
+pub const APPLY_REQUESTED_AT: usize = 0x224_6720;
+pub const APPLY_FLAG: usize = 0x2488;
+pub const DEFERRED_FLAG: usize = 0x248b;
+/// Its bytes: `cmp byte [rcx+248bh], 0 ; jz +1 ; ret ; lea rdx, [rcx+0f40h]
+/// ; xor r8d, r8d ; jmp SetSystemSettingsAndApply`.
+pub const APPLY_REQUESTED_HEAD: [u8; 21] = [
+    0x80, 0xb9, 0x8b, 0x24, 0x00, 0x00, 0x00, 0x74, 0x01, 0xc3, 0x48, 0x8d, 0x91, 0x40, 0x0f, 0x00, 0x00, 0x45, 0x31, 0xc0, 0xe9,
+];
 /// The current settings wrapper in the manager, its size, and the
 /// collection in it.
 pub const CURRENT: usize = 0x848;
@@ -185,12 +210,37 @@ pub unsafe fn apply_asked(base: usize, size: usize, callback: usize) {
             Err(why)
         }
     };
+    if state.is_ok() {
+        // SAFETY: as the caller says (a read of the image).
+        let same = unsafe { crate::constant_ring::matches(base, size, APPLY_REQUESTED_AT, &APPLY_REQUESTED_HEAD) };
+        let _ = APPLY_REQUESTED_SAME.set(same == Ok(true));
+    }
     let _ = STATE.set(state);
+}
+
+static APPLY_REQUESTED_SAME: OnceLock<bool> = OnceLock::new();
+
+/// Whether the function that applies a requested change (+0x2246720) is
+/// the one expected (compared at load): the fallback may call it.
+pub fn apply_requested_known() -> bool {
+    APPLY_REQUESTED_SAME.get().copied().unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slots as the image has them (read in Ghidra): the update at
+    /// +0x6194cd8, the request's thunk at +0x6194d00, the getter at
+    /// +0x6194d08.
+    #[test]
+    fn the_vtable_slots_are_the_images() {
+        assert_eq!(VTABLE_AT + UPDATE_SLOT, 0x619_4cd8);
+        assert_eq!(VTABLE_AT + REQUEST_SLOT, 0x619_4d00);
+        assert_eq!(VTABLE_AT + SETTINGS_OF_SLOT, 0x619_4d08);
+        assert_eq!(&APPLY_REQUESTED_HEAD[2..4], &(DEFERRED_FLAG as u16).to_le_bytes());
+        assert_eq!(&APPLY_REQUESTED_HEAD[13..17], &0xf40u32.to_le_bytes());
+    }
 
     #[test]
     fn the_title_layout_is_consistent() {
@@ -200,7 +250,7 @@ mod tests {
         // The request starts by comparing with the current wrapper.
         assert_eq!(&TITLE.request_head[11..18], &[0x48, 0x81, 0xc1, 0x48, 0x08, 0x00, 0x00]);
         assert_eq!(u32::from_le_bytes(TITLE.request_head[14..18].try_into().unwrap()) as usize, CURRENT);
-        assert!(COLLECTION + 0x2a8 <= WRAPPER_LEN);
+        const { assert!(COLLECTION + 0x2a8 <= WRAPPER_LEN) };
     }
 
     #[test]

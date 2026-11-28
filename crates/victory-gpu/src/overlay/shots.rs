@@ -180,6 +180,7 @@ fn every_tab_is_drawn_and_written() {
         .map(|(name, value)| super::feed::TitleKnob { name, value, start: value, max: 7 })
         .collect(),
         Ok(()),
+        (5_412, Some(0.0)),
     );
     super::feed::publish(
         "Streaming",

@@ -891,11 +891,24 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState) {
                 super::feed::request_title_settings(changed.iter().map(|k| (k.name, k.start)).collect());
             }
         });
-        if let Some((what, at)) = &settings.done
-            && at.elapsed().as_secs_f32() < 8.0
-        {
-            note(ui, what, TEAL);
+        // What came of the last change: kept while it waits or was refused,
+        // a while once applied.
+        if let Some((outcome, what, at)) = &settings.done {
+            use super::feed::Outcome;
+            let age = at.elapsed().as_secs_f32();
+            match outcome {
+                Outcome::Waiting => note(ui, &format!("{what} ({age:.0} s)"), AMBER),
+                Outcome::Refused => note(ui, what, BAD),
+                Outcome::Applied if age < 20.0 => note(ui, what, TEAL),
+                Outcome::Applied => {}
+            }
         }
+        let update = match settings.update {
+            (0, _) | (_, None) => "The game's settings update has not run since the start: changes wait for it.".to_owned(),
+            (n, Some(ago)) if ago < 2.0 => format!("The game's settings update runs ({n} times so far)."),
+            (n, Some(ago)) => format!("The game's settings update ran {n} times, the last {ago:.0} s ago."),
+        };
+        ui.label(RichText::new(update).size(10.5).color(FAINT));
         ui.label(RichText::new(format!("read {:.0} s ago", settings.at.elapsed().as_secs_f32())).size(10.5).color(FAINT));
     });
     for (name, age, rows) in super::feed::sections() {

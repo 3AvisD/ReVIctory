@@ -207,6 +207,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // A change of the title's settings the overlay's menu asked for may be
+    // taken here, on the title's thread (one load while none waits).
+    #[cfg(windows)]
+    crate::overlay::feed::title_thread_point();
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
