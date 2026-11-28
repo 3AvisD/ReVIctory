@@ -102,9 +102,11 @@ pub struct Options {
     /// The reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_STANDIN`)
     /// after each `CS_TemporalResolve2_Opaque` of the frame: the estimate's
     /// share, the most, the least and whether views with sky keep the title's
-    /// (1; 0: not, to see what it does indoors), with the cells and points as
-    /// the capture has them (recorded with `VICTORY_AMBIENT=<share>`).
-    pub reflect: Option<[f32; 4]>,
+    /// (1; 0: not, to see what it does indoors), and whether that counts only
+    /// where the title's own light is the sky's (1, `VICTORY_REFLECT_SKYLIT`;
+    /// 0: as before), with the cells and points as the capture has them
+    /// (recorded with `VICTORY_AMBIENT=<share>`).
+    pub reflect: Option<[f32; 5]>,
     /// The stand-in for the indirect light the capture has reads the depth
     /// from this place of the title's table instead (dwords into the table of
     /// root parameter 0: `crate::ambient::DEPTH` before and after a fix).
@@ -2436,7 +2438,7 @@ impl Player {
             .collect();
         // The reflections' stand-in: after the reflections' resolve, with
         // the buffers the stand-in for the indirect light had in the capture.
-        let reflect = o.reflect.and_then(|[level, most, least, outdoors]| {
+        let reflect = o.reflect.and_then(|[level, most, least, outdoors, skylit]| {
             let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
                 report.notes.push("--reflect: the capture has no stand-in for the indirect light (record with VICTORY_AMBIENT=<share>)".into());
                 return None;
@@ -2448,7 +2450,7 @@ impl Player {
                 .filter(|p| self.program_names(p).iter().any(|n| n.contains("CS_TemporalResolve2_Opaque")))
                 .map(|p| p.id)
                 .collect();
-            let words = crate::ambient::reflect_words_gated(level, most, least, ambient.size, outdoors);
+            let words = crate::ambient::reflect_words_gated(level, most, least, ambient.size, outdoors, skylit > 0.0);
             Some((ambient, resolves, words))
         });
         let mut reflected = 0;
@@ -2546,7 +2548,7 @@ impl Player {
                     replaced += n;
                 }
                 if let Some((ambient, resolves, words)) = &reflect {
-                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::REFLECTED[0]);
+                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::REFLECTED[0], crate::ambient::SKY_PROBE);
                     (cmds, n) = edit::reflect(cmds, resolves, ambient, words, at);
                     reflected += n;
                 }
@@ -2673,6 +2675,22 @@ impl Player {
         let scale = float(&stats, crate::ambient::SCALE_AT);
         let at = crate::ambient::CELLS_AT as usize * 16;
         let shown = luma([0, 4, 8].map(|o| float(&cells, at + o)));
+        // The sky probe's light as the reflections' passes found it (the
+        // sky-lit test; its fourth word 0: not read).
+        let probe = [0, 4, 8].map(|o| float(&stats, crate::ambient::PROBE_AT + o));
+        let probe_read = float(&stats, crate::ambient::PROBE_AT + 12) > 0.0;
+        let probe = if probe_read {
+            format!(
+                "; the sky probe's light {:.4} {:.4} {:.4} (luminance {:.4}), the title's own light against it {:.4}",
+                probe[0],
+                probe[1],
+                probe[2],
+                luma(probe),
+                title / luma(probe).max(1e-6)
+            )
+        } else {
+            "; the sky probe not read".to_owned()
+        };
         // The fill light the points have (the mean of each channel, the
         // fourth part of each of their three float4s), away from the bright
         // region the replayer may add (cells 40-45 x 14-17 of 64x36: points
@@ -2692,7 +2710,7 @@ impl Player {
         let mean = |(sum, n): (f64, u32)| sum / f64::from(n.max(1));
         Ok(Some(format!(
             "the title's own light (median of its diffuse resolve) {title:.4} from {places} places; the screen's slow mean {shown:.4}; ratio {:.3}; \
-             the cells scaled by {scale:.3}; fill light at the points {:.5} away from the bright region's place, {:.5} next to it",
+             the cells scaled by {scale:.3}; fill light at the points {:.5} away from the bright region's place, {:.5} next to it{probe}",
             title / shown.max(1e-6),
             mean(away),
             mean(near)
@@ -3947,9 +3965,9 @@ impl Player {
             report.notes.extend(notes);
         }
         self.picture(o, &mut report)?;
-        if o.ambient.is_some() {
+        if o.ambient.is_some() || o.reflect.is_some() {
             match self.ambient_found() {
-                Ok(Some(found)) => report.notes.push(format!("--ambient: {found}")),
+                Ok(Some(found)) => report.notes.push(format!("--ambient/--reflect: {found}")),
                 Ok(None) => report.notes.push("--ambient: the capture has no stand-in for the indirect light".into()),
                 Err(e) => report.notes.push(format!("--ambient: not read back: {e:#}")),
             }

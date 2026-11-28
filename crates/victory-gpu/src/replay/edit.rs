@@ -1179,7 +1179,8 @@ pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
 /// wait, the stand-in's root signature, `words` as root constants, the
 /// depth's and the reflections' views (where the title's tables have them:
 /// `depth` and `image`, root parameter and dwords into the table, the table
-/// a place in the heap in the root constant `4 + parameter`), the buffers,
+/// a place in the heap in the root constant `4 + parameter`; and the sky
+/// probe's, `probe`, where the table has one, else the depth's again), the buffers,
 /// the sky shares' pass and the bound, a wait; then the compute root
 /// signature, arguments and pipeline the list had, again. How many times.
 pub fn reflect(
@@ -1187,7 +1188,7 @@ pub fn reflect(
     resolves: &HashSet<u32>,
     ambient: &Ambient,
     words: &[u32; 15],
-    (depth, image): ((u8, u32), (u8, u32)),
+    (depth, image, probe): ((u8, u32), (u8, u32), (u8, u32)),
 ) -> (Vec<Cmd>, u32) {
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     let mut n = 0;
@@ -1231,6 +1232,7 @@ pub fn reflect(
         if heap == NONE {
             continue;
         }
+        let probe = place(probe).unwrap_or(depth);
         n += 1;
         let wait = || Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: 0 }] };
         let view = |param, res| Cmd::RootView { graphics: false, kind: slot::UAV, param, va: Va::At { res, offset: 0 } };
@@ -1245,6 +1247,7 @@ pub fn reflect(
             view(4, ambient.points),
             view(5, ambient.stats),
             view(6, REFLECT_SKIES),
+            Cmd::Table { graphics: false, param: 7, heap, slot: probe },
             Cmd::Pipeline { pso: REFLECT_SKY },
             Cmd::Dispatch { groups: [20, 45, 1] },
             wait(),
@@ -1295,11 +1298,13 @@ mod tests {
             go(),
         ];
         let resolves = HashSet::from([7]);
-        let (out, n) = reflect(cmds, &resolves, &ambient, &[0; 15], ((0, 448), (1, 128)));
+        let (out, n) = reflect(cmds, &resolves, &ambient, &[0; 15], ((0, 448), (1, 128), (0, 832)));
         assert_eq!(n, 1);
         // Depth at 1000 + 448 / 8, the reflections at 2000 + 128 / 8.
         assert!(out.contains(&Cmd::Table { graphics: false, param: 1, heap: 5, slot: 1056 }));
         assert!(out.contains(&Cmd::Table { graphics: false, param: 2, heap: 5, slot: 2016 }));
+        // The sky probe at 1000 + 832 / 8.
+        assert!(out.contains(&Cmd::Table { graphics: false, param: 7, heap: 5, slot: 1104 }));
         let back = out.iter().rposition(|c| *c == Cmd::RootSignature { graphics: false, root: 3 }).unwrap();
         assert_eq!(&out[back + 1..back + 3], &[title, Cmd::Pipeline { pso: 7 }]);
         assert_eq!(out.iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count(), 3);
