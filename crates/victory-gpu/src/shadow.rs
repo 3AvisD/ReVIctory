@@ -4510,7 +4510,7 @@ impl Shadow {
                 let copied = self.copy_stale(from, to, now, &written);
                 #[cfg(feature = "diagnostics")]
                 UPDATE_NS[1].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                self.refresh_check(from, to, now, &written);
+                self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -4540,7 +4540,7 @@ impl Shadow {
     /// destinations make) and the card reads old bytes there: said with
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
-    fn refresh_check(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) {
+    fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
@@ -4568,19 +4568,6 @@ impl Shadow {
                     if *times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
-                            // What decided the refresh of this page: the
-                            // asking's answer for it, when the copy last took
-                            // it, the range taken whole, the runtime's table,
-                            // and the guards at every address that shows its
-                            // physical page.
-                            let page = at / PAGE;
-                            let answered = written.iter().find(|w| w.0 == page).map(|w| w.1);
-                            let taken = self.copied.lock().unwrap_or_else(|e| e.into_inner()).get(page - start / PAGE).copied();
-                            let ranged = self.ranged(from, to);
-                            let views: Vec<String> = crate::inplace::pages_of(page * PAGE)
-                                .into_iter()
-                                .map(|view| format!("{view:#x}:{}", crate::watch::block_state(view)))
-                                .collect();
                             tracing::warn!(
                                 said,
                                 copy = self.id,
@@ -4590,15 +4577,6 @@ impl Shadow {
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
                                 on_the_card = self.card.is_some(),
                                 window = self.window,
-                                asking = now,
-                                answered = ?answered,
-                                taken = ?taken,
-                                ranged,
-                                stamp = ?crate::soft::stamp_of(page),
-                                here = %crate::watch::block_state(page * PAGE),
-                                views = ?views,
-                                title_zeros = title[..n].iter().all(|&b| b == 0),
-                                copy_zeros = copy.iter().all(|&b| b == 0),
                                 "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
