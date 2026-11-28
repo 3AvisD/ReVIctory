@@ -198,6 +198,9 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
+    # The title's cache-flush list in the call of the lists around it (play-20261128-041402 against
+    # 041610: 29.0 against 27.8 fps median, the submit thread 29-30 against 32-33 ms a frame).
+    $settings.VICTORY_TITLE_SUBMIT_MERGE = '1'
     # (With -SoftPages only: they came with the builds whose streaming was reworked, after 11:55.)
     if ($SoftPages) { $settings.VICTORY_INDIRECT_BATCH_WIDE = '1'; $settings.VICTORY_CLAMP_SCAN = '1'; $settings.VICTORY_JOIN_SEND = '1' }
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
