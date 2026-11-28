@@ -313,6 +313,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_pump::apply_asked(image.base(), size) };
     }
+    // The title's submission thread puts its cache-flush list in the call of
+    // the lists around it (VICTORY_TITLE_SUBMIT_MERGE; off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+    }
     // The title's streaming limits sized for the console
     // (VICTORY_TITLE_STREAM_RING, VICTORY_TITLE_TEX_JOB_CAPS; each off
     // without it): more batches in its ring, bigger texture job lists.

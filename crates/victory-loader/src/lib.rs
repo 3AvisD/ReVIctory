@@ -35,6 +35,7 @@ pub mod resolve;
 pub mod stream_limits;
 pub mod settings_hook;
 pub mod stream_pump;
+pub mod submit_merge;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
