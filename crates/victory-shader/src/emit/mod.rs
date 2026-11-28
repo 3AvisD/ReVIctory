@@ -219,6 +219,18 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the ray-tracing node test reads the second half of a 128-byte box
+/// node through the first half's copy of title memory when both lie in one
+/// 64 KiB page (all but nodes that start in a page's last 64 bytes), instead
+/// of looking at the directory and taking a copy's view again
+/// (`VICTORY_BVH_PAGE_REUSE=0`: always looked at again, as before). The
+/// same bytes either way. Part of the translation: the shader cache keys on
+/// it when it is set.
+pub fn bvh_page_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
+}
+
 /// The f32 denormal mode a translation declares (DXIL's `fp32-denorm-mode`
 /// on the entry), `VICTORY_F32_DENORM`: unset, none (DXIL's "any": the
 /// driver picks, as before); `ftz` flushes them, as the console does (every
