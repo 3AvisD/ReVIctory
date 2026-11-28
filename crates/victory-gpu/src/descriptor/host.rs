@@ -5402,11 +5402,10 @@ fn make_twinned(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // Cube array views: the translator takes every cube sample
-                // as one of a cube (`victory_shader` `cube_direction`, a
-                // shortcut: the console's face operand adds 8 x the slice),
-                // so a shader that reads cube k > 0 of an array (a reflection
-                // probe's, say) reads cube 0, and a face it does not know.
+                // Cube array views: the translator reads them as cube arrays
+                // where the code shows one (`victory_shader` `emit/cube.rs`,
+                // `VICTORY_CUBE_ARRAYS`; before, as a 2D array through this
+                // cube array view, reading cube 0 and a face it did not know).
                 // Each distinct shape said once (the first 32), with how many
                 // such views were made: whether the title has any.
                 #[cfg(feature = "diagnostics")]

@@ -1142,6 +1142,9 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube array SRV of one level (face size, cubes, texels in
+    /// D3D subresource order: cube 0's six faces first).
+    CubeArray(u32, u32, &'a [[f32; 4]]),
     /// A square RGBA32F 2D texture SRV with levels (size, mip count, texels
     /// level by level).
     Mipped(u32, u16, &'a [[f32; 4]]),
@@ -1318,10 +1321,11 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture(..) | View::Cube(..) | View::Mipped(..) => {
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) | View::Mipped(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                            View::CubeArray(n, cubes, t) => (n, n, t, 6 * cubes, 1),
                             View::Mipped(n, mips, t) => (n, n, t, 1, mips),
                             _ => unreachable!(),
                         };
@@ -1383,9 +1387,24 @@ impl Host {
                                 },
                             },
                         };
+                        let cubes = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                    MipLevels: 1,
+                                    NumCubes: faces / 6,
+                                    ..Default::default()
+                                },
+                            },
+                            ..cube
+                        };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            if matches!(*v, View::CubeArray(..)) {
+                                Some(&cubes as *const _)
+                            } else {
+                                (faces == 6).then_some(&cube as *const _)
+                            },
                             at,
                         );
                         keep.push(tex);
