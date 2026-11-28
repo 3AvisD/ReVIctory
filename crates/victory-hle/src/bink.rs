@@ -2,7 +2,8 @@
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
-//! once. On by default for the movies that do not loop (logos, intros; `1`),
+//! once. On by default for the full-screen movies that do not loop (logos,
+//! intros; `1`; narrower ones, the world's TVs and phone calls, play),
 //! `all` those that loop too (menu backgrounds, which then stay dark), `0`
 //! none.
 //!
@@ -107,6 +108,38 @@ static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// When the wrappers were first bound (the title loading).
+static BOUND_AT: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// The narrowest movie that is skipped (`VICTORY_SKIP_BINK_WIDTH`, 2560;
+/// `0`: any). The title's intro is a full-screen 3840x2160 movie; its
+/// in-game TV channels and the faces of phone calls are 1920x1080 Bink
+/// movies that do not loop either (151 to 10,391 frames), played onto
+/// textures in the world: skipped too, the TV showed garbage and the caller
+/// was silent (run play-20261127-200851; the house's TV opened 45 s in,
+/// before the intro had ended, so no time window tells them apart).
+fn skip_width() -> u32 {
+    static WIDTH: OnceLock<u32> = OnceLock::new();
+    *WIDTH.get_or_init(|| std::env::var("VICTORY_SKIP_BINK_WIDTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2560))
+}
+
+/// Seconds after the title is loaded during which movies are skipped
+/// (`VICTORY_SKIP_BINK_S`; unset or `0`: the whole run).
+fn skip_window() -> Option<std::time::Duration> {
+    static WINDOW: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let s = std::env::var("VICTORY_SKIP_BINK_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        (s > 0.0).then(|| std::time::Duration::from_secs_f64(s))
+    })
+}
+
+/// Whether a movie first played now is still in the window of skipped ones.
+fn in_skip_window() -> bool {
+    match (skip_window(), BOUND_AT.get()) {
+        (Some(window), Some(at)) => at.elapsed() < window,
+        _ => true,
+    }
+}
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -129,6 +162,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
     if mode == Mode::Off || !is_bink || address == 0 {
         return address;
     }
+    BOUND_AT.get_or_init(std::time::Instant::now);
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
         return address;
     };
@@ -169,7 +203,12 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = m.frames > 0 && (!looping || MODE.load(Ordering::Relaxed) == Mode::All as u8);
+        // Looping ones only with `all`; ones that play once only if full
+        // screen ([`skip_width`]: narrower ones are the world's TVs and
+        // phone calls).
+        let skip = m.frames > 0
+            && if looping { MODE.load(Ordering::Relaxed) == Mode::All as u8 } else { m.width >= skip_width() }
+            && in_skip_window();
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -324,6 +363,9 @@ mod tests {
         // A movie that plays once is on its last frame at its first wait,
         // and stays there; the DLL is not called until it is closed.
         let mut intro = movie(300, 0);
+        // (A full-screen intro: narrower ones play in the world.)
+        intro.width = 3840;
+        intro.height = 2160;
         let intro_ptr: *mut Movie = &mut *intro;
         assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
         assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
@@ -340,9 +382,17 @@ mod tests {
         assert_eq!(menu.frame_num, 2);
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
 
+        // So does a 1920x1080 one that plays once (a TV channel, a phone
+        // call's face), whatever the mode.
+        let mut tv = movie(4363, 0);
+        let tv_ptr: *mut Movie = &mut *tv;
+        assert_eq!(wait(tv_ptr, 0, 0, 0), 7);
+        assert_eq!(tv.frame_num, 1);
+        close(tv_ptr, 0, 0, 0);
+
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 3);
         assert!(movies().as_ref().unwrap().is_empty());
 
         // With `all`, looping movies are skipped too (decided per movie,
