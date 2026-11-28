@@ -1878,16 +1878,19 @@ impl State {
     /// memory of placed textures), its root views, and the vertex and index
     /// buffers of a draw. Views a shader picks from the heap by index are
     /// not known here.
+    /// With `watched` false, for the stale check alone
+    /// (`VICTORY_STALE_DRAW`, `crate::watchdraw::stale_bound`): the buffer
+    /// ranges only, not the texture slots and memory.
     #[cfg(feature = "diagnostics")]
-    fn watch_bound(&self, list: &HostList, p: &HostPipeline, compute: bool, indexed: bool) {
-        use crate::watchdraw::Read;
-        let copy = |address: u64, len: u64| -> Option<Read> {
+    fn watch_bound(&self, list: &HostList, p: &HostPipeline, compute: bool, indexed: bool, watched: bool) {
+        use crate::watchdraw::{Read, What};
+        let copy = |address: u64, len: u64, what: What| -> Option<Read> {
             let shadow = crate::shadow::find(address, len.max(1))?;
             let len = len.min(shadow.left(address));
             Some(if shadow.in_place() {
                 Read::InPlace(address as usize, len as usize)
             } else {
-                Read::Copy(shadow, address as usize, len as usize)
+                Read::Copy(shadow, address as usize, len as usize, what)
             })
         };
         let mut reads = Vec::new();
@@ -1905,7 +1908,8 @@ impl State {
                     };
                     // A texture's slot: what the host slot shows against the
                     // title's record, now and at the submission.
-                    if crate::descriptor::host::is_texture_view(&view)
+                    if watched
+                        && crate::descriptor::host::is_texture_view(&view)
                         && let Some(heap) = self.heap_of(handle)
                         && let (Some(host), Some(index)) = (heap.host(), heap.index(handle))
                         && index < host.count()
@@ -1928,10 +1932,13 @@ impl State {
                         }));
                     }
                     match &view {
-                        View::Constant(address, size) => reads.extend(copy(*address, u64::from(*size))),
+                        View::Constant(address, size) => reads.extend(copy(*address, u64::from(*size), What::of_view(&view))),
                         View::Sampler(_) | View::ConsoleSampler(_) => {}
                         _ => {
                             if let Some(View::Placed(false, resource, desc)) = crate::descriptor::host::placed_texture(&view) {
+                                if !watched {
+                                    continue;
+                                }
                                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                                 let first = crate::resource::first_mip(&desc);
                                 if let Some(len) = crate::resource::placed_bytes_from(&resource, first) {
@@ -1941,7 +1948,7 @@ impl State {
                                 if shadow.in_place() {
                                     Read::InPlace(address as usize, len as usize)
                                 } else {
-                                    Read::Copy(shadow.clone(), address as usize, len as usize)
+                                    Read::Copy(shadow.clone(), address as usize, len as usize, What::of_view(&view))
                                 }
                             }) {
                                 reads.push(read);
@@ -1955,21 +1962,36 @@ impl State {
             if let Root::View(address) = *root
                 && address != 0
             {
-                reads.extend(copy(address, 1 << 16));
+                reads.extend(copy(address, 1 << 16, What::of("root view")));
             }
         }
         if !compute {
             for s in 0..32 {
                 let v = self.vertex[s];
                 if p.slots & 1 << s != 0 && v.address != 0 && v.size != 0 {
-                    reads.extend(copy(v.address, u64::from(v.size)));
+                    let what = What { kind: "vertex buffer", slot: s as u32, stride: v.stride, format: 0 };
+                    reads.extend(copy(v.address, u64::from(v.size), what));
                 }
             }
             if indexed && self.index.address != 0 && self.index.size != 0 {
-                reads.extend(copy(self.index.address, u64::from(self.index.size)));
+                let what = What { kind: "index buffer", slot: 0, stride: 0, format: self.index.format };
+                reads.extend(copy(self.index.address, u64::from(self.index.size), what));
             }
         }
-        crate::watchdraw::bound(list, reads, p.name.as_str());
+        if crate::watchdraw::stale_level() > 0 {
+            crate::watchdraw::stale_bound(list, &reads, self.pipeline);
+        }
+        if watched {
+            crate::watchdraw::bound(list, reads, p.name.as_str());
+        }
+    }
+
+    /// Whether [`State::watch_bound`] is wanted for a draw of `p`: a watched
+    /// program's, or any with the stale check (`VICTORY_STALE_DRAW`). Which.
+    #[cfg(feature = "diagnostics")]
+    fn watching(p: &HostPipeline) -> Option<bool> {
+        let watched = p.stages.iter().any(|s| s.shader.watched);
+        (watched || crate::watchdraw::stale_level() > 0).then_some(watched)
     }
 
     /// Brings the host list up to date for a draw; false if the draw cannot
@@ -1999,8 +2021,8 @@ impl State {
             return false;
         }
         #[cfg(feature = "diagnostics")]
-        if p.stages.iter().any(|s| s.shader.watched) {
-            self.watch_bound(list, p, false, indexed);
+        if let Some(watched) = Self::watching(p) {
+            self.watch_bound(list, p, false, indexed, watched);
         }
         let l = &list.list;
         // Vertex buffers the input layout reads: unless the host list was
@@ -3685,8 +3707,8 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        if p.stages.iter().any(|s| s.shader.watched) {
-            self.watch_bound(list, p, true, false);
+        if let Some(watched) = Self::watching(p) {
+            self.watch_bound(list, p, true, false, watched);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));

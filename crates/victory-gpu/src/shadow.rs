@@ -4622,6 +4622,28 @@ impl Shadow {
         }
     }
 
+    /// Diagnostics (`crate::watchdraw`'s stale reads): what the copy is, and
+    /// what decides the refresh of the page at title address `at`: where the
+    /// copy lies, whether it is watched, the asking after which the copy last
+    /// took the page, and the ranges taken whole that hold it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn stale_story(&self, at: usize) -> String {
+        let start = self.start as usize;
+        let taken = at
+            .checked_sub(start / PAGE * PAGE)
+            .and_then(|off| self.copied.lock().unwrap_or_else(|e| e.into_inner()).get(off / PAGE).copied());
+        let ranged = self.ranged(at, at + 1);
+        format!(
+            "copy {} {start:#x}+{:#x}: on the card {}, window {}, watched {}, written by shaders {}, page taken after asking {taken:?}, range taken whole after {ranged}",
+            self.id,
+            self.len,
+            self.card.is_some(),
+            self.window,
+            self.watched.load(Ordering::Relaxed),
+            self.written(),
+        )
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.

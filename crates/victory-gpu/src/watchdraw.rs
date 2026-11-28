@@ -67,8 +67,9 @@ pub(crate) fn watched(container: &[u8], stage: &str, hash: &str) -> bool {
 /// What a watched draw reads.
 #[derive(Clone)]
 pub(crate) enum Read {
-    /// A range of a copy of title memory: the copy, address, bytes.
-    Copy(Arc<Shadow>, usize, usize),
+    /// A range of a copy of title memory: the copy, address, bytes, and
+    /// what reads it.
+    Copy(Arc<Shadow>, usize, usize, What),
     /// A range the card reads in place: address, bytes.
     InPlace(usize, usize),
     /// The memory of a texture: address, bytes.
@@ -121,7 +122,7 @@ impl Read {
     }
     fn place(&self) -> (usize, usize) {
         match self {
-            Read::Copy(_, a, n) | Read::InPlace(a, n) | Read::Texture(a, n) => (*a, *n),
+            Read::Copy(_, a, n, _) | Read::InPlace(a, n) | Read::Texture(a, n) => (*a, *n),
             Read::Slot(s) => (s.heap ^ (s.index as usize) << 1, 1),
         }
     }
@@ -132,8 +133,10 @@ impl Read {
 /// address at first, they were never found: a submission takes the list by
 /// value, `crate::list::Detached`, and the address it is submitted from is
 /// another. play-20261127-200349: draws recorded, nothing looked at.)
+/// With [`stale_level`], the buffer ranges every draw of the list reads
+/// ([`stale_bound`]).
 #[derive(Default)]
-pub(crate) struct Noted(Mutex<(u64, Vec<Read>)>);
+pub(crate) struct Noted(Mutex<(u64, Vec<Read>)>, Mutex<StaleNotes>);
 
 /// Since the summary: watched draws recorded, per parity.
 static DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -248,6 +251,10 @@ fn unlike(title: &[u8], copy: &[u8]) -> Option<(usize, usize)> {
 /// The refreshes of a submission of `lists` are done: their watched reads
 /// are compared with title memory.
 pub(crate) fn submitted(lists: &[&HostList]) {
+    if stale_level() > 0 {
+        let taken: Vec<Stale> = lists.iter().flat_map(|l| l.watched.take_stale()).collect();
+        look_stale(taken);
+    }
     if texts().is_empty() {
         return;
     }
@@ -271,7 +278,7 @@ fn look(taken: Vec<(u64, Read)>) {
         let kind = read.kind();
         let counts = &COUNTS[parity][kind];
         let (from, n) = match &read {
-            Read::Copy(shadow, address, len) => {
+            Read::Copy(shadow, address, len, _) => {
                 let Some((_, start, size)) = shadow.watch_view() else {
                     continue;
                 };
@@ -456,9 +463,382 @@ fn summary() {
     );
 }
 
+// Stale reads (`VICTORY_STALE_DRAW`): every draw's buffer reads, against title
+// memory, at their submission.
+//
+// A mesh drawn torn into spikes, the rest of the model right (the parked van's
+// rear door, play-20261128-022635 with `VICTORY_SOFT_PAGES=1`), is a vertex,
+// index or structured buffer read stale, half updated or from the wrong place.
+// `VICTORY_REFRESH_CHECK` looks after a refresh that asked the guards, at the
+// first 256 bytes of each 64 KiB block, and never where a refresh was said to
+// copy nothing without asking (`VICTORY_QUICK_CLEAN`, the journal, ranges
+// refreshed in front); `VICTORY_WATCH_DRAW` looks at the reads of programs
+// named beforehand. This looks at what every draw and dispatch reads from a
+// copy of title memory (vertex and index buffers, the buffer views of its
+// tables, its root views), each range once a submission, once the
+// submission's refreshes are done, whatever decided them. A range unlike title
+// memory twice in a row, its title bytes unchanged between (a refresh came
+// between and left the copy as it was), is said with what reads it and what
+// decided its refresh. Unlike once is counted only: the title wrote it between
+// the refresh and the look.
+
+/// `VICTORY_STALE_DRAW`: 0 (unset) off; `1` the ranges that lie in part in
+/// pages the runtime's table shows (`crate::soft`) or in view memory (the
+/// title's page pool and its other aliases: `crate::inplace`); `all` every
+/// range read from a copy. `VICTORY_STALE_DRAW_KB` (256) is the most compared
+/// of a range at a look; a longer one is compared a window at a time, the
+/// window moving on after a look that found it alike.
+pub(crate) fn stale_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_STALE_DRAW").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("all" | "2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
+            tracing::info!(
+                level,
+                most_kb = stale_most() >> 10,
+                "stale reads (VICTORY_STALE_DRAW): the buffer ranges draws read are compared with title memory at their submission (1: those in the table's pages or in view memory; all: every one)"
+            );
+        }
+        level
+    })
+}
+
+/// The most bytes of a range compared at a look.
+fn stale_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_STALE_DRAW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&kb| kb > 0)
+            .unwrap_or(256)
+            << 10
+    })
+}
+
+/// The 64 KiB pages of the runtime's table and of the guards.
+const PAGE: usize = 64 << 10;
+
+/// What reads a range of a copy: the kind of view, the vertex buffer slot,
+/// the stride (of a vertex buffer, or of a structured view's elements) and
+/// the format (of an index buffer or a typed view).
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct What {
+    pub(crate) kind: &'static str,
+    pub(crate) slot: u32,
+    pub(crate) stride: u32,
+    pub(crate) format: u32,
+}
+
+impl What {
+    pub(crate) fn of(kind: &'static str) -> What {
+        What { kind, ..What::default() }
+    }
+
+    /// A view of a descriptor table's.
+    pub(crate) fn of_view(view: &crate::descriptor::View) -> What {
+        use crate::descriptor::View;
+        if let View::Constant(..) = view {
+            return What::of("constant buffer view");
+        }
+        let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+        match crate::descriptor::host::view_elements(view) {
+            Some((stride, raw, format)) => What {
+                kind: match (unordered, raw, stride > 0) {
+                    (false, true, _) => "raw SRV",
+                    (false, false, true) => "structured SRV",
+                    (false, false, false) => "typed SRV",
+                    (true, true, _) => "raw UAV",
+                    (true, false, true) => "structured UAV",
+                    (true, false, false) => "typed UAV",
+                },
+                slot: 0,
+                stride,
+                format,
+            },
+            None => What::of(if unordered { "UAV" } else { "SRV" }),
+        }
+    }
+}
+
+/// A range a draw reads, for the stale check: the copy, address, bytes, what
+/// reads it, the pipeline (title object) and the frame it was recorded in.
+pub(crate) struct Stale {
+    shadow: Arc<Shadow>,
+    address: usize,
+    len: usize,
+    what: What,
+    pipeline: usize,
+    frame: u64,
+}
+
+/// What a list's draws read, for the stale check: each range once.
+#[derive(Default)]
+pub(crate) struct StaleNotes {
+    frame: u64,
+    reads: Vec<Stale>,
+    seen: std::collections::HashSet<(usize, usize, usize)>,
+}
+
+/// The most ranges a list notes.
+const STALE_MOST_NOTES: usize = 1 << 15;
+
+/// A draw or dispatch of `list` with `pipeline` reads `reads` (the copies'
+/// ranges among them are noted).
+pub(crate) fn stale_bound(list: &HostList, reads: &[Read], pipeline: usize) {
+    let frame = crate::frame::current();
+    let mut notes = list.watched.1.lock().unwrap_or_else(|e| e.into_inner());
+    // A list reset unsent: what it noted is of no use.
+    if notes.frame + 8 < frame {
+        *notes = StaleNotes::default();
+    }
+    if notes.reads.is_empty() {
+        notes.frame = frame;
+    }
+    for read in reads {
+        let Read::Copy(shadow, address, len, what) = read else { continue };
+        if notes.reads.len() >= STALE_MOST_NOTES {
+            break;
+        }
+        if *len > 0 && notes.seen.insert((Arc::as_ptr(shadow) as usize, *address, *len)) {
+            notes.reads.push(Stale { shadow: shadow.clone(), address: *address, len: *len, what: *what, pipeline, frame });
+        }
+    }
+}
+
+impl Noted {
+    /// The ranges noted for the stale check; none from here on.
+    fn take_stale(&self) -> Vec<Stale> {
+        std::mem::take(&mut *self.1.lock().unwrap_or_else(|e| e.into_inner())).reads
+    }
+}
+
+/// What the stale check knows of a range from its last look: the title
+/// bytes' hash, whether the copy was unlike them, how many looks in a row it
+/// was with the title bytes unchanged, the look's submission and frame, and
+/// the window looked at.
+#[derive(Clone, Copy, Default)]
+struct StaleSeen {
+    hash: u64,
+    unlike: bool,
+    row: u32,
+    submission: u64,
+    frame: u64,
+    window: usize,
+}
+
+impl StaleSeen {
+    /// The window of a range of `windows` to look at now: the same while the
+    /// copy is unlike, else the next.
+    fn window(&self, windows: usize) -> usize {
+        if self.submission == 0 || windows <= 1 {
+            0
+        } else if self.unlike {
+            self.window.min(windows - 1)
+        } else {
+            (self.window + 1) % windows
+        }
+    }
+
+    /// The looks in a row the copy is unlike title memory, with this one
+    /// (`unlike`, title bytes `hash` in `window`, at `submission`): one more
+    /// than before if the last look was unlike too, of the same window and
+    /// title bytes, at an earlier submission (a refresh came between); 1 if
+    /// it is unlike only now; 0 if alike.
+    fn row(&self, unlike: bool, hash: u64, window: usize, submission: u64) -> u32 {
+        if !unlike {
+            0
+        } else if self.unlike && self.submission != 0 && self.submission != submission && self.window == window && self.hash == hash {
+            self.row + 1
+        } else if self.unlike && self.submission == submission && self.window == window && self.hash == hash {
+            // Read twice in one submission: as it was.
+            self.row
+        } else {
+            1
+        }
+    }
+}
+
+static STALE_SEEN: Mutex<Option<HashMap<(u64, usize, usize), StaleSeen>>> = Mutex::new(None);
+static STALE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+/// Since the summary: ranges looked at, of them unlike title memory, of
+/// those found stale (unlike twice in a row, title bytes unchanged), bytes
+/// compared; ranges left out (not in the table's pages nor view memory, at
+/// level 1), ranges left out under shader writes not landed yet.
+static STALE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STALE_TOLD: AtomicU64 = AtomicU64::new(0);
+
+fn look_stale(taken: Vec<Stale>) {
+    let level = stale_level();
+    let submission = STALE_SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+    let most = stale_most();
+    let mut held = STALE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = held.get_or_insert_with(HashMap::new);
+    let mut title = Vec::new();
+    for s in taken {
+        let Some((data, start, size)) = s.shadow.watch_view() else { continue };
+        let start = start as usize;
+        let (from, to) = (s.address.max(start), (s.address + s.len).min(start + size as usize));
+        if from >= to {
+            continue;
+        }
+        if s.shadow.writes_pending_in(from, to) {
+            STALE_COUNTS[5].fetch_add(1, Relaxed);
+            continue;
+        }
+        let table = crate::soft::any(from, to);
+        let view = crate::inplace::cover(from, to - from) != crate::inplace::Cover::None;
+        if level < 2 && !table && !view {
+            STALE_COUNTS[4].fetch_add(1, Relaxed);
+            continue;
+        }
+        let entry = seen.entry((s.shadow.id(), from, to - from)).or_default();
+        let window = entry.window((to - from).div_ceil(most));
+        let lo = from + window * most;
+        let n = most.min(to - lo);
+        title.clear();
+        title.resize(n, 0);
+        crate::host::copy_mapped(title.as_mut_ptr(), lo as *const u8, n, false);
+        // SAFETY: inside the copy's CPU side (cut to it above).
+        let copy = unsafe { std::slice::from_raw_parts(data.add(lo - start), n) };
+        STALE_COUNTS[0].fetch_add(1, Relaxed);
+        STALE_COUNTS[3].fetch_add(n as u64, Relaxed);
+        let hash = hash(&title);
+        let found = unlike(&title, copy);
+        let row = entry.row(found.is_some(), hash, window, submission);
+        *entry = StaleSeen { hash, unlike: found.is_some(), row, submission, frame: s.frame, window };
+        let Some((at, bytes)) = found else { continue };
+        STALE_COUNTS[1].fetch_add(1, Relaxed);
+        if row < 2 {
+            continue;
+        }
+        if row == 2 {
+            STALE_COUNTS[2].fetch_add(1, Relaxed);
+        }
+        if row != 2 && !row.is_power_of_two() {
+            continue;
+        }
+        let told = STALE_TOLD.fetch_add(1, Relaxed);
+        if told >= 64 && !told.is_power_of_two() {
+            continue;
+        }
+        tell_stale(&s, (from, to), (lo, &title, copy), (at, bytes), row, table, view);
+    }
+    let frame = crate::frame::current();
+    if seen.len() > 1 << 18 {
+        seen.retain(|_, v| v.frame + 600 > frame);
+    }
+    drop(held);
+    stale_summary();
+}
+
+/// Says a stale range: what reads it, where, and what decided its refresh.
+fn tell_stale(s: &Stale, (from, to): (usize, usize), (lo, title, copy): (usize, &[u8], &[u8]), (at, bytes): (usize, usize), row: u32, table: bool, view: bool) {
+    let address = lo + at;
+    let page = address / PAGE;
+    let piece = |b: &[u8]| {
+        let a = (page * PAGE).max(lo) - lo;
+        let e = ((page + 1) * PAGE).min(lo + b.len()) - lo;
+        b[a..e].iter().all(|&x| x == 0)
+    };
+    let word = |b: &[u8]| {
+        let w = at & !3;
+        b.get(w..w + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let pages = from / PAGE..to.div_ceil(PAGE);
+    let table_pages = pages.clone().filter(|p| crate::soft::any(p * PAGE, p * PAGE + 1)).count();
+    let views: Vec<String> = crate::inplace::pages_of(page * PAGE)
+        .into_iter()
+        .map(|other| format!("{other:#x}:{}", crate::watch::block_state(other)))
+        .collect();
+    let (_, stamp_frame) = crate::soft::texture_pages(page * PAGE, PAGE);
+    let program = crate::pipeline::host_pipeline(s.pipeline as crate::object::This).map_or_else(|| "?".to_string(), |p| p.name.clone());
+    let (_, start, _) = s.shadow.watch_view().unwrap_or((std::ptr::null(), 0, 0));
+    let offset = s.address.saturating_sub(start as usize);
+    tracing::warn!(
+        program,
+        recorded_frame = s.frame,
+        frame = crate::frame::current(),
+        view = s.what.kind,
+        slot = s.what.slot,
+        stride = s.what.stride,
+        format = s.what.format,
+        address = format_args!("{:#x}", s.address),
+        bytes = s.len,
+        offset_in_copy = format_args!("{offset:#x}"),
+        offset_mod_16 = offset % 16,
+        offset_mod_stride = if s.what.stride > 0 { offset % s.what.stride as usize } else { 0 },
+        looks_in_a_row = row,
+        unlike = bytes,
+        first_unlike = format_args!("{address:#x}"),
+        title_word = format_args!("{:#010x}", word(title)),
+        copy_word = format_args!("{:#010x}", word(copy)),
+        title_zeros = piece(title),
+        copy_zeros = piece(copy),
+        in_table_pages = table,
+        in_view_memory = view,
+        table_pages = format_args!("{table_pages} of {}", pages.len()),
+        page_in_table = crate::soft::any(page * PAGE, page * PAGE + 1),
+        stamp = ?crate::soft::stamp_of(page),
+        stamp_frame = ?stamp_frame,
+        here = %crate::watch::block_state(page * PAGE),
+        views = ?views,
+        copy = %s.shadow.stale_story(address),
+        "stale reads (VICTORY_STALE_DRAW): a buffer range a draw reads is unlike title memory after its submission's refreshes, twice or more in a row with the title bytes unchanged: the copy missed a change"
+    );
+}
+
+/// Every 300 frames, what the stale check saw.
+fn stale_summary() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Relaxed);
+    if frame < last + 300 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let c = STALE_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    tracing::info!(
+        "stale reads (VICTORY_STALE_DRAW), frames {last}-{frame}: {} buffer ranges looked at ({:.1} MB compared), {} unlike title memory once (the title wrote them since the refresh), {} stale (unlike twice in a row, title bytes unchanged); left out: {} not in the table's pages nor view memory, {} under shader writes not landed yet",
+        c[0],
+        c[3] as f64 / 1e6,
+        c[1],
+        c[2],
+        c[4],
+        c[5]
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_is_stale_when_unlike_twice_with_its_title_bytes_unchanged() {
+        let first = StaleSeen::default();
+        // Never looked at: the first window; unlike once.
+        assert_eq!(first.window(4), 0);
+        assert_eq!(first.row(true, 7, 0, 1), 1);
+        let once = StaleSeen { hash: 7, unlike: true, row: 1, submission: 1, frame: 10, window: 0 };
+        // Unlike still, the same window: looked at again.
+        assert_eq!(once.window(4), 0);
+        // Again unlike at a later submission, title unchanged: stale.
+        assert_eq!(once.row(true, 7, 0, 2), 2);
+        // The same submission: nothing came between.
+        assert_eq!(once.row(true, 7, 0, 1), 1);
+        // The title wrote it since: once again.
+        assert_eq!(once.row(true, 8, 0, 2), 1);
+        // Alike.
+        assert_eq!(once.row(false, 7, 0, 2), 0);
+        // Alike last time: the window moves on, round.
+        let alike = StaleSeen { unlike: false, window: 3, submission: 5, ..once };
+        assert_eq!(alike.window(4), 0);
+        assert_eq!(StaleSeen { window: 1, ..alike }.window(4), 2);
+        assert_eq!(alike.window(1), 0);
+    }
 
     #[test]
     fn programs_are_found_by_text_in_their_container() {

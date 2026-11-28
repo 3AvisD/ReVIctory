@@ -469,7 +469,14 @@ that change reads T:
   yet, since the writes go on unseen; T is pending. The view is made
   read-only again at the next asking about T or the next frame
   (`soft::each_frame`, from the texture pass), whichever is first, and T is
-  stamped and told then.
+  stamped and told then. Whoever made the view read-only: an ordinary
+  asking about the view's own memory (or another view of X, whose guards
+  cover every view) guards it too and knows nothing of the table, so T,
+  still pending, is stamped at that next look all the same. T leaves the
+  pending set only once stamped, and not if a view was opened again
+  meanwhile. (Before 2026-11-28 such a T was dropped unstamped: what the
+  title wrote through the pool until the other asking guarded it never
+  reached the copies; `soft::tests::writes_through_a_view_another_asking_guarded_again_are_still_taken`.)
 - *Open*, the view cannot be made read-only now (it rests open after the
   title's last write, the kernel writes it, another holds its claim): T
   counts as written at every asking (as the guards count a block they cannot

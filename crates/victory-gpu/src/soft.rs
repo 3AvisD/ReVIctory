@@ -156,7 +156,13 @@ static SOFT: Bits = Bits::new();
 //   table page as a view): writes go on through it unseen, so nothing is
 //   stamped yet. T goes into [`PENDING`]; the view is made read-only again at
 //   the next asking about T or at the next frame, whichever comes first, and
-//   T is stamped and told then (`Seen::Done`).
+//   T is stamped and told then (`Seen::Done`). Whoever made the view
+//   read-only: an ordinary asking about the view's own memory (or about
+//   another view of X, whose guards cover every view) guards it too, and
+//   knows nothing of the table, so a page still in [`PENDING`] whose views
+//   are all read-only is stamped then all the same ([`guard_views`],
+//   [`look_again`]). It leaves the set only once stamped, and not if a view
+//   was opened again meanwhile ([`settle`]).
 // - [`Seen::Open`]: the view cannot be made read-only now (it rests open
 //   after the title's last write, the kernel writes it, another holds its
 //   claim). At an asking T counts as written (the copies take it again, as
@@ -187,9 +193,16 @@ static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
 /// anyone asks about them or not. A texture shaders pick by index is filled
 /// once, asking nothing (`texture.rs` `once`), and the title may write its
 /// pool view for a long time after: this is what guards that view again and
-/// tells the texture pass of what came through it.
-static PENDING: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// tells the texture pass of what came through it. Each with the number of
+/// its latest notice ([`NOTICES`]): a page leaves the set only if no view of
+/// it was opened again since it was looked at ([`settle`]). Taken inside the
+/// guards' lock (a fault opening a view tells of it here), never the other
+/// way round.
+static PENDING: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Numbers the notices put into [`PENDING`].
+static NOTICES: AtomicU64 = AtomicU64::new(0);
 
 /// The longest range of a notice looked at for other addresses of its pages
 /// ([`shown_with`]): the title's `fread` lengths are saturated products.
@@ -315,10 +328,43 @@ fn tell_textures(pages: &[usize]) {
 static TOLD: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 fn pending(pages: &[usize]) {
+    if pages.is_empty() {
+        return;
+    }
+    let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    for &page in pages {
+        set.insert(page, NOTICES.fetch_add(1, Ordering::Relaxed) + 1);
+    }
+}
+
+/// The [`PENDING`] pages of pages `[first, last)` as they are now, each with
+/// its latest notice. Taken before their views are guarded: a view opened
+/// again after this keeps its page in the set ([`settle`]).
+fn waiting(first: usize, last: usize) -> Vec<(usize, u64)> {
+    if first >= last {
+        return Vec::new();
+    }
     PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .extend(pages.iter().copied());
+        .range(first..last)
+        .map(|(&page, &n)| (page, n))
+        .collect()
+}
+
+/// Of `waiting` (as [`waiting`] gave them, and stamped since), those `keep`
+/// does not hold leave [`PENDING`], but a page with a newer notice (a view
+/// of it opened again after the look) stays.
+fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
+    if waiting.is_empty() {
+        return;
+    }
+    let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    for &(page, n) in waiting {
+        if !keep(page) && set.get(&page) == Some(&n) {
+            set.remove(&page);
+        }
+    }
 }
 
 /// The pages of `[at, at + len)` are not the table's any more: their stamps
@@ -495,7 +541,14 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
 /// false: stamped, the texture pass not told), one a view of which cannot
 /// be guarded now is [`Seen::Open`]. (Both stamped already, by the asking,
 /// before it let go of the guards: only what [`note`] does besides is left.)
+/// A page waiting since a view of it was opened ([`PENDING`]) whose views
+/// are all read-only now, though not by this asking (another guarded the
+/// view again: an asking about the view's own memory), is [`Seen::Done`]
+/// too, stamped here: what came through the view while it was open is
+/// taken now.
 fn guard_views(start: usize, end: usize, told: bool) {
+    // (Before the views are guarded: see [`waiting`].)
+    let waiting = waiting(start / PAGE, end.div_ceil(PAGE));
     let (mut done, mut open) = (Vec::new(), Vec::new());
     for (page, opened, covered) in crate::watch::guard_soft_aliases(start, end) {
         if opened {
@@ -505,10 +558,19 @@ fn guard_views(start: usize, end: usize, told: bool) {
             open.push(page / PAGE);
         }
     }
+    let guarded_by_another: Vec<usize> = waiting
+        .iter()
+        .map(|w| w.0)
+        .filter(|page| SOFT.get(*page) && !done.contains(page) && !open.contains(page))
+        .collect();
     if told {
+        note(&guarded_by_another, Seen::Done);
         note_stamped(&done, Seen::Done);
+    } else {
+        stamp(&guarded_by_another);
     }
     note_stamped(&open, Seen::Open);
+    settle(&waiting, |page| open.contains(&page));
 }
 
 /// Before an answer about `[start, end)` ([`writes`], [`before_merge`]):
@@ -541,7 +603,8 @@ pub(crate) fn guard_for_upload(start: usize, end: usize) {
 /// whose views was open is [`Seen::Done`]; one whose view still cannot be
 /// guarded is too (told once a frame: the title is writing it, and a texture
 /// there is uploaded again as it is written) and stays in the set; one whose
-/// views were all read-only leaves it.
+/// views were all read-only already (another asking guarded them again since
+/// one was opened) is too, stamped here, and leaves it.
 pub(crate) fn each_frame() {
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     if !ANY.load(Ordering::Acquire) {
@@ -556,25 +619,28 @@ pub(crate) fn each_frame() {
 
 /// [`each_frame`]'s work, whatever the frame.
 fn look_again() {
-    let pages: Vec<usize> = {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *pending).into_iter().collect()
-    };
-    let (mut done, mut still) = (Vec::new(), Vec::new());
-    for page in pages.into_iter().filter(|&page| SOFT.get(page)) {
+    // (Left in the set until stamped: see [`settle`].)
+    let waiting = waiting(0, usize::MAX);
+    if waiting.is_empty() {
+        return;
+    }
+    let (mut done, mut guarded_by_another, mut still) = (Vec::new(), Vec::new(), Vec::new());
+    for &(page, _) in waiting.iter().filter(|w| SOFT.get(w.0)) {
         let at = page * PAGE;
-        for (_, _, covered) in crate::watch::guard_soft_aliases(at, at + PAGE) {
-            done.push(page);
-            if !covered {
-                still.push(page);
-            }
+        let answered = crate::watch::guard_soft_aliases(at, at + PAGE);
+        if answered.is_empty() {
+            guarded_by_another.push(page);
+            continue;
+        }
+        done.push(page);
+        if answered.iter().any(|a| !a.2) {
+            still.push(page);
         }
     }
+    note(&guarded_by_another, Seen::Done);
     note_stamped(&done, Seen::Done);
-    pending(&still);
+    // (`still` in page order, as `waiting` is.)
+    settle(&waiting, |page| still.binary_search(&page).is_ok());
 }
 
 /// Diagnostic (`VICTORY_SOFT_EVERY_TIME=1`; off by default): every page the
@@ -1050,14 +1116,14 @@ mod tests {
         // texture picked by index asks nothing after its upload); then,
         // guarded, it is stamped and told, and leaves the set.
         let asked = crate::watch::writes(heap, heap + PAGE, true).unwrap();
-        assert!(PENDING.lock().unwrap().contains(&page));
+        assert!(PENDING.lock().unwrap().contains_key(&page));
         drop(kernel);
         look_again();
         assert!(
             stamp_of(page).is_some_and(|w| w > asked.0),
             "told once guarded"
         );
-        assert!(!PENDING.lock().unwrap().contains(&page));
+        assert!(!PENDING.lock().unwrap().contains_key(&page));
         assert!(crate::watch::guard_soft_aliases(heap, heap + PAGE).is_empty());
 
         crate::watch::title_memory_unmapping(heap, 2 * PAGE);
@@ -1080,7 +1146,10 @@ mod tests {
     /// wrote a page before asking is told of that write, by its own asking
     /// or by one that guarded the pool again after it. (The quick way takes
     /// no claim of a view it finds guarded already; a fault opening it beside
-    /// the look must still reach the next asking.)
+    /// the look must still reach the next asking.) Some askings about the
+    /// pool's own memory come between, which guard it again for its own
+    /// copies and stamp nothing of the table
+    /// (`writes_through_a_view_another_asking_guarded_again_are_still_taken`).
     #[test]
     fn no_write_through_the_pool_is_lost_between_askers() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1151,6 +1220,16 @@ mod tests {
                             unsafe {
                                 ((pool + page * PAGE + t * 8) as *mut u64).write_volatile(1)
                             };
+                            // At times an ordinary asking about the pool's own
+                            // memory comes between, which guards the views
+                            // again knowing nothing of the table.
+                            if next(4) == 0 {
+                                let _ = crate::watch::writes(
+                                    pool + from * PAGE,
+                                    pool + to * PAGE,
+                                    true,
+                                );
+                            }
                             let (now, written) =
                                 crate::watch::writes(heap + from * PAGE, heap + to * PAGE, true)
                                     .expect("the table's");
@@ -1174,6 +1253,108 @@ mod tests {
         crate::watch::title_memory_unmapping(heap, PAGES * PAGE);
         title_memory_soft(heap, PAGES * PAGE, false);
         crate::watch::title_memory_unmapping(pool, PAGES * PAGE);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool as *mut _,
+            });
+            CloseHandle(section);
+            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A write through the pool opens its view, and the heap's table page
+    /// waits to be taken again when the view is read-only once more
+    /// ([`Seen::Opening`]). The view may be made read-only by someone else
+    /// first: an ordinary asking about memory at the pool itself (a copy of
+    /// it, or one of another view of the same pages, whose guards cover
+    /// every view), which knows nothing of the table. The next asking about
+    /// the heap's page, and the next frame's look, then found every view
+    /// read-only and noted nothing: what the title wrote while the view was
+    /// open never reached the heap's copies, nor the texture pass.
+    #[test]
+    fn writes_through_a_view_another_asking_guarded_again_are_still_taken() {
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // SAFETY: a pagefile-backed section of our own, a view of it (the
+        // pool) and a reservation (the heap the table shows it at).
+        let (section, pool, heap) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let pool = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize;
+            let heap = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(pool != 0 && heap != 0);
+            (section, pool, heap)
+        };
+        crate::inplace::title_memory_view(pool, PAGE, section as usize, 0);
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(heap, vec![0; PAGE]);
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, true);
+        crate::watch::title_memory_remapped(heap, PAGE);
+        crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
+        let page = heap / PAGE;
+        let newer = |answer: &(u64, Vec<(usize, u64)>), than: u64| {
+            answer.1.iter().any(|&(p, w)| p == page && w > than)
+        };
+        let word = |k: usize| (pool as *mut u64).wrapping_add(k);
+
+        for (k, by_frame) in [(0usize, false), (1, true)] {
+            // A copy of the heap's page takes it; the pool is guarded on its
+            // behalf.
+            let taken = crate::watch::writes(heap, heap + PAGE, true).expect("the table's");
+            let calm = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+            assert!(!newer(&calm, taken.0), "nothing new");
+            TOLD.lock().unwrap().retain(|&p| p != page);
+            // The title writes through the pool: the fault opens the view.
+            // SAFETY: mapped read-write (read-only by a guard of ours, which
+            // the fault opens).
+            unsafe { word(k).write_volatile(0x1234 + k as u64) };
+            // An asking about the pool's own memory comes first: the guards
+            // make the view read-only again, for the copies there.
+            let _ = crate::watch::writes(pool, pool + PAGE, true).expect("view memory");
+            if by_frame {
+                look_again();
+                assert!(
+                    stamp_of(page).is_some_and(|w| w > calm.0),
+                    "the frame's look takes what came through the view"
+                );
+                assert!(
+                    TOLD.lock().unwrap().contains(&page),
+                    "and tells the texture pass"
+                );
+            }
+            let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+            assert!(
+                newer(&after, calm.0),
+                "a write through the pool, guarded again by another asking, is a change of the heap's page (by the frame: {by_frame})"
+            );
+            assert!(!PENDING.lock().unwrap().contains_key(&page), "settled");
+            let quiet = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+            assert!(!newer(&quiet, after.0), "and nothing new after that");
+        }
+
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, false);
+        crate::watch::title_memory_unmapping(pool, PAGE);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
