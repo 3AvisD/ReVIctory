@@ -477,3 +477,92 @@ with which the number of parts falls anyway.
   table entries done.
 - **CPU reads of GPU-written data** (1.9-2.2 a frame) and the 90 MB range copied 2.9 times a frame
   (0xd6b610000+0x5a00000, 273 MB of refreshes) were not traced to title code in this pass.
+
+# Fourth pass: the waits, the 90 MB buffer, the reads (2026-11-28, later)
+
+`VICTORY_TITLE_SUBMIT_MERGE` measured in game and on with `-Fast` (b6c7701a): median 27.8 -> 29.0
+fps, the submitting thread 32-33 -> 29-30 ms a frame. In those runs (041402 on, 041610 off,
+042017) the title makes 33-36 submissions a frame, and what ends a pass is, per frame: the line
+found empty 5.2-6.2, a wait for a memory value not met 5.0-6.0, CPU reads of what the parts
+before write 1.7-2.1, 48 lists 1.8, a present 0.7-0.9.
+
+## 1. Waits for memory values: logged, and taken care of behind `VICTORY_JOIN_BORROW` (layer, off)
+
+`crates/victory-gpu/src/queue/behind.rs`. When a wait for a memory value ends the taking along
+(the waiting queue's part is refused because no list taken writes the label), the line now looks,
+before the first present in the line, at the other queues' entries from their first, at most 8
+each, for a submission whose lists write the label at their bottom of pipe so that the wait holds
+(`crate::host::will_meet`, the same test as for the lists already taken). Always, without the
+switch:
+
+- the frame-rate line "waits for memory values that ended a pass, per frame: N; of them written by
+  another queue's part already in the line M (k of its entries up to it on average) ...";
+- the first 24 such waits with the wait (address, comparison, reference), the waiting queue and
+  its kind, and the writing queue, its kind and how far it is ("a wait for a memory value ended a
+  pass; another queue's part already in the line writes it" / "...; nothing in the line writes
+  it").
+
+With `VICTORY_JOIN_BORROW=1` the other queue's entries up to the writer are taken along first, each
+as the taking along allows (its own waits met by what is taken, fences signalled by what is taken,
+the part and list limits, no step on the CPU, no CPU read of what is taken), in its queue's order;
+then the wait again, and the rest of the waiting queue behind it. If an entry cannot be taken the
+wait stays where it was (what was taken of the other queue stays taken, in order) and the line says
+what stopped it. With the diagnostics build `VICTORY_AB=<s>,VICTORY_JOIN_BORROW` swaps it live.
+
+Why this keeps the console's semantics: `Wait64BitValueX` holds the waiting queue's commands behind
+it until the 64 bits at the label compare as asked; the other queue's
+`WriteValueBottomOfPipeX`-style write lands when everything before it on that queue is done. All
+the title's queues go to the one host queue in the line's order, so running the writer's part (and
+the parts before it on its queue) before what is behind the wait is one of the orders the console
+allows: the waiting part's work before the wait comes first, the writer's work before the write
+next, then the rest. A frame's present is never passed. Tests: `queue::behind`'s new test (said and
+not taken without the switch; taken with it; nothing writes it; the writer behind a present; the
+other queue standing at a fence; a group full part way).
+
+Expected, if the log shows the writers are in the line: up to 5-6 fewer passes a frame (of ~17),
+each 1.5-2 ms of the submitting thread. If it says "nothing in the line writes it" for most, the
+labels are written later (a queue submitted after the present, or the CPU), and the switch saves
+nothing.
+
+## 2. The 90 MB range 0xd6b610000+0x5a00000
+
+A title buffer: `+0x5701e00` (a settings listener, from `RegisterSettingsChangedListeners` through
+`+0x32bbf50` and at start through `+0x56fde20`) makes it with `vic_CreateBufferWithInitData`
+(4-byte elements, flags 0x88, kind 0x27; global `+0x7c177f0`) with the size of `+0xcbd480`:
+45 MB at level 0, then 60, 90, 120 MB for levels 1-3, from an enum of the settings at
+coll+0xcc (not one of the named members; level 2 here). Beside it a buffer of 36-byte records
+(150,000 at level 0, `+0x633dea0` for the others; global `+0x7c177e0`). Both are declared as
+written by shaders (state 5) by the pass callback `+0x360a0`, which `vic_ComputeBeginPassAfterTask`
+runs from `+0x34f7f0`: a compute pass fills them every frame.
+
+On our side the CPU never writes it (0 MB sent up), the card writes it and 0.7-6 MB a frame are
+fetched back into title memory; the cost is the refreshes' looking at it: 4.3-4.7 times a frame,
+408-440 MB, 1.1-1.2 ms of the threads a frame in the last runs (copystat "copied from"), plus its
+write-watch askings (~0.3 ms). A title patch could make it smaller (level 0, 45 MB, halves the
+looking) but would change how much the effect holds: not done. The layer-side cut is to skip the
+asking for host copies whose title memory the CPU has not written since they were made (a guard
+that never faulted), which this buffer is; not done in this pass.
+
+## 3. CPU reads of what the parts before write (logged)
+
+These are not the title's CPU reading GPU data: a part's own steps done on our CPU (a fill of
+upload memory, a texture upload, a buffer copy, a copy at its place) read title memory that the
+parts before it write with shaders or bottom-of-pipe writes, so they cannot be prepared before
+those have run (`crate::host::joinable`). The frame-rate line now counts them by step ("parts not
+prepared with those before them for a step of theirs on the CPU that reads what those write, per
+frame, by the step ..."), and the first 24 are said with the range read and the written range it
+falls in, which names the title's buffers to look for next.
+
+## 4. Descriptor tables, again
+
+Nothing small: each draw's tables are allocated from the frame allocator (+0x4d9f400) and filled
+record by record (+0x4d9efd0, +0x4eec8e0). Reusing a table across frames would need the title to
+know that a table's records and the frame allocator's memory under it are unchanged a frame later,
+which it never tracks (the allocator is reset each frame). The layer's memo (88k of 152k entries)
+is the right place for that.
+
+## A/B
+
+- Waits: `-More @{VICTORY_JOIN_BORROW='1'}` against without; in a diagnostics build
+  `-More @{VICTORY_AB='20,VICTORY_JOIN_BORROW'}` swaps it every 20 s. Read first the new lines
+  without the switch.
