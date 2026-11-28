@@ -632,6 +632,50 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
 }
 
+/// Shared read cursor over the title-views census that caches the last matched
+/// view span so sequential `Alias::Many` page lookups take a single
+/// `RwLock::read()`, skip repeated `BTreeMap` searches, and append directly
+/// into the caller's buffer without allocating per page.
+///
+/// Never keep one open across a call that reads the census again
+/// ([`alias_of`], [`pages_of`], [`views`]): std's `RwLock` lets no new reader
+/// in ahead of a waiting writer, so a second read on this thread waits for
+/// the writer, and the writer waits for this guard. That deadlocked a run at
+/// loading (2026-11-28).
+pub(crate) struct ViewsCursor {
+    guard: std::sync::RwLockReadGuard<'static, Views>,
+    cached: Option<(usize, usize, usize, u64)>,
+}
+
+impl ViewsCursor {
+    pub(crate) fn open() -> Self {
+        Self { guard: views(), cached: None }
+    }
+
+    pub(crate) fn other_pages_into(&mut self, page: usize, out: &mut Vec<usize>) {
+        let (section, phys) = if let Some((base, bytes, section, offset)) = self.cached
+            && page >= base
+            && page - base < bytes
+            && (page - base).is_multiple_of(K64)
+        {
+            (section, offset + (page - base) as u64)
+        } else {
+            let Some((&base, &(bytes, section, offset))) = self.guard.views.range(..=page).next_back() else {
+                return;
+            };
+            let within = page.wrapping_sub(base);
+            if within >= bytes || !within.is_multiple_of(K64) {
+                return;
+            }
+            self.cached = Some((base, bytes, section, offset));
+            (section, offset + within as u64)
+        };
+        if let Some(shown) = self.guard.pages.get(&(section, phys)) {
+            out.extend(shown.iter().copied().filter(|&at| at != page));
+        }
+    }
+}
+
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).

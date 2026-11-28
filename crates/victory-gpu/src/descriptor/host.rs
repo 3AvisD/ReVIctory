@@ -1592,8 +1592,10 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
+    /// Ranges kept until a pass takes them. Raised above 32 Ki and coalesced
+    /// with [`join`] before ever dropping so bursty multi-threaded streaming
+    /// while driving does not lose texture arrival notifications.
+    const MOST: usize = 1 << 17;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
@@ -1608,10 +1610,13 @@ pub(crate) fn remapped(at: usize, len: usize) {
         return;
     }
     if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+        join(&mut ranges);
+        if ranges.len() >= MOST {
+            // No pass runs (no shader that picks textures by index is bound):
+            // the slots there are looked at when they are due, as before.
+            STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
     }
     ranges.push((start, end));
 }
@@ -1840,6 +1845,7 @@ impl TextureQueue {
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
+    #[cfg(test)]
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
@@ -1970,12 +1976,12 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
-    fn census(&self, frame: u64) -> [u64; 5] {
+    /// Single-pass collection of slots due at `frame` (when `collect_due`) and
+    /// [`TextureQueue::census`] counts, avoiding scanning `self.slots` twice
+    /// per shard on every texture pass piece.
+    fn due_and_census(&self, frame: u64, collect_due: bool, due: &mut Due) -> [u64; 5] {
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
+        for (&index, w) in &self.slots {
             if w.mapped > 0 {
                 c[3] += 1;
             } else if w.looks > 0 && w.checked.2 == 0 {
@@ -1987,9 +1993,21 @@ impl TextureQueue {
             if w.due <= frame {
                 c[1] += 1;
                 c[4] = c[4].max(frame.saturating_sub(w.written));
+                if collect_due {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
             }
         }
         c
+    }
+
+    /// For the frame line: slots in the queue; of them due at `frame`;
+    /// waiting for their memory (looked at, never uploaded); uploaded in
+    /// part; and the frames the oldest due one has waited since its write.
+    #[cfg(test)]
+    fn census(&self, frame: u64) -> [u64; 5] {
+        let mut unused = Due::default();
+        self.due_and_census(frame, false, &mut unused)
     }
 }
 
@@ -2055,12 +2073,7 @@ impl TextureShards {
         let mut due = Due::default();
         let mut census = [0u64; 5];
         self.each(|textures| {
-            if max != 0 {
-                let [again, fresh] = textures.all_due(frame);
-                due[0].extend(again);
-                due[1].extend(fresh);
-            }
-            let c = textures.census(frame);
+            let c = textures.due_and_census(frame, max != 0, &mut due);
             for (sum, n) in census.iter_mut().zip(c).take(4) {
                 *sum += n;
             }

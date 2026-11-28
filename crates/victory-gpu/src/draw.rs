@@ -727,35 +727,18 @@ fn heap_spread() -> bool {
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot, paired with a compact bitset of
-/// occupied slots so full-heap sweeps and per-part invalidations touch only
-/// active slots rather than linearly scanning a million-slot dense vector
-/// every frame.
+/// ([`State::heap_buffers`]), by slot, stored in a compact dense array with an
+/// O(1) slot-to-index table so full-heap sweeps scan only active slots
+/// sequentially (~2 MB) instead of taking tens of thousands of random cache
+/// misses across a million-slot sparse array.
 struct HeapRanges<T> {
-    slots: Vec<Option<(T, u64, u64)>>,
-    present: Vec<u64>,
+    dense: Vec<(u32, T, u64, u64)>,
+    pos: Vec<u32>,
 }
 
 impl<T> Default for HeapRanges<T> {
     fn default() -> Self {
-        Self { slots: Vec::new(), present: Vec::new() }
-    }
-}
-
-/// Iterator over set bit indices in a `u64` word.
-struct BitsIter(u64);
-
-impl Iterator for BitsIter {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        if self.0 == 0 {
-            return None;
-        }
-        let bit = self.0.trailing_zeros() as usize;
-        self.0 &= self.0 - 1;
-        Some(bit)
+        Self { dense: Vec::new(), pos: Vec::new() }
     }
 }
 
@@ -785,47 +768,53 @@ impl Default for BufferSweep {
 }
 
 impl<T> HeapRanges<T> {
+    const ABSENT: u32 = u32::MAX;
+
     #[inline]
     fn has(&self, slot: u32) -> bool {
-        let idx = slot as usize;
-        self.present.get(idx / 64).is_some_and(|&w| (w >> (idx % 64)) & 1 != 0)
+        self.pos.get(slot as usize).is_some_and(|&p| p != Self::ABSENT)
     }
 
     fn clear(&mut self) {
-        for (wi, word) in self.present.iter_mut().enumerate() {
-            let mut bits = std::mem::take(word);
-            let base = wi * 64;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                self.slots[base + bit] = None;
-            }
+        for &(slot, _, _, _) in &self.dense {
+            self.pos[slot as usize] = Self::ABSENT;
         }
-        self.slots.clear();
-        self.present.clear();
+        self.dense.clear();
     }
 
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        let word = slot / 64;
-        let bit = 1u64 << (slot % 64);
-        if range.is_none() {
-            if let Some(w) = self.present.get_mut(word)
-                && (*w & bit) != 0
-            {
-                *w &= !bit;
-                self.slots[slot] = None;
+        let idx = slot as usize;
+        match range {
+            None => {
+                let Some(&p) = self.pos.get(idx) else {
+                    return;
+                };
+                if p == Self::ABSENT {
+                    return;
+                }
+                let p = p as usize;
+                self.pos[idx] = Self::ABSENT;
+                let last = self.dense.len() - 1;
+                self.dense.swap_remove(p);
+                if p != last {
+                    let moved_slot = self.dense[p].0 as usize;
+                    self.pos[moved_slot] = p as u32;
+                }
             }
-            return;
-        }
-        if slot >= self.slots.len() {
-            self.slots.resize_with(slot + 1, || None);
-            if word >= self.present.len() {
-                self.present.resize(word + 1, 0);
+            Some((value, from, to)) => {
+                if idx >= self.pos.len() {
+                    self.pos.resize(idx + 1, Self::ABSENT);
+                }
+                let p = self.pos[idx];
+                if p != Self::ABSENT {
+                    self.dense[p as usize] = (slot, value, from, to);
+                } else {
+                    let next = self.dense.len() as u32;
+                    self.dense.push((slot, value, from, to));
+                    self.pos[idx] = next;
+                }
             }
         }
-        self.slots[slot] = range;
-        self.present[word] |= bit;
     }
 
     /// Forgets the slots of one of `parts` parts
@@ -834,53 +823,26 @@ impl<T> HeapRanges<T> {
         if parts == 0 {
             return;
         }
-        let (part, parts) = (part as usize, parts as usize);
-        if 64usize.is_multiple_of(parts) {
-            let mut mask = 0u64;
-            let mut b = part % parts;
-            while b < 64 {
-                mask |= 1u64 << b;
-                b += parts;
-            }
-            for (wi, word) in self.present.iter_mut().enumerate() {
-                let mut bits = *word & mask;
-                if bits != 0 {
-                    *word &= !bits;
-                    let base = wi * 64;
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        self.slots[base + bit] = None;
-                    }
+        let target = part % parts;
+        let mut i = 0;
+        while i < self.dense.len() {
+            let slot = self.dense[i].0;
+            if slot % parts == target {
+                self.pos[slot as usize] = Self::ABSENT;
+                let last = self.dense.len() - 1;
+                self.dense.swap_remove(i);
+                if i != last {
+                    let moved_slot = self.dense[i].0 as usize;
+                    self.pos[moved_slot] = i as u32;
                 }
-            }
-        } else {
-            for (wi, word) in self.present.iter_mut().enumerate() {
-                let mut bits = *word;
-                if bits == 0 {
-                    continue;
-                }
-                let base = wi * 64;
-                let mut clear = 0u64;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if (base + bit) % parts == part {
-                        clear |= 1u64 << bit;
-                        self.slots[base + bit] = None;
-                    }
-                }
-                *word &= !clear;
+            } else {
+                i += 1;
             }
         }
     }
 
-    fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        let slots = &self.slots;
-        self.present.iter().enumerate().flat_map(move |(wi, &word)| {
-            let base = wi * 64;
-            BitsIter(word).filter_map(move |bit| slots[base + bit].as_ref())
-        })
+    fn ranges(&self) -> impl Iterator<Item = (&T, u64, u64)> {
+        self.dense.iter().map(|(_, value, from, to)| (value, *from, *to))
     }
 }
 
@@ -906,7 +868,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(!ranges.has(slot) && ranges.slots[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(!ranges.has(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -915,7 +877,7 @@ mod heap_range_tests {
         ranges.set(3, None);
         assert!(!ranges.has(3));
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
-        // Non-divisor part count exercises the fallback path too.
+        // Non-divisor part count exercises general modulo removal too.
         ranges.forget_part(2, 5);
         for slot in (0..SLOTS).step_by(3) {
             let expected = slot != 3 && slot % 5 != 2;
@@ -940,12 +902,12 @@ mod heap_range_tests {
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
             slots.set(slot, Some((copy.clone(), u64::from(slot), u64::from(slot) + 64)));
         }
-        fn join<S: std::hash::BuildHasher + Default>(ranges: &mut dyn Iterator<Item = &(Arc<u64>, u64, u64)>) -> usize {
-            let mut spans: HashMap<usize, (Arc<u64>, u64, u64), S> = HashMap::default();
+        fn join<S: std::hash::BuildHasher + Default>(ranges: &mut dyn Iterator<Item = (&Arc<u64>, u64, u64)>) -> usize {
+            let mut spans: HashMap<usize, (&Arc<u64>, u64, u64), S> = HashMap::default();
             for (copy, from, to) in ranges {
-                let span = spans.entry(Arc::as_ptr(copy) as usize).or_insert_with(|| (copy.clone(), *from, *to));
-                span.1 = span.1.min(*from);
-                span.2 = span.2.max(*to);
+                let span = spans.entry(Arc::as_ptr(copy) as usize).or_insert((copy, from, to));
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
             }
             spans.len()
         }
@@ -960,7 +922,7 @@ mod heap_range_tests {
         };
         println!(
             "{:.2} ms from the table, {:.2} ms by slot",
-            best(&mut || join::<std::hash::RandomState>(&mut table.values())),
+            best(&mut || join::<std::hash::RandomState>(&mut table.values().map(|(c, a, b)| (c, *a, *b)))),
             best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
         );
     }
@@ -1582,15 +1544,31 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover (borrow `&Arc<Shadow>`
-    // from `ranges` to avoid cloning/dropping an `Arc` per active copy).
+    // from `ranges` and keep a 1-entry cache for adjacent slots sharing a copy
+    // to skip redundant hash lookups).
     let mut spans: crate::host::ByCopy<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
+    let mut last: Option<(usize, &std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert((shadow, *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+        if let Some((lk, _, lf, lt)) = &mut last
+            && *lk == key
+        {
+            *lf = (*lf).min(from);
+            *lt = (*lt).max(to);
+            continue;
+        }
+        if let Some((lk, ls, lf, lt)) = last.replace((key, shadow, from, to)) {
+            let span = spans.entry(lk).or_insert((ls, lf, lt));
+            span.1 = span.1.min(lf);
+            span.2 = span.2.max(lt);
+        }
+    }
+    if let Some((lk, ls, lf, lt)) = last {
+        let span = spans.entry(lk).or_insert((ls, lf, lt));
+        span.1 = span.1.min(lf);
+        span.2 = span.2.max(lt);
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.

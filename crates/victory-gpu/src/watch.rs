@@ -3606,7 +3606,16 @@ fn table_pages_unguarded(start: usize, end: usize, pages: &mut Vec<(usize, usize
                     others.push(other);
                 }
                 crate::inplace::Alias::Many => {
-                    others.extend(crate::inplace::pages_of(page).into_iter().filter(|&at| at != page));
+                    // The census is read for this page alone: a read guard
+                    // kept across the loop deadlocked (2026-11-28, hang at
+                    // loading). `alias_of` above takes the same lock again
+                    // for the next page. A writer waiting meanwhile (the
+                    // title unmapping, `title_memory_changed`) holds back
+                    // that second read: std's RwLock lets no new reader in
+                    // ahead of a waiting writer. So the writer waited for
+                    // our first guard, and every reader of the census waited
+                    // for the writer.
+                    crate::inplace::ViewsCursor::open().other_pages_into(page, others);
                     if others.len() == at {
                         continue;
                     }
@@ -4163,6 +4172,31 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
+    if port_guard() {
+        let g = guards_shared();
+        // `PROTECTED` is set ahead of `cover`'s view lookup, so claiming every
+        // `PROTECTED` block in `ranges` in sorted order waits out any in-flight
+        // guard and opens every guarded view together without taking `GUARDS`
+        // exclusively.
+        let mut wanted: Vec<usize> = ranges
+            .iter()
+            .flat_map(|&(at, n)| PROTECTED.set_in(at / BLOCK, (at + n).div_ceil(BLOCK)))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return;
+        }
+        let _claims = Claims::wait_for(&wanted);
+        let blocks: Vec<usize> = wanted.into_iter().filter(|&b| g.protected.contains(b)).collect();
+        if blocks.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        unguard(&g, &blocks);
+        return;
+    }
     let g = guards();
     let blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
