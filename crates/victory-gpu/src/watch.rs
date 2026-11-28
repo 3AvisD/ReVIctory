@@ -3300,25 +3300,36 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
+    protect_alias_was(g, block, claims).0
+}
+
+/// [`protect_alias`], and whether the block was read-only already (or a page
+/// of the runtime's table, which faults), as found once its claim is held:
+/// if not, what came through it until now was not seen, and the table pages
+/// it shows are to be taken as written ([`guard_soft_aliases`]). (Looked at
+/// before the claim, a fault could open the block between the look and the
+/// claim: the block was made read-only again with nothing told of what was
+/// written through it meanwhile.)
+fn protect_alias_was(g: &Guards, block: usize, claims: Option<&mut Claims>) -> (bool, bool) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if let Some(claims) = claims
         && !claims.holds(block)
         && !claims.try_one(block)
     {
         // Another changes it now (a fault opens it): not covered.
-        return false;
+        return (false, false);
     }
     // Shown by the runtime's table and not mapped (`crate::soft`): nothing
     // writes it in place without a fault, which tells of it.
     if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
-        return true;
+        return (true, true);
     }
     g.aliased.insert(block);
     if g.protected.contains(block) {
-        return true;
+        return (true, true);
     }
     if g.left_alone(block) || g.rests(block, rest()) {
-        return false;
+        return (false, false);
     }
     // Ahead of the protection.
     PROTECTED.set(block);
@@ -3337,7 +3348,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
-        return true;
+        return (true, false);
     }
     if done {
         // Not for us to guard: as it was.
@@ -3345,7 +3356,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
     PROTECTED.clear(block);
-    false
+    (false, false)
 }
 
 /// The pages of `[start, end)` the runtime's table shows (`crate::soft`)
@@ -3385,11 +3396,10 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool, 
         for (page, others) in &pairs {
             let (mut covered, mut opened) = (true, false);
             for &other in others {
-                let block = other / BLOCK;
                 // Read-only since before (or a page of the table itself,
-                // which faults): nothing came through it unseen.
-                let guarded = g.protected.contains(block) || crate::soft::any(block * BLOCK, (block + 1) * BLOCK);
-                let now = protect_alias(g, block, claims.as_deref_mut());
+                // which faults): nothing came through it unseen. (As found
+                // under the block's claim.)
+                let (now, guarded) = protect_alias_was(g, other / BLOCK, claims.as_deref_mut());
                 covered &= now;
                 opened |= now && !guarded;
             }
@@ -3402,11 +3412,30 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool, 
         let g = guards_timed_shared();
         let mut claims = Claims::none();
         each(&g, Some(&mut claims));
+        stamp_soft_written(&written);
     } else {
         let g = guards_timed();
         each(&g, None);
+        stamp_soft_written(&written);
     }
     written
+}
+
+/// The table's pages [`guard_soft_aliases`] answers (a view of theirs
+/// opened until now, or one that cannot be guarded now) stamped, before the
+/// guards' lock and the claims of their views are let go: from the moment a
+/// view is read-only and noted so, another asking finds nothing to do for
+/// its table page (with renderer port #6, once the claim is let go) and
+/// answers from the stamps, so the stamp of what came through it while it
+/// was open must be there by then. (Stamped after, by the caller, an asking
+/// beside could miss a write made before it: the test
+/// `no_write_through_the_pool_is_lost_between_askers`.) A leaf lock.
+fn stamp_soft_written(written: &[(usize, bool, bool)]) {
+    if written.is_empty() {
+        return;
+    }
+    let pages: Vec<usize> = written.iter().map(|w| w.0 / BLOCK).collect();
+    crate::soft::stamp_now(&pages);
 }
 
 /// The runtime mapped `[at, at + len)`, a page its table showed, at a
@@ -4243,7 +4272,9 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
+        let mut ours_seen = false;
         for _ in 0..3 {
+            ours_seen |= PROTECTED.any(block, block + 1);
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -4271,6 +4302,17 @@ pub(crate) fn install() {
             }
         }
         if writable(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A block of ours each time opened by another between this look and
+        // its claim, and guarded again before the next look (many threads
+        // writing a page that askings guard again at once): the store made
+        // again faults anew if the block is read-only again, and is looked at
+        // then. (Before, the third such round was taken for an access
+        // violation of the title's own: the test
+        // `no_write_through_the_pool_is_lost_between_askers` crashed in some
+        // runs of 40, as it was before any change to the askings.)
+        if ours_seen && ours.is_none() {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         match ours {
