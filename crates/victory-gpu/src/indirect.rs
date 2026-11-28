@@ -139,7 +139,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // A mesh program that runs each console group as several host
         // groups (its count in `kind`'s bits from 8 on: `bound_split`).
         uint split = max(kind >> 8, 1u);
-        g = uint3(min(g.x * split, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // The counts after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x * split, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -306,10 +308,36 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"))
 }
 
+/// Whether an indirect mesh record is its first count alone, run as `(x, 1,
+/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`:
+/// multiplied by them, each at most 1, as before).
+///
+/// The title's mesh programs are one-dimensional, and a direct dispatch of
+/// one has always run so (`crate::draw` `dispatch_mesh`). Most of its
+/// indirect records are `(n, 1, 1)`, but those its terrain tessellation
+/// counts itself (`CS_InitCounts`, `CS_CalcChunkOffsets`, then
+/// `MST_DS_TerrainTransform`) are `(n, 0, 0)`: multiplied out they drew
+/// nothing, while the depth of the same ground was there. Beaches were black
+/// for it (capture-2 of 2026-11-28: all 55 of the frame's tessellated
+/// terrain draws, none of which touched the picture). The zeros are the
+/// title's own: `CS_CalcChunkOffsets` stores the literal `(n, 0, 0, 0)`,
+/// which is the record of the console's `DISPATCH_MESH_X` (a count, two
+/// reserved words, the payload's address), though the signature is the
+/// plain mesh one. That the console reads the count alone there too is
+/// inferred from that and from the direct dispatch.
+fn one_dim() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2333,6 +2361,59 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
     }
 
+    /// A mesh record is its first count: `(34, 0, 0)`, as the title's terrain
+    /// tessellation leaves them, runs 34 groups, and what is empty stays so.
+    #[test]
+    fn warp_mesh_records_are_one_dimensional() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 32;
+        let records = [[34u32, 0, 0], [0, 0, 0], [5, 1, 1], [7, 9, 0], [0, 1, 1], [u32::MAX; 3]];
+        // (Nothing of a record over the most a dispatch runs.)
+        let want = [[34u32, 1, 1], [0, 0, 0], [5, 1, 1], [7, 1, 1], [0, 1, 1], [0, 0, 0]];
+        let total = u64::from(STRIDE) * records.len() as u64;
+        let (src, src_ptr, _) = warp.shared_buffer(total);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(total);
+        let dst = warp.default_uav(total);
+        // SAFETY: mapped buffers of these sizes; nothing runs.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0, total as usize);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            for (i, record) in records.iter().enumerate() {
+                for (w, word) in record.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
+                }
+            }
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src, 0),
+            None,
+            (KIND_MESH, STRIDE, records.len() as u32),
+            false,
+        ));
+        // SAFETY: an open list; the records are readable as arguments.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, total);
+        }
+        warp.submit_and_wait();
+        for (i, want) in want.iter().enumerate() {
+            // SAFETY: the list has run; mapped words.
+            let got = [0, 1, 2].map(|w| unsafe { back_ptr.cast::<u32>().add(i * 8 + w).read_volatile() });
+            assert_eq!(got, *want, "record {i}: {:?}", records[i]);
+        }
+        // Charged for the groups that run: 34, 5 and 7 of them.
+        // SAFETY: as above.
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().read_volatile() }, (34 + 5 + 7) * 128);
+    }
+
     /// WARP D3D12 test proving `BUDGET` saturates without 32-bit unsigned
     /// wraparound across >64 huge indexed-draw records (`count = None`), while
     /// preserving `StartIndexLocation`, `BaseVertexLocation`,
@@ -4080,7 +4161,7 @@ mod source_tests {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         use windows::core::s;
-        let source = format!("#define WIDEST {}u\n#define REST 1\n{}", 1u32 << 20, super::SOURCE);
+        let source = format!("#define WIDEST {}u\n#define REST 1\n#define ONE_DIM 1\n{}", 1u32 << 20, super::SOURCE);
         let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
         // SAFETY: the source and names live through the call; out pointers ours.
         let compiled = unsafe {
