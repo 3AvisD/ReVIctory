@@ -3568,7 +3568,62 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    if blocked_by(&joined, next, false).is_some() { Err(JoinRefused::Reads) } else { Ok(()) }
+    if blocked_by(&joined, next, false).is_some() {
+        join_reads_blame(&joined, next);
+        Err(JoinRefused::Reads)
+    } else {
+        Ok(())
+    }
+}
+
+/// Since the last frame-rate line, parts not prepared with those before
+/// them because a step of theirs on the CPU reads what those write
+/// ([`joinable`]), by the step: a fill of upload memory, a texture's
+/// upload, a buffer copy (its source or destination), a copy at its place,
+/// another (what a copy at its place writes).
+static JOIN_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// [`JOIN_READS`], taken.
+pub(crate) fn join_reads_take() -> [u64; 5] {
+    std::array::from_fn(|i| JOIN_READS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Which step of `runs` reads what `written` holds, for [`JOIN_READS`]; the
+/// first ones are said with the ranges (which title memory the title's
+/// shaders write that a later part's step on the CPU reads).
+fn join_reads_blame(written: &[(usize, usize)], runs: &[&HostList]) {
+    let mut found: Option<(usize, &'static str, usize, usize)> = None;
+    'all: for list in runs {
+        for step in &list.deferred().copies {
+            found = match step {
+                &Step::Fill(_, src, len, _) if read_blocked(written, src, len) => Some((0, "a fill of upload memory", src, len)),
+                Step::Texture(upload) => {
+                    let (at, len) = upload.staging.memory();
+                    touches(written, at, at + len).then_some((1, "a texture's upload", at, len))
+                }
+                &Step::Copy(dst, src, len) => copy_blocked(written, dst, src, len)
+                    .map(|read| if read { (2, "a buffer copy's source", src, len) } else { (2, "a buffer copy's destination", dst, len) }),
+                Step::Placed(p) if matches!(p.waits(written), place::Waits::Yes) => Some((3, "a buffer copy at its place", p.src, p.len)),
+                _ => None,
+            };
+            if found.is_some() {
+                break 'all;
+            }
+        }
+    }
+    let (kind, what, at, len) = found.unwrap_or((4, "what a copy at its place writes", 0, 0));
+    JOIN_READS[kind].fetch_add(1, Ordering::Relaxed);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 24 {
+        let i = written.partition_point(|r| r.1 <= at);
+        let (from, to) = written.get(i).copied().unwrap_or((0, 0));
+        tracing::info!(
+            step = what,
+            read = format_args!("{at:#x}+{len:#x}"),
+            written = format_args!("{from:#x}+{:#x}", to.saturating_sub(from)),
+            "a part was not prepared with those before it: a step of its on the CPU reads what they write"
+        );
+    }
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
