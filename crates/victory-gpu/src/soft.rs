@@ -1149,7 +1149,12 @@ mod tests {
     /// the look must still reach the next asking.) Some askings about the
     /// pool's own memory come between, which guard it again for its own
     /// copies and stamp nothing of the table
-    /// (`writes_through_a_view_another_asking_guarded_again_are_still_taken`).
+    /// (`writes_through_a_view_another_asking_guarded_again_are_still_taken`):
+    /// then the pending set is the only record of the write, and the frame's
+    /// look, which runs beside on a thread of its own, must not lose it.
+    /// (It failed 5 runs in 40 once that came in: another test emptied the
+    /// whole set, the stress test's pages with its own. Each test now takes
+    /// out only its own page.)
     #[test]
     fn no_write_through_the_pool_is_lost_between_askers() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1193,10 +1198,29 @@ mod tests {
         title_memory_soft(heap, PAGES * PAGE, true);
         crate::watch::title_memory_remapped(heap, PAGES * PAGE);
         crate::inplace::title_memory_view(heap, PAGES * PAGE, section as usize, 0);
+        // The frame's look ([`each_frame`], the texture pass's thread) runs
+        // beside the askers here, all the time; no other test's runs beside
+        // (they take the set's pages out and put them back as they assert).
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
         for mode in [2u8, 3, 1, 0] {
+            let writing = std::sync::atomic::AtomicUsize::new(THREADS);
+            let writing = &writing;
             std::thread::scope(|s| {
+                s.spawn(move || {
+                    while writing.load(Ordering::Acquire) > 0 {
+                        look_again();
+                        std::thread::yield_now();
+                    }
+                });
                 for t in 0..THREADS {
                     s.spawn(move || {
+                        struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
+                        impl Drop for Done<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Release);
+                            }
+                        }
+                        let _done = Done(writing);
                         crate::watch::PORT_GUARD_IN_TEST.set(t % 2 == 1);
                         // 0: all quick, with no lock first; 1: every other
                         // thread as before, and of the quick ones every
@@ -1599,7 +1623,7 @@ mod tests {
         // play-20261128-000452.)
         let kernel = crate::watch::kernel_writing(pool, 8);
         drop(kernel);
-        PENDING.lock().unwrap().clear();
+        PENDING.lock().unwrap().remove(&page);
         guard_for_upload(heap, heap + PAGE);
         TOLD.lock().unwrap().retain(|&p| p != page);
         // SAFETY: as above.
