@@ -289,6 +289,7 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\victory-belobug\logs\play-*.log` |
 | The runtime's crash records | `%LOCALAPPDATA%\victory\data\<title id>\crashes.log` |
+| The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\victory\data\<title id>\dumps\` |
 | Menu settings | `%LOCALAPPDATA%\victory\overlay.txt` |
 | Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\victory-belobug\cache`) |
 
