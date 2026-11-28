@@ -98,9 +98,11 @@
 #               N translating threads (default: every core). Run "victory shaders" first after a
 #               translator change, so the processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
+# -Victory      another victory.exe to run with these same settings (an older build, to compare)
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [string]$Exe,
+    [string]$Victory,
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
@@ -176,6 +178,7 @@ if ($StreamLog) {
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
+if ($Victory) { $victory = $Victory }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not $Warm -and -not $Shaders -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
