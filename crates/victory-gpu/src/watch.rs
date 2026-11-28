@@ -3771,7 +3771,7 @@ fn check_quiet(word: usize, skipped: u64) {
 /// `pages` and `others` as [`crate::inplace::shown_elsewhere_into`] gives
 /// them, for the look under the lock; how many were left out.
 fn table_pages_unguarded(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> u64 {
-    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use std::sync::atomic::Ordering::SeqCst;
     let guarded_already = guarded_for_table;
     let by_bits = soft_quiet();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -3870,7 +3870,6 @@ fn table_pages_unguarded(start: usize, end: usize, pages: &mut Vec<(usize, usize
 
 /// [`guard_soft_aliases`] the quick way ([`soft_guard_quick`]).
 fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> Vec<(usize, bool, bool)> {
-    use std::sync::atomic::Ordering::Relaxed;
     // (However many views show the page: a page the title maps at many
     // addresses at once is still one page its pool writes.)
     let mut quiet = 0u64;
