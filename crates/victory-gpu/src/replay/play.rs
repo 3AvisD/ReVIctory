@@ -150,6 +150,56 @@ pub struct Options {
     /// The system's breadcrumbs after every command, as
     /// `VICTORY_D3D12_DRED=light` has them.
     pub breadcrumbs: bool,
+    /// Bytes put over buffers' contents wherever the capture brings them
+    /// (the frame's start and what the CPU wrote between submissions): to
+    /// see what a pass does with other inputs, as the title's own would
+    /// have given ([`Poke`]).
+    pub pokes: Vec<Poke>,
+}
+
+/// `--poke`: `bytes` over buffer `res` from byte `at`, in every copy of the
+/// capture that brings those bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poke {
+    pub res: u32,
+    pub at: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Puts the bytes of `pokes` that fall in `into`, which holds buffer
+/// `res`'s bytes from `at` on, over them; how many bytes it put.
+pub(crate) fn poke(pokes: &[Poke], res: u32, at: u64, into: &mut [u8]) -> usize {
+    let mut put = 0;
+    for p in pokes.iter().filter(|p| p.res == res) {
+        let end = (p.at + p.bytes.len() as u64).min(at + into.len() as u64);
+        let start = p.at.max(at);
+        if start < end {
+            let (from, to) = ((start - p.at) as usize, (start - at) as usize);
+            let n = (end - start) as usize;
+            into[to..to + n].copy_from_slice(&p.bytes[from..from + n]);
+            put += n;
+        }
+    }
+    put
+}
+
+/// [`poke`] into `len` bytes from byte `offset` of a mapped upload buffer.
+fn poke_staging(pokes: &[Poke], res: u32, at: u64, staging: &ID3D12Resource, offset: u64, len: u64) -> usize {
+    if !pokes.iter().any(|p| p.res == res && p.at < at + len && at < p.at + p.bytes.len() as u64) {
+        return 0;
+    }
+    let mut p = std::ptr::null_mut();
+    // SAFETY: an upload buffer the player made and filled, not yet copied
+    // from (the copies are recorded now); `offset + len` lies in it.
+    unsafe {
+        if staging.Map(0, None, Some(&mut p)).is_err() {
+            return 0;
+        }
+        let into = std::slice::from_raw_parts_mut(p.cast::<u8>().add(offset as usize), len as usize);
+        let put = poke(pokes, res, at, into);
+        staging.Unmap(0, None);
+        put
+    }
 }
 
 impl Default for Options {
@@ -189,6 +239,7 @@ impl Default for Options {
             compare: false,
             debug: false,
             breadcrumbs: false,
+            pokes: Vec::new(),
         }
     }
 }
@@ -594,8 +645,22 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
             ));
         }
     }
+    // Where `contents.bin` and `deltas.bin` hold what (ZERO: all zeros).
+    for c in &frame.contents {
+        line(&format!(
+            "contents of {} from {:#x}: {} subresources, {:#x} bytes at {:#x} of contents.bin",
+            c.res, c.first, c.count, c.len, c.file
+        ));
+    }
     let mut place = 0;
     for (i, s) in frame.submits.iter().enumerate() {
+        // What the CPU wrote before it (copies standing for it in a replay).
+        for d in &s.deltas {
+            line(&format!(
+                "submission {i} copies what the CPU wrote: buffer {} at {:#x}, {:#x} bytes at {:#x} of deltas.bin",
+                d.res, d.at, d.len, d.file
+            ));
+        }
         for &l in s.lists.iter().filter(|&&l| l != MISSING) {
             let here = place;
             place += 1;
@@ -843,7 +908,7 @@ impl Player {
         })?;
         stage(&mut player, "pipelines", &mut |p| p.make_pipelines(options.shaders.as_deref()))?;
         stage(&mut player, "descriptors", &mut |p| p.make_descriptors())?;
-        stage(&mut player, "contents", &mut |p| p.load_contents())?;
+        stage(&mut player, "contents", &mut |p| p.load_contents(&options.pokes))?;
         stage(&mut player, "copies to restore from", &mut |p| {
             p.make_masters(options.restore)
         })?;
@@ -1795,7 +1860,8 @@ impl Player {
         Ok(())
     }
 
-    fn load_contents(&mut self) -> Result<()> {
+    fn load_contents(&mut self, pokes: &[Poke]) -> Result<()> {
+        let poked = AtomicUsize::new(0);
         // Idle aliases first: a change of their state may write memory the
         // one in use holds.
         let known: HashSet<u32> = self.frame.contents.iter().map(|c| c.res).collect();
@@ -1843,6 +1909,7 @@ impl Player {
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                        poked.fetch_add(poke_staging(pokes, c.res, c.first, staging, *at, *len), Ordering::Relaxed);
                         list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
                         continue;
                     }
@@ -1932,6 +1999,7 @@ impl Player {
         self.upload(&first, &file, |player, list, parts, staging| {
             for (d, len, at) in parts {
                 if let Some(o) = player.objects.get(&d.res) {
+                    poked.fetch_add(poke_staging(pokes, d.res, d.at, staging, *at, *len), Ordering::Relaxed);
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
                 }
@@ -1963,7 +2031,7 @@ impl Player {
             std::thread::scope(|scope| {
                 for _ in 0..8 {
                     scope.spawn(|| {
-                        while let Some(((to, _), len, from)) = later.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        while let Some(((to, d), len, from)) = later.get(next.fetch_add(1, Ordering::Relaxed)) {
                             // SAFETY: this part's own bytes of the mapping.
                             let into = unsafe { std::slice::from_raw_parts_mut((map + *to as usize) as *mut u8, *len as usize) };
                             let done = if *from == ZERO {
@@ -1972,6 +2040,7 @@ impl Player {
                             } else {
                                 read_at(&file, into, *from)
                             };
+                            poked.fetch_add(poke(pokes, d.res, d.at, into), Ordering::Relaxed);
                             if let Err(e) = done {
                                 failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                             }
@@ -1996,11 +2065,19 @@ impl Player {
             )?;
             self.deltas = Some(buffer.clone());
             self.upload(&later, &file, |_, list, parts, staging| {
-                for ((to, _), len, at) in parts {
+                for ((to, d), len, at) in parts {
+                    poked.fetch_add(poke_staging(pokes, d.res, d.at, staging, *at, *len), Ordering::Relaxed);
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&buffer, *to, staging, *at, *len) };
                 }
             })?;
+        }
+        if !pokes.is_empty() {
+            self.notes.push(format!(
+                "--poke: {} bytes put over the capture's copies ({} asked for)",
+                poked.into_inner(),
+                pokes.iter().map(|p| p.bytes.len()).sum::<usize>()
+            ));
         }
         Ok(())
     }

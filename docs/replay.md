@@ -160,6 +160,17 @@ report counts them). `--no-merge` runs the copies as recorded.
 | `--images <folder>` | runs the frame once and saves the textures its shaders write (or `--texture <id>[.<sub>]`, repeatable) as pictures, with least, mean and greatest values; `--raw`: the values too; of a buffer named, its bytes |
 | `--until <list>:<command>` | nothing but barriers after that command |
 | `--dump <text>` | the DXIL of the pipelines named, in `shaders` |
+| `--poke <id>:<offset>:<bytes>[*<n>]` | puts bytes (hexadecimal, in memory order: `003c` is the half 1.0) over a buffer wherever the capture's copies bring them, its contents at the start and what the CPU wrote between submissions, `*<n>` repeating them: what a pass makes of other inputs, as the title would have given them (repeatable; the report says how many bytes it put) |
+
+`--listing` also says where `contents.bin` holds each resource's contents
+and which buffers' bytes the CPU wrote before each submission (and where in
+`deltas.bin`).
+
+What the face network makes of its controls, for example (capture-1: the
+face's 160 controls are halves 800 to 959 of #56405; 812 and 813 are its
+eyelids):
+
+    victory replay <capture> --poke 56405:658:00bc*2 --loops 1 --image closed.png
 
 The `--diverge` family runs the recorded copies without the merge.
 
