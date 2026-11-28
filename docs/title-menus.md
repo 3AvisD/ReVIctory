@@ -148,14 +148,57 @@ apply would overwrite it.
   reads. The `CHEAT<n>` texts are in no text database (data, common, script archives). The
   overlay's Cheats tab (`VICTORY_CHEATS`, `victory_hle::title_cheats`) calls the functions inside
   these cheats the same way (queue 4, from a title thread that has the game's queues); its
-  module comment lists each function, and the Ghidra bookmarks are in category `cheats`. Cash
-  is an inventory item (`joaat("CASH")` in the transaction code `+0x18d6930`); no money cheat.
+  module comment lists each function, and the Ghidra bookmarks are in category `cheats`.
   Time of day: `+0x30139e0(h, m, s)` moves the clock on (a day later when the time has passed)
   and sets it through `+0x1ab9b20` (also what loading a save calls); the clock is at
-  `+0xab5cdc0` (date) and `+0xab5cdd0` (hours, minutes, seconds). The cheat vehicles are 64-bit
-  model hashes (`+0x0bf810` looks them up); only cheat 15's hash shows up in data.rpf (lists of
-  model hashes in PSO data, no names), and the function that makes them from names is not found
-  (CityHash64 at `+0x4db9200` is the hash maps' hasher, the FNV-1a uses hash 8-byte keys).
+  `+0xab5cdc0` (date) and `+0xab5cdd0` (hours, minutes, seconds).
+
+  **Cheat vehicles.** Cheats 7-15 are small wrappers (`+0x3011ce0`, `+0x3013300`, ... `+0x3013470`)
+  that call the spawner `+0x3011d30` with a 64-bit model hash and then the feed text
+  `+0x3011b60(n)`; 12 passes the same hash as 7, so there are eight models. 7 and 10 are
+  guarded: nothing while the byte `+0x98f78a9` is set or the player's vehicle's kind (+0xfa) is
+  12-14. The spawner looks the model up (`+0x0bf810`: the model registry's hash map at
+  `+0x76d5cd0`, the model index in the low 22 bits, the model's info through `+0x4e929d0`), calls
+  the cheats' per-frame notice `+0x30119a0` (an interface of `[+0xa922f98]`, vtable +0x30 then
+  +0x180; what it records was not traced), asks for the model to be loaded at once
+  (`+0x3b25440`), and only when the pool `[+0xabbe8c8]` has more than 4 free slots (+0xc minus
+  +0x10) and the model is loaded has the vehicle made (`+0x7920b0`) 10 m in front of the
+  player (the ped's forward vector, +0x50) and 2 m up. The Cheats tab calls the spawner with
+  the wrappers' hashes (keeping 7's and 10's guard), not the wrappers. Names: none in the
+  code; only cheat 15's hash shows up in data.rpf (lists of model hashes in PSO data), and the
+  function that makes the hashes from names is not found (CityHash64 at `+0x4db9200` is the
+  hash maps' hasher, the FNV-1a uses hash 8-byte keys). The tab logs printable strings found
+  in the model's info on each spawn, in case a name is there. **Other vehicles**: the spawner
+  takes any registered model hash, and the registry's hash map can be walked at run time
+  (bucket count `+0x76d5cd4`, 0x58-byte buckets from `+0x76d5cd8`: count +4, keys +8, model
+  indices +0x18), but it holds every model (props, peds, buildings too) and the model info's
+  type field that would pick the vehicles out was not traced, so no other hashes are offered.
+
+  **Cash** is an inventory item, 0x7c407083 (prices are paid in it, `+0x2ee6090`; the
+  transaction summary `+0x18d6930` files it under `joaat("CASH")`), held in inventory areas:
+  `+0x2ee6510(inventory id, area)` counts it, and the game's own payments read areas 0x96f2de61
+  then 0x545aa73a (`+0x3d5e030`). Inventory changes are transactions: a request (a vtable, a
+  reason at +0x10, data from +0x18) handed to the player's inventory (`+0x2ede700`), checked
+  and applied by the inventory (`+0xdaac10`). Kinds found: catalog purchase (`+0x655d140`,
+  `+0x2ed4930`, catalog `[+0xabb75a0]`), sale (`+0x655d160`, `+0x2ed51e0`, removes the catalog
+  entry's items then grants the package of the same id), item moves (`+0x655d1a0`,
+  `+0x66246a0`), and **reward packages** (`+0x670ed20`, `+0x1bdfa40`/`+0x1bdfab0`; the
+  transaction `+0x1ce8d10` checks the package's requirements and adds its outputs). Packages
+  are data (`[+0xabb81f8]`: 0x70-byte entries sorted by id from +0x18, count +0x20, the package
+  at +8 with outputs at +0x18 of 0x30 bytes: item, area, amount, condition, modifiers at +0x14;
+  inputs +0x28, removals +0x38, requirements +0x48, each with a u16 count 8 bytes on);
+  `+0x332fdd0` shows how the game gives one (request: vtable, 0, reason 0x43b7248b, 0, package
+  id at +0x18, the rest 0). Add cash picks a package whose only output is cash and that has no
+  inputs, removals, requirements, condition or modifiers, the largest up to $100,000, and gives
+  it as many times as reach $100,000 (at most 20). Which packages exist is data, so whether one
+  qualifies, and whether the HUD shows it at once, is for the first test in the game: the tab
+  says so when none does.
+
+  **God mode**: the game's own invincibility flag was not found; the tab refills the health
+  with the heal's refill (and its guard) whenever it is below its most, at most every 250 ms,
+  on the game's update. **Armour** and **ammo** were not found (the health component's refill
+  `+0x186a7b0` resets every 0x44-byte record of the component, which may or may not include
+  armour; not traced further).
 - **Settings categories**: `+0x3248bb0` maps a settings item's hashes to a category name
   (`+0x324a170`, `+0x324a230`, `+0x324a400`, `+0x324a580`; six item hashes map to "Graphics":
   0x8e5e1907, 0x9a6f7660, 0x66dc3753, 0xea88dc46, 0x274c585e, 0x299f3ebe, plus 0x9a4ecdb1;

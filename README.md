@@ -183,8 +183,12 @@ Logs go to `victory-logs\` next to the game.
   - The startup card's on/off switch.
   - **Cheats** (single player; off until turned on under Switches → Overlay → "Cheats tab",
     or `VICTORY_CHEATS=1`): heal, clear wanted level, wanted level up or down, repair the
-    vehicle, next weather. Each runs the game's own function on the game's thread and
-    reports what it read back. Money is not offered yet.
+    vehicle, next weather, time of day, the game's own eight cheat vehicles (numbered, as
+    their names are not in the game's code), add cash (about $100,000 through the game's
+    own reward transaction, so the HUD and the save agree) and god mode (health refilled
+    while on; a hit that kills at once still kills). Each runs the game's own function on
+    the game's thread and reports what it read back; a cheat whose game code differs from
+    the expected is shown as not offered. Armour and infinite ammo are not offered.
 
 Menu choices are saved in `%LOCALAPPDATA%\victory\overlay.txt`. An FSR profile picked
 in the menu applies to **every** later run; delete the `fsr_` lines in that file to go
