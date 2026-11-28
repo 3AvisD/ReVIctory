@@ -36,7 +36,7 @@ const SETTINGS_OF_BYTES: [u8; 7] = [0x48, 0x8d, 0x81, 0x48, 0x08, 0x00, 0x00];
 const COLLECTION: usize = 0x848 + 0x450;
 
 /// `n` bytes at `address` of our own process, if they can be read.
-fn peek(address: usize, n: usize) -> Option<u64> {
+pub(crate) fn peek(address: usize, n: usize) -> Option<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if n > 8 || address == 0 {
@@ -51,7 +51,7 @@ fn peek(address: usize, n: usize) -> Option<u64> {
     (ok != 0).then(|| u64::from_le_bytes(value))
 }
 
-fn same_bytes(at: usize, bytes: &[u8]) -> bool {
+pub(crate) fn same_bytes(at: usize, bytes: &[u8]) -> bool {
     bytes.iter().enumerate().all(|(i, &b)| peek(at + i, 1) == Some(u64::from(b)))
 }
 
@@ -135,7 +135,7 @@ fn now_ms() -> u64 {
     START.elapsed().as_millis() as u64 + 1
 }
 
-fn thread_id() -> u32 {
+pub(crate) fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }

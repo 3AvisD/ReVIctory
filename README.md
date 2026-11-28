@@ -181,6 +181,10 @@ Logs go to `victory-logs\` next to the game.
     `menu: NAME = VALUE`), the lighting stand-in's controls (`F6`/`F7` lower or raise
     it), and the frame-rate cap.
   - The startup card's on/off switch.
+  - **Cheats** (single player; off until turned on under Switches → Overlay → "Cheats tab",
+    or `VICTORY_CHEATS=1`): heal, clear wanted level, wanted level up or down, repair the
+    vehicle, next weather. Each runs the game's own function on the game's thread and
+    reports what it read back. Money is not offered yet.
 
 Menu choices are saved in `%LOCALAPPDATA%\victory\overlay.txt`. An FSR profile picked
 in the menu applies to **every** later run; delete the `fsr_` lines in that file to go

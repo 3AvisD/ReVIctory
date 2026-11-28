@@ -231,6 +231,17 @@ fn framegen_changed() {
     crate::overlay::save("fsr_framegen", if FRAMEGEN.get() { "1" } else { "0" });
 }
 
+/// The menu's Cheats tab (`VICTORY_CHEATS` if set; else what the menu saved
+/// last; off by default). Saved when changed in the menu.
+pub(crate) static CHEATS: LiveBool = LiveBool::new("VICTORY_CHEATS", || match std::env::var_os("VICTORY_CHEATS") {
+    Some(v) => v != "0",
+    None => crate::overlay::saved("cheats").is_some_and(|v| v == "1"),
+});
+
+fn cheats_changed() {
+    crate::overlay::save("cheats", if CHEATS.get() { "1" } else { "0" });
+}
+
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
@@ -289,7 +300,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 18] = [
+    static ENTRIES: [Entry; 19] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -408,6 +419,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "The small card at the top right that says what the start is doing (shaders, pipelines, the game loading). Remembered for the next runs.",
             kind: Kind::Bool(&STARTUP_CARD),
             apply: Some(startup_card_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Cheats tab",
+            description: "Shows a Cheats tab in this menu (story mode: heal, wanted level, vehicle repair, weather), made by the game's own functions on its update when you click. Off by default. Remembered for the next runs.",
+            kind: Kind::Bool(&CHEATS),
+            apply: Some(cheats_changed),
         },
         Entry {
             group: "Frame generation",
