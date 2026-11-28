@@ -514,6 +514,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    // Under the commit floor (`crate::commit`): the shortest, whatever free
+    // memory says.
+    if crate::commit::pressed() {
+        return ram_idle_for(Some(0), false);
+    }
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
@@ -675,6 +680,16 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    // Under the commit floor (`crate::commit`): the spare things this module
+    // keeps go too. (The windows, staging buffers and host textures go by
+    // their sweeps below, with shorter idle times; the empty blocks by
+    // `crate::pool::room`.)
+    crate::commit::sample();
+    crate::commit::valve(|| {
+        trim_spare_chunks();
+        trim_batch_buffers();
+        preludes::trim(FINISHED.load(Ordering::Acquire));
+    });
     let memory = host().and_then(|h| {
         if crate::vram::on()
             && let Some(adapter) = &h.adapter
@@ -1511,7 +1526,8 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     if buffers.is_empty() {
         return;
     }
-    let limit = if keep_freed() { SPARE_BATCH_MAX } else { 16 };
+    // (Under the commit's low line, `crate::commit`, the fewer.)
+    let limit = if keep_freed() && !crate::commit::low() { SPARE_BATCH_MAX } else { 16 };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -1524,6 +1540,17 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
         }
     }
     drop(overflow);
+}
+
+/// Lets go of the spare batch buffers (under the commit floor,
+/// `crate::commit`): buffers of the card's memory, which counts against the
+/// PC's commit as well. They are made again when a list next batches.
+fn trim_batch_buffers() {
+    let spare = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    // (Retired as anything let go: dropped once what runs now has finished.)
+    for BatchBuf(buffer) in spare {
+        retire_resource(buffer);
+    }
 }
 
 /// A host command list and its allocator, always used together.
@@ -2181,7 +2208,13 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// The list has a prelude of its own (counted in [`OWN_PRELUDES`]).
+    prelude: std::sync::atomic::AtomicBool,
 }
+
+/// Host lists alive that have a prelude of their own (an allocator and a
+/// list: [`preludes`] off), for the memory line's command memory.
+pub(crate) static OWN_PRELUDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Counted {
     fn new() -> Counted {
@@ -2189,6 +2222,14 @@ impl Counted {
         LISTS[3].fetch_add(1, Ordering::Relaxed);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            prelude: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The list made a prelude of its own.
+    fn has_prelude(&self) {
+        if !self.prelude.swap(true, Ordering::Relaxed) {
+            OWN_PRELUDES.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2203,6 +2244,9 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        if *self.prelude.get_mut() {
+            OWN_PRELUDES.fetch_sub(1, Ordering::Relaxed);
+        }
         self.used();
     }
 }
@@ -2325,7 +2369,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                // (Under the commit's low line, `crate::commit`, the fewer.)
+                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
+                let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -4265,6 +4311,7 @@ mod joints;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+pub(crate) mod preludes;
 pub(crate) mod rec;
 mod send;
 mod send_stage;
@@ -4699,8 +4746,13 @@ impl Host {
                 None,
             )?;
             let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+            let alive = Counted::new();
+            if !lazy_prelude() && !preludes::on() {
+                let made = self.make_prelude();
+                if made.is_some() {
+                    alive.has_prelude();
+                }
+                let _ = prelude.set(made);
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4747,7 +4799,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
-                _alive: Counted::new(),
+                _alive: alive,
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -6456,7 +6508,7 @@ impl Host {
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let preluding = std::time::Instant::now();
-            let prelude = list.prelude(&uploads);
+            let prelude = list.prelude(&uploads, this_submission);
             #[cfg(feature = "diagnostics")]
             SPLIT[17].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Some(prelude) = prelude {
@@ -7596,7 +7648,9 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    /// `submission`: the number of the submission it runs in ([`preludes`]
+    /// takes its allocator and list again once that has finished).
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7727,18 +7781,40 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
+        // From the pool shared by every list (`VICTORY_PRELUDE_POOL`): open
+        // already; else the list's own, reset here.
+        let pooled = preludes::on().then(|| {
+            let taken = host()
+                .ok_or_else(windows::core::Error::empty)
+                .and_then(|h| preludes::take(&h.device, submission, FINISHED.load(Ordering::Acquire)));
+            match taken {
+                Ok(pair) => pair,
+                Err(e) => fail(format_args!("no host list for a state prelude ({e})")),
+            }
+        });
+        let (allocator, list) = match &pooled {
+            Some((allocator, list)) => (allocator, list),
+            None => {
+                let Some((allocator, list)) = self
+                    .prelude
+                    .get_or_init(|| {
+                        let made = host().and_then(|h| h.make_prelude());
+                        if made.is_some() {
+                            self._alive.has_prelude();
+                        }
+                        made
+                    })
+                    .as_ref()
+                else {
+                    fail(format_args!("no host list for a state prelude"));
+                };
+                (allocator, list)
+            }
         };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for; a pooled one's submission finished); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            (if pooled.is_some() { Ok(()) } else { allocator.Reset().and_then(|()| list.Reset(allocator, None)) }).and_then(|()| {
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7759,6 +7835,9 @@ impl HostList {
         };
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        if pooled.is_some() {
+            preludes::recorded(submission, list.clone());
         }
         list.cast().ok()
     }

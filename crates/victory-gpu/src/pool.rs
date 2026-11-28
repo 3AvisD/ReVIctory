@@ -76,6 +76,24 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // Under the commit lines (`crate::commit`): the card's memory counts
+    // against the PC's commit as well, so empty blocks go whatever room the
+    // card has. Under the low line two blocks of textures stay (instead of
+    // up to 64, 2 GB of blocks of 32 MiB) and one of staging buffers (of 8,
+    // 512 MB); under the floor none, and none is made ahead ([`Ripe::now`]).
+    if crate::commit::low() {
+        let pressed = crate::commit::pressed();
+        let limit = if pressed { 0 } else { SPARE };
+        SPARES.store(limit, Ordering::Relaxed);
+        let tick = now();
+        if let Ok(mut pool) = TEXTURES.try_lock() {
+            pool.reclaim(tick, limit, true);
+        }
+        if let Ok(mut pool) = STAGING.try_lock() {
+            pool.reclaim(tick, usize::from(!pressed), true);
+        }
+        return;
+    }
     if !crate::residency::on() {
         if crate::vram::on() {
             // (`VICTORY_VRAM_POLICY`: as many as half the room left under

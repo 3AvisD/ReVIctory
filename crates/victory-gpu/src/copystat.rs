@@ -523,6 +523,33 @@ mod command_tests {
 }
 
 #[cfg(test)]
+mod commit_tests {
+    use super::{COMMAND_CHUNK, CommitParts, commit_parts};
+
+    /// Play-20261128-034429 at 09:49:31: the numbers its lines gave, split.
+    #[test]
+    fn private_memory_is_split_by_where_it_lies() {
+        const MB: u64 = 1 << 20;
+        let parts = commit_parts(32_883 * MB, 10_022 * MB, 12_464 * MB, [8_269 * MB, 8_206 * MB], 2_149 + 2_088);
+        assert_eq!(
+            parts,
+            CommitParts {
+                local: 10_022 * MB,
+                local_named: 8_269 * MB,
+                shared: 12_464 * MB,
+                shared_named: 8_206 * MB,
+                command: 4_237 * COMMAND_CHUNK,
+                shared_unnamed: 21 * MB,
+                rest: 10_397 * MB,
+            }
+        );
+        // Nothing below zero when the counts overlap.
+        let parts = commit_parts(MB, 2 * MB, 2 * MB, [3 * MB, 3 * MB], 5);
+        assert_eq!((parts.rest, parts.shared_unnamed, parts.shared_named), (0, 0, 2 * MB));
+    }
+}
+
+#[cfg(test)]
 mod own_tests {
     use super::{block_class, category_text, owned};
     use std::sync::atomic::Ordering::Relaxed;
@@ -816,6 +843,94 @@ fn log_memory_map() {
     );
 }
 
+/// Command memory the driver gives each command allocator when its first
+/// list is recorded, in the PC's memory the card reads, and keeps through
+/// `Reset` (`tests/allocator_memory.rs`: 1,024 KB on the RX 9070 XT's
+/// driver; a recording grows it in steps of as much).
+const COMMAND_CHUNK: u64 = 1 << 20;
+
+/// [`commit_parts`]' answer: the process's private bytes split by where
+/// they lie, all in bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct CommitParts {
+    /// The card's own memory in use, and of it what the ledger names.
+    local: u64,
+    local_named: u64,
+    /// The PC's memory the card uses, of it what the ledger names, the
+    /// command memory of the allocators alive (at least), and the rest.
+    shared: u64,
+    shared_named: u64,
+    command: u64,
+    shared_unnamed: u64,
+    /// Private bytes in neither: the title's heaps, our own allocations,
+    /// the driver's own.
+    rest: u64,
+}
+
+/// Splits `private` bytes: the card's memory in use (`local`, `shared`, as
+/// the system counts it for the process; the card's own memory counts
+/// against the commit as well on this driver), what the ledger names of
+/// each (`named`), and `allocators` command allocators' memory.
+fn commit_parts(private: u64, local: u64, shared: u64, named: [u64; 2], allocators: u64) -> CommitParts {
+    let command = allocators * COMMAND_CHUNK;
+    CommitParts {
+        local,
+        local_named: named[0].min(local),
+        shared,
+        shared_named: named[1].min(shared),
+        command,
+        shared_unnamed: shared.saturating_sub(named[1]).saturating_sub(command),
+        rest: private.saturating_sub(local + shared),
+    }
+}
+
+/// The memory line's split of the commit: what the card's memory, the
+/// command allocators and the rest hold of the process's private bytes, and
+/// what the commit valve did (`crate::commit`). `card`: the card's budget
+/// and use as [`log_memory`] has them; `windows`: the windows' bytes.
+///
+/// (Play-20261128-034429 at 09:49:31: 32,883 MB private = 10,022 MB of the
+/// card's own + 12,464 MB of the PC's shared with the card + 10,397 MB; of
+/// the shared, the ledger named 8,206 MB, and the 4,258 MB it did not were
+/// about the 2,149 host lists' and 2,088 preludes' command allocators.)
+fn log_commit(private: u64, card: [u64; 4], windows: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let lists = crate::host::ALIVE[0].load(Relaxed);
+    let own_preludes = crate::host::OWN_PRELUDES.load(Relaxed);
+    let pooled = crate::host::preludes::counts();
+    let named = if crate::ledger::on() { crate::ledger::totals() } else { [0, 0] };
+    let parts = commit_parts(private, card[1], card[3], named, lists + own_preludes + pooled[2]);
+    let own: u64 = (0..4).map(owned).sum();
+    tracing::info!(
+        "memory, what the commit holds: {:.0} MB private = the card's own memory in use {:.0} MB (it counts against \
+         the commit too) + the PC's memory the card uses {:.0} MB + the rest {:.0} MB; of the card's own, the ledger \
+         names {:.0} MB; of the PC's, the ledger names {:.0} MB (windows of title memory {:.0} MB among them), command \
+         memory is at least {:.0} MB (1 MB for each command allocator: {} host lists, {} preludes of their own, {} \
+         pooled for preludes, with {} lists kept, of {} allocators and {} lists made; VICTORY_PRELUDE_POOL), and \
+         {:.0} MB is not named; of the \
+         rest our own allocations are {:.0} MB (the title's heaps and the driver's own are the others: the memory map \
+         line); {}",
+        mb(private),
+        mb(parts.local),
+        mb(parts.shared),
+        mb(parts.rest),
+        mb(parts.local_named),
+        mb(parts.shared_named),
+        mb(windows),
+        mb(parts.command),
+        lists,
+        own_preludes,
+        pooled[2],
+        pooled[3],
+        pooled[0],
+        pooled[1],
+        mb(parts.shared_unnamed),
+        mb(own),
+        crate::commit::line(),
+    );
+}
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -963,6 +1078,7 @@ fn log_memory() {
             mb(private),
         );
     }
+    log_commit(private, card, copies[3]);
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
@@ -1037,12 +1153,19 @@ fn log_memory() {
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
+    let reused = crate::shadow::window_reused();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
+         memory that is in more than one window, and is copied once for each); since the start {} asks \
+         took a longer window from their start instead of {:.0} MB of their own, and {} shorter windows \
+         ({:.0} MB) went when a longer one was made (VICTORY_WINDOW_REUSE); host lists never \
          reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        reused[0],
+        mb(reused[1]),
+        reused[2],
+        mb(reused[3]),
         lists[3],
     );
     if memory_categories() {
