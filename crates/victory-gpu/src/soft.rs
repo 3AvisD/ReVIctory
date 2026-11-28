@@ -119,15 +119,14 @@ const NOTICE_MOST: usize = 4 << 30;
 /// the table by us, faults handled, the table's pages stamped by a write
 /// told at another address of their physical pages ([`written_elsewhere`]),
 /// and by a write through another view that faulted on a guard set on their
-/// behalf ([`changed_by_alias`]), and pages put in the table that lie in
-/// memory only the GPU uses (`crate::watch::gpu_only`).
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// behalf ([`changed_by_alias`]).
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// For the runtime's line: pages read through the table, pages written
 /// through it, faults the guards' handler passed on to it, pages stamped by
-/// a write told elsewhere, pages stamped by a write through another view,
-/// pages put in the table in memory only the GPU uses; since the last call.
-pub fn soft_counts() -> [u64; 6] {
+/// a write told elsewhere, pages stamped by a write through another view;
+/// since the last call.
+pub fn soft_counts() -> [u64; 5] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
@@ -143,9 +142,6 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
     }
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         SOFT.set(page, soft);
-    }
-    if soft && crate::watch::gpu_only(at, at.saturating_add(len)) {
-        COUNTS[5].fetch_add(len.div_ceil(PAGE) as u64, Ordering::Relaxed);
     }
     if soft {
         changed(at, len);
@@ -310,36 +306,11 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
 /// not be guarded is stamped now, and so taken again at every asking until
 /// it can be (as the guards do with a page they cannot cover).
 fn guard_elsewhere(start: usize, end: usize) {
-    if every_time() {
-        let pages: Vec<usize> = (start / PAGE..end.div_ceil(PAGE))
-            .filter(|&page| SOFT.get(page))
-            .collect();
-        stamp(&pages);
-        return;
-    }
     let uncovered: Vec<usize> = crate::watch::guard_soft_aliases(start, end)
         .into_iter()
         .map(|page| page / PAGE)
         .collect();
     stamp(&uncovered);
-}
-
-/// Diagnostic (`VICTORY_SOFT_EVERY_TIME=1`; off by default): every page the
-/// table shows is taken as changed at every asking about it, so that the
-/// GPU side's copies of it are taken again each time they are refreshed.
-/// If what is missing comes back with it, a change of such a page is not
-/// told somewhere; if not, what is missing is not a stale copy of it.
-fn every_time() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SOFT_EVERY_TIME").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!(
-                "the table's pages are taken as changed at every asking (VICTORY_SOFT_EVERY_TIME=1, a diagnostic)"
-            );
-        }
-        on
-    })
 }
 
 /// As `crate::watch::writes`, for a range all of whose pages the table

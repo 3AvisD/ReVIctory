@@ -1365,11 +1365,6 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    // Only the GPU uses it: never written by the title, whatever shows it
-    // (also through the runtime's table: as without it).
-    if gpu_only(start, end) {
-        return Some((next_asking(), Vec::new()));
-    }
     // Shown by the runtime's table (`crate::soft`) in part or whole: no view
     // to ask about there; its changes are the runtime's notices, put into
     // what the guards say of the rest.
