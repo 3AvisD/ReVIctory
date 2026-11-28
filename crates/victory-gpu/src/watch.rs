@@ -3364,7 +3364,12 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 /// view is made read-only again. With view guarding off
 /// (`VICTORY_VIEW_GUARD=0`), nothing.
 pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
-    let pairs: Vec<(usize, Vec<usize>)> = elsewhere(start, end.saturating_sub(start))
+    if !view_guard() || end <= start {
+        return Vec::new();
+    }
+    // (However many views show the page: a page the title maps at many
+    // addresses at once is still one page its pool writes.)
+    let pairs: Vec<(usize, Vec<usize>)> = crate::inplace::shown_elsewhere_up_to(start / BLOCK * BLOCK, end, usize::MAX)
         .into_iter()
         .filter(|(page, _)| crate::soft::any(*page, page + BLOCK))
         .collect();
@@ -3415,6 +3420,40 @@ pub(crate) fn soft_page_mapped(at: usize, len: usize) {
     for block in first..last {
         PUBLISHED.clear(block);
     }
+}
+
+/// Diagnostics (`VICTORY_REFRESH_CHECK`): what the guards hold of the 64 KiB
+/// block at `at`, in letters: P read-only by our hand (and p: its bit),
+/// C clean, A absent, H a known hole, L aliased, R resting after a write,
+/// K left alone (the kernel writes it or a mapping changes), B written
+/// beside, U its bit says all of its writes are in the journal, W its 4 KiB
+/// pages can be written now, T the runtime's table shows it.
+pub(crate) fn block_state(at: usize) -> String {
+    let block = at / BLOCK;
+    let g = guards_shared();
+    let mut s = String::new();
+    for (on, letter) in [
+        (g.protected.contains(block), 'P'),
+        (PROTECTED.any(block, block + 1), 'p'),
+        (g.clean.contains(block), 'C'),
+        (g.absent.contains(block), 'A'),
+        (g.held.contains(block), 'H'),
+        (g.aliased.contains(block), 'L'),
+        (g.rests(block, rest()), 'R'),
+        (g.left_alone(block), 'K'),
+        (BESIDE.any(block, block + 1), 'B'),
+        (PUBLISHED.any(block, block + 1), 'U'),
+        (writable(block * BLOCK), 'W'),
+        (crate::soft::any(block * BLOCK, (block + 1) * BLOCK), 'T'),
+    ] {
+        if on {
+            s.push(letter);
+        }
+    }
+    if s.is_empty() {
+        s.push('-');
+    }
+    s
 }
 
 /// [`protect`] for one range, without the other views of its pages.

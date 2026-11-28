@@ -250,7 +250,7 @@ pub(crate) fn written_elsewhere(at: usize, len: usize) {
         return;
     }
     let end = at.saturating_add(len.min(NOTICE_MOST));
-    let mut pages: Vec<usize> = crate::inplace::shown_elsewhere(at, end)
+    let mut pages: Vec<usize> = crate::inplace::shown_elsewhere_up_to(at, end, usize::MAX)
         .into_iter()
         .flat_map(|(_, others)| others)
         .map(|other| other / PAGE)
