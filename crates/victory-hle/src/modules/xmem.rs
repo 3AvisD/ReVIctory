@@ -1432,13 +1432,234 @@ pub fn async_aliases() -> bool {
     *ON
 }
 
-/// Page-mapping copies to do, in order: the number of each and its pages,
-/// their sources looked up when the title asked ([`map_aliases_later`]).
-static ALIASES: (Mutex<std::collections::VecDeque<(u64, Vec<Op>)>>, std::sync::Condvar) =
+/// A page-mapping copy to do: its number, its pages (their sources looked up
+/// when the title asked, [`map_aliases_later`]) and the thread that asked.
+struct Job {
+    number: u64,
+    ops: Vec<Op>,
+}
+
+/// Page-mapping copies to do, in the order asked.
+static ALIASES: (Mutex<std::collections::VecDeque<Job>>, std::sync::Condvar) =
     (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
-/// The number of the last page-mapping copy asked for, and of the last done.
+/// The number of the last page-mapping copy asked for, and the one up to
+/// which all are done (copies may be done out of order, [`Order`]).
 static ALIASES_ASKED: AtomicU64 = AtomicU64::new(0);
 static ALIASES_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Which copies DirectStorage's status entries wait for, and what is done
+/// past [`ALIASES_DONE`] (`VICTORY_ALIAS_PRECISE`, on; `0`: an entry waits for
+/// every copy asked before it, done in order, as before).
+///
+/// The title's streaming asks the page-mapping copies of a batch, then
+/// enqueues the batch's reads and its status entry, from one thread (image
+/// +0xe88f0: the mapping list at +0xf2c470, then the entry). Waiting for every
+/// copy asked before, an entry waited for the whole queue (up to 9 copies of
+/// up to 2,500 pages, 0.3-0.7 ms a page while driving, play-20261127-184149:
+/// entries held 0.2-1.0 s, the title waiting for them). Now an entry
+/// enqueued by a thread that asks copies itself waits for the copies that
+/// thread asked since its last entry (`status_needs`); the copier does a copy
+/// such an entry waits for first, unless an earlier one changes one of its
+/// pages ([`pick`]). Entries of threads that never asked a copy wait for
+/// every copy asked before them, as before.
+struct Order {
+    /// Copies done whose number is past [`ALIASES_DONE`].
+    done_above: std::collections::BTreeSet<u64>,
+    /// Copies not done yet, with the thread that asked each.
+    pending: BTreeMap<u64, u32>,
+    /// Copies a held status entry waits for.
+    needed: std::collections::BTreeSet<u64>,
+    /// Per thread that enqueues entries, the copies asked when it enqueued
+    /// its last one.
+    last_entry: HashMap<u32, u64>,
+    /// Threads that asked a copy.
+    askers: std::collections::HashSet<u32>,
+}
+
+static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(|| {
+    Mutex::new(Order {
+        done_above: Default::default(),
+        pending: BTreeMap::new(),
+        needed: Default::default(),
+        last_entry: HashMap::new(),
+        askers: Default::default(),
+    })
+});
+
+fn order() -> MutexGuard<'static, Order> {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn precise() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_PRECISE").is_none_or(|v| v != "0"));
+    *ON
+}
+
+fn this_thread() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// For a status entry being enqueued on this thread: the copies it waits
+/// for, or `None` for every copy asked so far ([`Order`]).
+pub(crate) fn status_needs() -> Option<Vec<u64>> {
+    let asked = aliases_asked();
+    needs_of(&mut order(), this_thread(), asked)
+}
+
+/// [`status_needs`] for thread `me` with copies up to `asked` asked.
+fn needs_of(order: &mut Order, me: u32, asked: u64) -> Option<Vec<u64>> {
+    let since = order.last_entry.insert(me, asked).unwrap_or(0);
+    if !precise() || !order.askers.contains(&me) {
+        return None;
+    }
+    Some(order.pending.range(since + 1..=asked).filter(|entry| *entry.1 == me).map(|entry| *entry.0).collect())
+}
+
+/// Whether copy `number` is done.
+fn copy_done(order: &Order, number: u64) -> bool {
+    number <= aliases_done() || order.done_above.contains(&number)
+}
+
+/// Whether a status entry that waits for `need` (or, with `None`, for every
+/// copy up to `aliases`) may be written.
+pub(crate) fn status_ready(aliases: u64, need: Option<&[u64]>) -> bool {
+    match need {
+        Some(need) => {
+            let order = order();
+            need.iter().all(|&n| copy_done(&order, n))
+        }
+        None => aliases <= aliases_done(),
+    }
+}
+
+/// A status entry is held for `need` (or every copy up to `aliases`): the
+/// copier does those first ([`pick`]) and in groups of [`GROUP`].
+pub(crate) fn status_held(aliases: u64, need: Option<&[u64]>) {
+    match need {
+        Some(need) => {
+            let mut order = order();
+            let open: Vec<u64> = need.iter().copied().filter(|&n| !copy_done(&order, n)).collect();
+            if let Some(&most) = open.iter().max() {
+                STATUS_WANTS.fetch_max(most, Ordering::AcqRel);
+            }
+            order.needed.extend(open);
+        }
+        None => {
+            STATUS_WANTS.fetch_max(aliases, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Copies `numbers` are done: the mark up to which all are moves on.
+fn copies_done(numbers: &[u64]) {
+    let mut order = order();
+    for &n in numbers {
+        order.pending.remove(&n);
+        order.needed.remove(&n);
+        order.done_above.insert(n);
+    }
+    let mut done = aliases_done();
+    while order.done_above.remove(&(done + 1)) {
+        done += 1;
+    }
+    order.done_above.retain(|&n| n > done);
+    ALIASES_DONE.store(done, Ordering::Release);
+}
+
+/// Pages a fold of copies changes at most ([`pick`]).
+const FOLD_MOST: usize = 4096;
+
+/// Whether copies queued behind the one done that change the same pages are
+/// done with it, each page as the last of them asks (`VICTORY_ALIAS_FOLD`,
+/// on; `0`: each copy on its own).
+fn fold_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_FOLD").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// The copies the copier does next, taken out of `queue` (not empty):
+/// - the first one a held status entry waits for, if no copy before it
+///   changes one of its pages ([`Order::needed`]); else the first;
+/// - with it ([`fold_on`]), the copies behind it that change one of the
+///   pages taken so far, as long as none of those changes a page of a copy
+///   left in the queue before it (such pages keep their order), up to
+///   [`FOLD_MOST`] pages. They are done as one: each page as the last of
+///   them asks, the pages the others asked for in between never mapped.
+///   Nothing can see those in between: every copy folded was asked before
+///   any of them is done, and no entry that waits for one is written before
+///   all are.
+fn pick(queue: &mut std::collections::VecDeque<Job>) -> Vec<Job> {
+    use std::collections::HashSet;
+    let targets = |job: &Job| job.ops.iter().map(|op| op.at).collect::<Vec<usize>>();
+    let mut first = 0;
+    if precise() && queue.len() > 1 {
+        let needed = order().needed.clone();
+        if !needed.is_empty() && !needed.contains(&queue[0].number) {
+            let mut earlier: HashSet<usize> = HashSet::new();
+            for (i, job) in queue.iter().enumerate() {
+                let pages = targets(job);
+                if needed.contains(&job.number) && pages.iter().all(|p| !earlier.contains(p)) {
+                    first = i;
+                    break;
+                }
+                earlier.extend(pages);
+            }
+            if first > 0 {
+                FOLDS[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let mut skipped: HashSet<usize> = queue.iter().take(first).flat_map(targets).collect();
+    let Some(lead) = queue.remove(first) else {
+        return Vec::new();
+    };
+    let mut taken: HashSet<usize> = targets(&lead).into_iter().collect();
+    let mut picked = vec![lead];
+    if fold_on() {
+        let mut i = first;
+        while i < queue.len() && taken.len() < FOLD_MOST {
+            let pages = targets(&queue[i]);
+            let overlaps = |set: &HashSet<usize>| pages.iter().any(|p| set.contains(p));
+            if overlaps(&taken) {
+                if overlaps(&skipped) {
+                    break;
+                }
+                taken.extend(pages);
+                if let Some(job) = queue.remove(i) {
+                    picked.push(job);
+                }
+                continue;
+            }
+            skipped.extend(pages);
+            i += 1;
+        }
+    }
+    picked
+}
+
+/// Of the copier since its last line: copies folded into another, their
+/// pages that no longer needed a change of their own, and copies done ahead
+/// of earlier ones for a status entry ([`pick`]).
+static FOLDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The ops of `jobs` (in the order asked) as one: per page the last asked.
+fn folded(jobs: Vec<Job>) -> (Vec<u64>, Vec<Op>) {
+    let numbers: Vec<u64> = jobs.iter().map(|job| job.number).collect();
+    let all: usize = jobs.iter().map(|job| job.ops.len()).sum();
+    let mut last: BTreeMap<usize, Op> = BTreeMap::new();
+    for job in jobs {
+        for op in job.ops {
+            last.insert(op.at, op);
+        }
+    }
+    let ops: Vec<Op> = last.into_values().collect();
+    if numbers.len() > 1 {
+        FOLDS[0].fetch_add(numbers.len() as u64 - 1, Ordering::Relaxed);
+    }
+    FOLDS[1].fetch_add((all - ops.len()) as u64, Ordering::Relaxed);
+    (numbers, ops)
+}
 /// Woken when one is done ([`wait_aliases`]).
 static ALIASES_MOVED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
 
@@ -1578,11 +1799,6 @@ const ALIAS_GROUP: usize = 8;
 /// entry was held for ([`status_waits_for`]).
 static STATUS_WANTS: AtomicU64 = AtomicU64::new(0);
 
-/// A status entry is held until copy `number` is done (`dstorage`'s flush).
-pub(crate) fn status_waits_for(number: u64) {
-    STATUS_WANTS.fetch_max(number, Ordering::AcqRel);
-}
-
 /// Whether the copier stands with nothing to do (waiting for a copy to be
 /// asked), for `dstorage`'s count of entries held while it does: there
 /// should be none.
@@ -1640,6 +1856,14 @@ fn title_waits_line() {
     let c: [u64; 14] = std::array::from_fn(|i| COPIER[i].swap(0, Ordering::Relaxed));
     let [waiting, aside, superseded, tickets] = victory_gpu::texback_waiting();
     let ms = |us: u64| us as f64 / 1000.0;
+    let folds: [u64; 3] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "page-mapping copies beside the title per second: {:.1} folded into the one before them, {:.0} pages that needed no change of their own (VICTORY_ALIAS_FOLD); \
+         {:.1} copies done ahead of earlier ones for a status entry waiting for them (VICTORY_ALIAS_PRECISE)",
+        folds[0] as f64 / secs,
+        folds[1] as f64 / secs,
+        folds[2] as f64 / secs
+    );
     let flight: [u64; 4] = std::array::from_fn(|i| IN_FLIGHT[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "page-mapping copies beside the title, the page lock let go for the system calls (VICTORY_ALIAS_OUTSIDE) per second: {:.1} groups, \
@@ -1753,7 +1977,15 @@ fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     {
         let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
         let number = ALIASES_ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        queue.push_back((number, ops));
+        {
+            // (Under the queue's lock, as the number: `status_needs` on this
+            // thread sees every copy it asked.)
+            let me = this_thread();
+            let mut order = order();
+            order.pending.insert(number, me);
+            order.askers.insert(me);
+        }
+        queue.push_back(Job { number, ops });
     }
     work.notify_one();
     ok
@@ -1766,19 +1998,19 @@ fn alias_mapper() {
     lift_thread();
     let (queue, work) = &ALIASES;
     loop {
-        let (number, ops) = {
+        let jobs = {
             let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                match queue.pop_front() {
-                    Some(job) => break job,
-                    None => {
-                        COPIER_IDLE.store(true, Ordering::Release);
-                        queue = work.wait(queue).unwrap_or_else(|e| e.into_inner());
-                    }
+                if !queue.is_empty() {
+                    break pick(&mut queue);
                 }
+                COPIER_IDLE.store(true, Ordering::Release);
+                queue = work.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
         };
         COPIER_IDLE.store(false, Ordering::Release);
+        let number = jobs[0].number;
+        let (numbers, ops) = folded(jobs);
         let queued = ALIASES_ASKED.load(Ordering::Acquire).saturating_sub(number) + 1;
         COPIER[11].fetch_max(queued, Ordering::Relaxed);
         let job_started = std::time::Instant::now();
@@ -1818,7 +2050,7 @@ fn alias_mapper() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a page-mapping copy done beside the title failed"));
         }
-        ALIASES_DONE.store(number, Ordering::Release);
+        copies_done(&numbers);
         {
             let (lock, moved) = &ALIASES_MOVED;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3269,6 +3501,84 @@ mod tests {
         let third: Vec<*mut c_void> = (4 * N..5 * N).map(at).collect();
         assert_eq!(XMemMapPhysicalPagesScatter(third.as_ptr(), N, std::ptr::null()), 1);
         assert_eq!(XMemFreePhysicalPages(3 * N, pages.as_ptr()), 1);
+    }
+
+    /// The copier folds into a copy those behind it that change its pages,
+    /// never past a copy left in the queue that changes one of theirs; a
+    /// copy a status entry waits for goes first unless an earlier copy
+    /// changes one of its pages; a fold maps each page as the last copy asks.
+    #[test]
+    fn copies_are_picked_and_folded_in_page_order() {
+        let _alone = copier_tests();
+        let job = |number: u64, pages: &[usize]| Job { number, ops: pages.iter().map(|&p| Op::new(p * PAGE, None)).collect() };
+        let numbers = |jobs: &[Job]| jobs.iter().map(|j| j.number).collect::<Vec<_>>();
+        let base = 1_000_000u64;
+        // A {1,2}, B {3}, C {2,4}, D {4,5}, E {3,5}: C and D fold into A; E
+        // changes B's page 3 (left in the queue) and a folded page: it stops.
+        let mut queue: std::collections::VecDeque<Job> =
+            [job(base, &[1, 2]), job(base + 1, &[3]), job(base + 2, &[2, 4]), job(base + 3, &[4, 5]), job(base + 4, &[3, 5])].into();
+        let picked = pick(&mut queue);
+        if fold_on() {
+            assert_eq!(numbers(&picked), [base, base + 2, base + 3]);
+            assert_eq!(numbers(queue.make_contiguous()), [base + 1, base + 4]);
+            let (done, ops) = folded(picked);
+            assert_eq!(done, [base, base + 2, base + 3]);
+            assert_eq!(ops.iter().map(|op| op.at / PAGE).collect::<Vec<_>>(), [1, 2, 4, 5]);
+        }
+        if precise() {
+            // A status entry waits for G, whose page no earlier copy changes.
+            let mut queue: std::collections::VecDeque<Job> = [job(base + 10, &[1]), job(base + 11, &[2]), job(base + 12, &[3])].into();
+            order().needed.insert(base + 12);
+            assert_eq!(numbers(&pick(&mut queue)), [base + 12]);
+            assert_eq!(numbers(queue.make_contiguous()), [base + 10, base + 11]);
+            // One whose page an earlier copy changes waits its turn.
+            let mut queue: std::collections::VecDeque<Job> = [job(base + 20, &[7]), job(base + 21, &[7, 8])].into();
+            order().needed.insert(base + 21);
+            assert_eq!(picked_first(&mut queue), base + 20);
+            order().needed.retain(|&n| n < base);
+        }
+    }
+
+    fn picked_first(queue: &mut std::collections::VecDeque<Job>) -> u64 {
+        pick(queue)[0].number
+    }
+
+    /// A status entry enqueued by a thread that asks copies waits for the
+    /// copies it asked since its last entry, out of order if they are done
+    /// so; one of a thread that never asked waits for every copy before it.
+    #[test]
+    fn a_status_entry_waits_for_the_copies_of_its_own_thread() {
+        let _alone = copier_tests();
+        let me = this_thread();
+        // Copies far past any real one, as `defer_aliases` notes them.
+        let (n1, n2) = (2_000_001u64, 2_000_002u64);
+        {
+            let mut order = order();
+            order.pending.insert(n1, me + 1);
+            order.pending.insert(n2, me);
+            order.askers.insert(me);
+            order.last_entry.insert(me, 2_000_000);
+        }
+        let need = needs_of(&mut order(), me, n2);
+        if precise() {
+            assert_eq!(need, Some(vec![n2]), "only this thread's copy");
+            assert!(!status_ready(n2, need.as_deref()));
+            {
+                let mut order = order();
+                order.done_above.insert(n2);
+                order.pending.remove(&n2);
+            }
+            assert!(status_ready(n2, need.as_deref()), "done out of order");
+        }
+        let mut order = order();
+        order.pending.remove(&n1);
+        order.done_above.retain(|&n| n < 2_000_000);
+        order.last_entry.remove(&me);
+        order.askers.remove(&me);
+        drop(order);
+        // A thread that never asked: every copy before it.
+        let other = std::thread::spawn(status_needs).join().unwrap();
+        assert_eq!(other, None);
     }
 
     /// Many pages in one call: mapped, moved over each other's addresses,
