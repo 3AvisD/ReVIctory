@@ -294,6 +294,11 @@ fn look(taken: Vec<(u64, Read)>) {
         };
         let mut title = vec![0u8; n];
         crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, n, false);
+        if let Read::Copy(_, _, _, what) = &read
+            && motion_on()
+        {
+            note_motion(frame, what, &title);
+        }
         counts[0].fetch_add(1, Relaxed);
         if by[parity].len() < 4096 {
             by[parity].insert((from, n));
@@ -434,6 +439,9 @@ fn summary() {
         draws[0], draws[1]
     );
     tracing::info!("watched draws (VICTORY_WATCH_DRAW), places read in one parity of frames alone: {only}");
+    if motion_on() {
+        motion_summary(last, frame);
+    }
     let slots = SLOTS.each_ref().map(|p| p.each_ref().map(|c| c.swap(0, Relaxed)));
     tracing::info!(
         "watched draws (VICTORY_WATCH_DRAW), texture slots by the descriptor the card reads against one made from the title's record [looked at; at the draw: nothing, another, not known; at the submission: the same three]: even frames {:?}, odd frames {:?}",
@@ -461,6 +469,248 @@ fn summary() {
         "watched draws (VICTORY_WATCH_DRAW), texture slots by where the shader takes them (stage:root parameter:dword; IN TURNS: the title names other resources in even and odd frames), the resources named and [looked at, wrong at the draw, wrong at the submission]: {}",
         line.join("; ")
     );
+}
+
+// Motion (`VICTORY_WATCH_MOTION=1`, with `VICTORY_WATCH_DRAW`): how far the
+// values a watched program reads through each view of its tables move between
+// two summaries (60 frames).
+//
+// Faces stood still in cutscenes and conversations, with and without `-Safe`.
+// A face is the title's face network on the card (the compute graph,
+// `CS_FormulaOperation` first, `CS_GatherOperation` last), whose per-vertex
+// offsets `CS_BlendshapeTranslationsHSSGraphOutputExtract` adds to the head's
+// rest shape before `CS_PedStandardSkinning_11` skins it. In the frame
+// recorded on 2026-11-28 the network ran and read and wrote its halves as it
+// should, but the values `CS_FormulaOperation` made from the title's controls
+// moved by 0.001 on average (0.016 at most) from the frame before: one frame
+// cannot tell a face that stands still from one that moves slowly. Over 60
+// frames of speech the mouth's controls move by tenths. Each view of a watched
+// program is followed by where the program takes it (stage, root parameter,
+// dword), whatever address it has in each frame (the title's per-frame
+// buffers move): the least and greatest value of each element, as halves for
+// views of 16-bit channels, else as 32-bit floats. With the counts of copies
+// unlike title memory above it, this tells whether the title's controls stand
+// still (the face's animation, on the CPU) or move and are not what the card
+// reads (a copy of ours).
+
+/// `VICTORY_WATCH_MOTION=1` (with `VICTORY_WATCH_DRAW` naming programs):
+/// the values each table view of a watched program reads are followed.
+fn motion_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WATCH_MOTION").is_some_and(|v| v == "1") && !texts().is_empty();
+        if on {
+            tracing::info!(
+                "watched draws (VICTORY_WATCH_MOTION): the values each table view of a watched program reads are followed, said every 60 frames"
+            );
+        }
+        on
+    })
+}
+
+/// The names of watched programs, by the index [`What::program`] holds.
+static PROGRAMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The index of a watched program's name in [`PROGRAMS`] (`u32::MAX` past
+/// 256 names).
+pub(crate) fn program_index(name: &str) -> u32 {
+    let mut names = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = names.iter().position(|n| n == name) {
+        return i as u32;
+    }
+    if names.len() >= 256 {
+        return u32::MAX;
+    }
+    names.push(name.to_owned());
+    (names.len() - 1) as u32
+}
+
+/// The most bytes of a view whose values are followed.
+const MOTION_MOST: usize = 64 << 10;
+
+/// What a view moved by beyond which an element counts as moving.
+const MOTION_BY: f32 = 0.05;
+
+/// Whether a DXGI format has 16-bit channels (its values followed as
+/// halves): R16G16B16A16, R16G16 and R16 of every kind.
+fn sixteen_bit(format: u32) -> bool {
+    matches!(format, 9..=14 | 33..=38 | 53..=59)
+}
+
+/// `bytes` as halves or as 32-bit floats.
+fn values(half: bool, bytes: &[u8]) -> Vec<f32> {
+    if half {
+        bytes.chunks_exact(2).map(|b| half_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect()
+    } else {
+        bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    }
+}
+
+/// An IEEE half as a float.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let fraction = f32::from(h & 0x3ff);
+    sign * match exponent {
+        0 => fraction * 2f32.powi(-24),
+        31 if fraction == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + fraction / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// A value worth following: finite and not huge (huge ones are integers or
+/// bits read as floats).
+fn usable(v: f32) -> bool {
+    v.is_finite() && v.abs() <= 1.0e4
+}
+
+/// The most tracks a view is followed in: one per dispatch of the program
+/// in a frame (one per face).
+const MOTION_TRACKS: usize = 16;
+
+/// The values one table view of a watched program held since the last
+/// summary: how it is read, its bytes, and its tracks. A program that runs
+/// several times a frame (once per face) reads the view once per run, each
+/// at its own place: each look goes to the track whose last values are
+/// nearest, of those not yet given one in that frame, so that two faces are
+/// not taken for one face that moves.
+struct Motion {
+    what: What,
+    bytes: usize,
+    tracks: Vec<Track>,
+}
+
+/// The looks at one view that were nearest each other: how many, the frame
+/// of the last, its values, and the least and greatest usable value of each
+/// element (least above greatest: none yet).
+struct Track {
+    looks: u64,
+    frame: u64,
+    last: Vec<f32>,
+    least: Vec<f32>,
+    most: Vec<f32>,
+}
+
+impl Motion {
+    fn new(what: What, bytes: usize) -> Motion {
+        Motion { what, bytes, tracks: Vec::new() }
+    }
+
+    /// One look, in `frame`, at the view's title bytes.
+    fn note(&mut self, frame: u64, title: &[u8]) {
+        let now = values(sixteen_bit(self.what.format), title);
+        let distance = |t: &Track| {
+            let (sum, n) = t
+                .last
+                .iter()
+                .zip(&now)
+                .filter(|&(&a, &b)| usable(a) && usable(b))
+                .fold((0.0f64, 0u32), |(s, n), (&a, &b)| (s + f64::from((a - b).abs()), n + 1));
+            if n == 0 { f64::INFINITY } else { sum / f64::from(n) }
+        };
+        let nearest = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.frame != frame)
+            .map(|(i, t)| (i, distance(t)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        let i = match nearest {
+            Some(i) => i,
+            None if self.tracks.len() < MOTION_TRACKS => {
+                let n = now.len();
+                self.tracks.push(Track { looks: 0, frame, last: Vec::new(), least: vec![f32::INFINITY; n], most: vec![f32::NEG_INFINITY; n] });
+                self.tracks.len() - 1
+            }
+            // More runs in a frame than tracks: the rest are not followed.
+            None => return,
+        };
+        let track = &mut self.tracks[i];
+        for (k, &v) in now.iter().enumerate().take(track.least.len()) {
+            if usable(v) {
+                track.least[k] = track.least[k].min(v);
+                track.most[k] = track.most[k].max(v);
+            }
+        }
+        track.looks += 1;
+        track.frame = frame;
+        track.last = now;
+    }
+}
+
+impl Track {
+    /// Of the elements that held usable values: how many, how many moved by
+    /// more than `by`, and the one that moved most (element, least,
+    /// greatest).
+    fn spread(&self, by: f32) -> (usize, usize, Option<(usize, f32, f32)>) {
+        let (mut held, mut moved, mut widest) = (0, 0, None::<(usize, f32, f32)>);
+        for (i, (&lo, &hi)) in self.least.iter().zip(&self.most).enumerate() {
+            if lo > hi {
+                continue;
+            }
+            held += 1;
+            moved += usize::from(hi - lo > by);
+            if widest.is_none_or(|(_, a, b)| hi - lo > b - a) {
+                widest = Some((i, lo, hi));
+            }
+        }
+        (held, moved, widest)
+    }
+}
+
+/// The views followed, by (program, stage, root parameter, dword).
+type Motions = std::collections::BTreeMap<(u32, u8, u8, u32), Motion>;
+static MOTIONS: Mutex<Motions> = Mutex::new(std::collections::BTreeMap::new());
+
+/// A watched program's table view (`what`), read by a list recorded in
+/// `frame`, holds `title` in title memory.
+fn note_motion(frame: u64, what: &What, title: &[u8]) {
+    let Some((stage, root, dword)) = what.entry else {
+        return;
+    };
+    if title.is_empty() || title.len() > MOTION_MOST {
+        return;
+    }
+    let key = (what.program, stage, root, dword);
+    let mut all = MOTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() >= 512 && !all.contains_key(&key) {
+        return;
+    }
+    let m = all.entry(key).or_insert_with(|| Motion::new(*what, title.len()));
+    // Another view there (another size or format): followed from here on.
+    if m.bytes != title.len() || m.what.format != what.format {
+        *m = Motion::new(*what, title.len());
+    }
+    m.note(frame, title);
+}
+
+/// What the views followed moved by in frames `last` to `frame`; they are
+/// followed afresh from here on.
+fn motion_summary(last: u64, frame: u64) {
+    let all = std::mem::take(&mut *MOTIONS.lock().unwrap_or_else(|e| e.into_inner()));
+    let names = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for ((program, stage, root, dword), m) in all.iter().take(64) {
+        let name = names.get(*program as usize).map_or("?", String::as_str);
+        for (number, track) in m.tracks.iter().enumerate() {
+            let (held, moved, widest) = track.spread(MOTION_BY);
+            let (element, least, most) = widest.unwrap_or((0, 0.0, 0.0));
+            tracing::info!(
+                program = name,
+                entry = format_args!("{stage}:{root}:{dword}"),
+                track = number,
+                view = m.what.kind,
+                format = m.what.format,
+                bytes = m.bytes,
+                looks = track.looks,
+                values = held,
+                moved,
+                most_moved = format_args!("element {element}: {least:.4} to {most:.4}"),
+                "watched draws (VICTORY_WATCH_MOTION), frames {last}-{frame}: the values a view of a watched program read, how many moved by more than {MOTION_BY}"
+            );
+        }
+    }
 }
 
 // Stale reads (`VICTORY_STALE_DRAW`): every draw's buffer reads, against title
@@ -525,13 +775,18 @@ const PAGE: usize = 64 << 10;
 
 /// What reads a range of a copy: the kind of view, the vertex buffer slot,
 /// the stride (of a vertex buffer, or of a structured view's elements) and
-/// the format (of an index buffer or a typed view).
+/// the format (of an index buffer or a typed view). For a watched program's
+/// table view, also where the shader takes it (stage, root parameter, dword
+/// in the table) and the program ([`program_index`]), by which
+/// `VICTORY_WATCH_MOTION` follows its values from frame to frame.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct What {
     pub(crate) kind: &'static str,
     pub(crate) slot: u32,
     pub(crate) stride: u32,
     pub(crate) format: u32,
+    pub(crate) entry: Option<(u8, u8, u32)>,
+    pub(crate) program: u32,
 }
 
 impl What {
@@ -556,12 +811,18 @@ impl What {
                     (true, false, true) => "structured UAV",
                     (true, false, false) => "typed UAV",
                 },
-                slot: 0,
                 stride,
                 format,
+                ..What::default()
             },
             None => What::of(if unordered { "UAV" } else { "SRV" }),
         }
+    }
+
+    /// The same, taken by a watched program at `entry` (stage, root
+    /// parameter, dword in the table).
+    pub(crate) fn at(self, entry: (u8, u8, u32), program: u32) -> What {
+        What { entry: Some(entry), program, ..self }
     }
 }
 
@@ -838,6 +1099,60 @@ mod tests {
         assert_eq!(alike.window(4), 0);
         assert_eq!(StaleSeen { window: 1, ..alike }.window(4), 2);
         assert_eq!(alike.window(1), 0);
+    }
+
+    #[test]
+    fn halves_read_as_floats() {
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0xc000), -2.0);
+        assert_eq!(half_to_f32(0x3555), 0.333_251_95);
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert!(half_to_f32(0x7c00).is_infinite());
+        assert!(half_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn a_views_motion_is_the_spread_of_each_element() {
+        // R16G16B16A16_UINT (12): followed as halves.
+        let what = What { format: 12, ..What::default() }.at((0, 4, 32), 0);
+        let halves = |v: [u16; 4]| v.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+        let mut m = Motion::new(what, 8);
+        // 0.5 and 1.0 stand still, the third goes from 0 to 0.25 and back,
+        // the fourth is an integer index (a NaN as a half): never usable.
+        m.note(1, &halves([0x3800, 0x3c00, 0x0000, 0x7e01]));
+        m.note(2, &halves([0x3800, 0x3c00, 0x3400, 0x7e01]));
+        m.note(3, &halves([0x3800, 0x3c00, 0x0000, 0x7e01]));
+        assert_eq!(m.tracks.len(), 1);
+        assert_eq!(m.tracks[0].looks, 3);
+        assert_eq!(m.tracks[0].spread(MOTION_BY), (3, 1, Some((2, 0.0, 0.25))));
+        // As floats (R32_FLOAT, 41): one element.
+        let mut f = Motion::new(What { format: 41, ..What::default() }, 4);
+        f.note(1, &2.0f32.to_le_bytes());
+        f.note(2, &2.01f32.to_le_bytes());
+        assert_eq!(f.tracks[0].spread(MOTION_BY).1, 0);
+    }
+
+    #[test]
+    fn two_runs_a_frame_are_two_tracks_that_stand_still() {
+        // Two faces, each still, read by two runs of the program a frame,
+        // in either order: neither moves.
+        let mut m = Motion::new(What { format: 41, ..What::default() }, 4);
+        for (frame, order) in [(1, [0.0f32, 1.0]), (2, [1.0, 0.0]), (3, [0.0, 1.0])] {
+            for v in order {
+                m.note(frame, &v.to_le_bytes());
+            }
+        }
+        assert_eq!(m.tracks.len(), 2);
+        for t in &m.tracks {
+            assert_eq!(t.looks, 3);
+            assert_eq!(t.spread(MOTION_BY).1, 0);
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_formats_are_known() {
+        assert!(sixteen_bit(10) && sixteen_bit(12) && sixteen_bit(34) && sixteen_bit(54) && sixteen_bit(57));
+        assert!(!sixteen_bit(2) && !sixteen_bit(28) && !sixteen_bit(41) && !sixteen_bit(42));
     }
 
     #[test]
