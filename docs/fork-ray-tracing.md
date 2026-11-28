@@ -98,6 +98,8 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
+| `VICTORY_MEMORY_CARD_SHARE` | on the card only while the card's memory is under this share of its budget, in percent (97) |
+| `VICTORY_UP_QUEUE_KEEP_MB` | the up queue's buffers (`-Fast`) hold at most so much (256; `0` unbounded): unbounded they grew to 2.3 GB with the builder and put the card over its budget (`docs/ray-tracing-cost.md`) |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 

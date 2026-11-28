@@ -264,6 +264,35 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of them placed in the PC's memory instead (no room on the card),
+/// which every ray step through them reads over the bus. Never counted
+/// down: arenas live as long as the process.
+static BY_ADDRESS_PC_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Title memory by address: bytes of its copies on the card and in the PC's
+/// memory (for `crate::memory`'s line).
+pub(crate) fn by_address_bytes() -> [u64; 2] {
+    [BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed), BY_ADDRESS_PC_BYTES.load(Ordering::Relaxed)]
+}
+
+/// Up to what share of the card's memory budget, in percent, copies of
+/// title memory by address (the ray-tracing structures' arenas) are made in
+/// the card's memory (`VICTORY_MEMORY_CARD_SHARE`, 97; past it, in the PC's).
+/// They are never given back, and the frame takes some 40-70 ms longer once
+/// the card is over its budget (docs/ray-tracing-cost.md); the video memory
+/// policy aims under 90%, so 90 keeps that room for what comes later (the
+/// arenas past it are read over the bus: not measured yet).
+fn by_address_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_CARD_SHARE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|p| (1..=100).contains(p))
+            .unwrap_or(97)
+    })
+}
+
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
@@ -6272,7 +6301,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * by_address_share());
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
@@ -6290,7 +6319,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             buffer
         }
-        None => host.shared_buffer(len)?.0,
+        None => {
+            let buffer = host.shared_buffer(len)?.0;
+            BY_ADDRESS_PC_BYTES.fetch_add(len, Ordering::Relaxed);
+            buffer
+        }
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
