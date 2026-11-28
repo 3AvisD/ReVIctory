@@ -64,6 +64,11 @@ in that order of size:
 - **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
   normalized buffer codes were one step off.
 - **Every ray missed**: the dispatch flag that says counts are threads, not groups.
+- **Mouths stood still**: a raw buffer's size read through a table made in dynamic slots
+  was 0 (since c556472), so ped skinning took every head to have no blendshapes. Lashes,
+  brow hair and eyes are other programs' and moved, which looked like a face whose mouth
+  alone was dead. `VICTORY_TABLE_SIZES` (on); shown on a recorded cutscene frame, not yet
+  in a run.
 
 ## Measured and not worth it
 

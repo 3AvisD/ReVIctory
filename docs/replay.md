@@ -167,8 +167,11 @@ and which buffers' bytes the CPU wrote before each submission (and where in
 `deltas.bin`).
 
 What the face network makes of its controls, for example (capture-1: the
-face's 160 controls are halves 800 to 959 of #56405; 812 and 813 are its
-eyelids):
+face's 160 controls are halves 800 to 959 of #56405). Captures recorded before
+the sizes of views in tables were entered (`VICTORY_TABLE_SIZES`) show the face
+at rest whatever its controls: of it only lashes, brow hair and eyes move. Their
+skin moves with the head's skinning shader (`36e010b53acffd77`) translated
+again with `VICTORY_SIZE_FROM_TABLE=0` (`--retranslate`, then `--shaders`):
 
     victory replay <capture> --poke 56405:658:00bc*2 --loops 1 --image closed.png
 
