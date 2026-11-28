@@ -19,6 +19,7 @@
 //! | Wanted +1 / -1 | `+0x2367300(ped)` / `+0x2367cb0(ped)`. Read back: `+0x4f68b80(id)` +0x5f2c |
 //! | Repair vehicle | the heal cheat's vehicle part: `+0x1d1b1c0(vehicle)`, then `+0x3d2e580` on each part of `+0x50572a0(id)` (+0xc4 count, +0xc8 list, 0x14 each) |
 //! | Next weather | `+0x23720a0()`. Read back: `+0xab46190` / `+0xab46194` (the weather types blended from and to) |
+//! | Time of day | `+0x30139e0(hour, 0, 0)`: the clock moved on to that hour, the date a day on when the hour has passed (what scripts skipping time reach through `+0x3cde620`), then set by `+0x1ab9b20` (also what loading a save calls, `+0x2880d50`). Read back: `+0xab5cdd0` hours, +4 minutes |
 //!
 //! The player's ped is `[+0xab56e38]` (what every cheat acts on), the player's
 //! vehicle `[+0xab760c8]`; an entity's id is at +0x9c. Every function and
@@ -70,6 +71,12 @@ const REPAIR_PART: usize = 0x3d2_e580;
 const NEXT_WEATHER: usize = 0x237_20a0;
 const WEATHER_FROM: usize = 0xab4_6190;
 const WEATHER_TO: usize = 0xab4_6194;
+/// `+0x30139e0(hours, minutes, seconds)`: the clock moved on to that time
+/// (a day later when it is earlier than now), then set (`+0x1ab9b20`, its
+/// thunk `+0x3013920`). Scripts reach it through `+0x3cde620`.
+const ADVANCE_CLOCK: usize = 0x301_39e0;
+/// The clock's time of day: hours, minutes, seconds (u32 each).
+const CLOCK_TIME: usize = 0xab5_cdd0;
 
 /// Code of the game's, compared at load: what, where, the bytes (hex).
 struct Check {
@@ -78,7 +85,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 18] = [
+const CHECKS: [Check; 21] = [
     // Its first instructions, with the TLS index and the per-thread queues
     // (TLS slot 0 + 0x1400).
     Check {
@@ -141,6 +148,19 @@ const CHECKS: [Check; 18] = [
         at: NEXT_WEATHER,
         hex: "565753c5fa1005ed407d08c5fa100d294ec50331c04c8d1dc43d7d08c5f82ec80f96c031d231ff418b848310030000ffc0f735a93d7d08448b151e417d088b353c3e7d084189d18d4eff4589d0428d040131d2f7f64863c2420fb69418a40000004139d175114963d8420fb6941ba40000004139d1746041ffc031d2ffc74489c0f7f64189d039f776c331c0c5f82ec80f97c031d231ff4129c24101f24489d0f7f64189d031c04963d8420fb6941ba40000004139d1741341ffc0ffc04139f0440f44c739f076df4963d84401c131d289c8f7f64863c24489057e407d08420fb68418a4000000890503407d08420fb6841ba40000008905f83f7d085b5f5ec3",
     },
+    // All of it: the clock's time it compares (+0xab5cdd0), the day step,
+    // the set through its thunk.
+    Check {
+        what: "advance clock",
+        at: ADVANCE_CLOCK,
+        hex: "4156565755534883ec304489c689d789cb4c8d7424204c89f189da4189f84189f1e8ba7dea01488d0dc393b407e87e7eea014c89f189c5e8747eea0139e87d11488d0d9993b407ba01000000e87f96190289d989fa4189f0e8e3feffff904883c4305b5d5f5e415ec3",
+    },
+    Check { what: "set clock thunk", at: 0x301_3920, hex: "e9fb61aafe" },
+    Check {
+        what: "set clock",
+        at: 0x1ab_9b20,
+        hex: "5657534883ec50c5fc100591320a094589c14189d089ca488d742430488d0d8d320a09488d3d76320a09c5fc1106c744242000000000c5f877e8c21b4003c605",
+    },
 ];
 
 /// The checks every cheat needs (the queue and the player).
@@ -155,6 +175,7 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::WantedDown => &["lower wanted level", "wanted component", "raise wanted level"],
         Cheat::RepairVehicle => &["vehicle repair cheat", "vehicle repair", "vehicle parts", "part repair"],
         Cheat::NextWeather => &["next weather"],
+        Cheat::SetHour(_) => &["advance clock", "set clock thunk", "set clock"],
     }
 }
 
@@ -287,7 +308,7 @@ fn thread_point() {
         return;
     }
     while let Some(cheat) = feed::take_cheat_request() {
-        match allowed.iter().find(|a| a.0 == cheat).map(|a| &a.1) {
+        match allowed.iter().find(|a| a.0 == cheat.kind()).map(|a| &a.1) {
             Some(Ok(())) => queue(base, cheat),
             Some(Err(why)) => feed::cheat_outcome(cheat, Outcome::Refused, why.clone()),
             None => {}
@@ -377,7 +398,7 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
 /// game did, read back.
 fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
     let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
-    if ped == 0 && cheat != Cheat::NextWeather {
+    if ped == 0 && !matches!(cheat, Cheat::NextWeather | Cheat::SetHour(_)) {
         return Err("No player in the world yet (the game's player pointer is empty).".to_owned());
     }
     // SAFETY (each call below): the game's own function, its bytes compared
@@ -444,6 +465,17 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 _ => "Changed (the weather could not be read back).".to_owned(),
             })
         }
+        Cheat::SetHour(hour) => {
+            let clock = || Some((peek(base + CLOCK_TIME, 4)? as u32, peek(base + CLOCK_TIME + 4, 4)? as u32));
+            let before = clock();
+            type Advance = unsafe extern "system" fn(u32, u32, u32);
+            unsafe { game::<Advance>(base, ADVANCE_CLOCK)(u32::from(hour % 24), 0, 0) };
+            match (before, clock()) {
+                (Some(was), Some(now)) if now.0 == u32::from(hour % 24) => Ok(format!("Clock {:02}:{:02} -> {:02}:{:02}.", was.0, was.1, now.0, now.1)),
+                (_, Some(now)) => Err(format!("The game kept the clock at {:02}:{:02}.", now.0, now.1)),
+                _ => Ok("Set (the clock could not be read back).".to_owned()),
+            }
+        }
     }
 }
 
@@ -482,6 +514,8 @@ mod tests {
         // The weather step's last two stores.
         assert_eq!(target(NEXT_WEATHER, 0xe9, 0xed), WEATHER_FROM);
         assert_eq!(target(NEXT_WEATHER, 0xf8, 0xfc), WEATHER_TO);
+        // lea rcx, [rip+d] at +0x26 of the clock's advance: its time.
+        assert_eq!(target(ADVANCE_CLOCK, 0x29, 0x2d), CLOCK_TIME);
     }
 
     /// Memory of our own standing in for the image: reserved as large as
@@ -593,6 +627,16 @@ mod tests {
         queue(b, Cheat::NextWeather);
         let done = feed::last_cheat_outcome(Cheat::NextWeather);
         assert_eq!(done, Some((Outcome::Applied, "Weather types 3/3 -> 7/8 (blended from/to).".to_owned())));
+
+        // The clock: a "move on" that writes the hour it is given (rcx) and
+        // zero minutes; the hour goes through the closure's capture.
+        let mut advance = vec![0x48, 0xb8];
+        advance.extend(((b + CLOCK_TIME) as u64).to_le_bytes());
+        advance.extend([0x89, 0x08, 0xc7, 0x40, 0x04, 0, 0, 0, 0, 0xc3]);
+        fake.write(ADVANCE_CLOCK, &advance);
+        fake.write(CLOCK_TIME, &[14, 0, 0, 0, 37, 0, 0, 0]);
+        queue(b, Cheat::SetHour(21));
+        assert_eq!(feed::last_cheat_outcome(Cheat::SetHour(0)), Some((Outcome::Applied, "Clock 14:37 -> 21:00.".to_owned())));
 
         // No player yet: the others say so and call nothing.
         fake.write(PLAYER_PED, &[0; 8]);
