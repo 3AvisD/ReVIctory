@@ -455,16 +455,36 @@ enum Stand {
     Volume = 3,
 }
 
-/// The stand-ins made so far, for [`HostHeap::neutral_census`].
-static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+/// The stand-ins made so far, for [`HostHeap::neutral_census`]: the four
+/// shapes with alpha 0.5, then with alpha 1 ([`standin_opaque`]).
+static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 8] = [const { std::sync::OnceLock::new() }; 8];
+
+/// Whether the gray stand-in is opaque, alpha 1 (`VICTORY_STANDIN_OPAQUE`,
+/// on; `0`: alpha 0.5, as before; A/B-able).
+///
+/// Leaves, grass and fences are cut out by their textures' alpha: a slot of
+/// theirs that shows the stand-in for a frame while its texture is replaced
+/// (play-20261128-020321: 190,053 stand-ins given to slots that had shown a
+/// texture, gray road patches seen, a class of trees gone for one frame) can
+/// leave every tree that reads it out of that frame where their test asks
+/// for more than one half. Opaque, they are gray for that frame instead.
+fn standin_opaque() -> bool {
+    crate::toggled!("VICTORY_STANDIN_OPAQUE")
+}
 
 /// A 1x1 gray texture of shape `stand`, in the place of one that is not there
 /// yet; made at its first use.
 fn neutral_of(stand: Stand) -> Option<&'static ID3D12Resource> {
-    NEUTRALS[stand as usize].get_or_init(|| make_neutral(stand)).as_ref()
+    let opaque = standin_opaque();
+    NEUTRALS[stand as usize + 4 * usize::from(opaque)].get_or_init(|| make_neutral(stand, opaque)).as_ref()
 }
 
-fn make_neutral(stand: Stand) -> Option<ID3D12Resource> {
+/// The texel of the stand-in: gray, with alpha 1 if `opaque`, else 0.5.
+const fn standin_texel(opaque: bool) -> [u8; 4] {
+    [0x80, 0x80, 0x80, if opaque { 0xff } else { 0x80 }]
+}
+
+fn make_neutral(stand: Stand, opaque: bool) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
@@ -477,7 +497,9 @@ fn make_neutral(stand: Stand) -> Option<ID3D12Resource> {
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        for texel in 0..64 {
+            std::ptr::copy_nonoverlapping(standin_texel(opaque).as_ptr(), data.add(4 * texel), 4);
+        }
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -900,7 +922,9 @@ pub(crate) fn neutral_line() -> String {
          {} stopped showing another texture and showed the stand-in while the card had no room (VICTORY_FULL_STANDIN={}); \
          {} askings of room answered yes only by the holes of sparse blocks (VICTORY_ROOM_HOLES={}); {} slots made on \
          a full card from a host copy there already (VICTORY_FULL_KNOWN_COPY={}) (textures made small on a full \
-         card: the residency line, VICTORY_FULL_SMALL_KB={})",
+         card: the residency line, VICTORY_FULL_SMALL_KB={}); slots that went on showing the same texture until its \
+         new copy came (VICTORY_KEEP_MOVED={}): {} moved and kept, {} refused (other bytes, or not readable), \
+         {} given the stand-in as their old copy changed; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}",
         u8::from(neutral_kinds()),
         u8::from(keep_shown_full()),
         UNKEPT_FULL.load(Relaxed),
@@ -910,6 +934,11 @@ pub(crate) fn neutral_line() -> String {
         crate::draw::HEAP_TEXTURES_FULL_KNOWN.load(Relaxed),
         u8::from(crate::draw::full_known_copy()),
         crate::draw::full_small_kb(),
+        u8::from(keep_moved()),
+        SAFE_COUNTS[0].load(Relaxed),
+        SAFE_COUNTS[1].load(Relaxed),
+        SAFE_COUNTS[2].load(Relaxed),
+        u8::from(standin_opaque()),
     )
 }
 
@@ -927,6 +956,99 @@ fn keeps_shown(kin: Kin) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a slot that shows a texture and is written with a view of the
+/// same texture elsewhere goes on showing it until the new one is made,
+/// room or not (`VICTORY_KEEP_MOVED`, on; `0`: [`keeps_shown`] alone, as
+/// before; A/B-able): the same texture when the two views describe it alike
+/// ([`Kin::Moved`]) and sampled bytes of the two places are the same
+/// ([`same_content`]). (One of another size, [`Kin::Sized`], is kept by
+/// [`keeps_shown`] as before: its bytes cannot be laid side by side.)
+///
+/// Without room such slots showed the gray stand-in until the new copy was
+/// made, for up to seconds (play-20261128-020321: the stand-in given 190,053
+/// times to slots that had shown a texture; roads flickered gray). Of the
+/// slots that kept a texture of the same description, 15,850 got the new
+/// one's very bytes and 53 another's (the same run's census): another's
+/// bytes is what `VICTORY_KEEP_SHOWN_FULL` showed for seconds, roads with
+/// other roads' surfaces, and what the byte test here refuses.
+///
+/// While the slot keeps its old copy, the copy itself must not change under
+/// it: the title may place another texture of the same description at the
+/// old address, and a slot showing that one fills the same host copy with
+/// it. So each slot so kept is watched ([`SafeKeep`]): once its copy holds
+/// other bytes than when it was kept, or the card has no copy of it any
+/// more, it shows the stand-in until the new one is made.
+fn keep_moved() -> bool {
+    crate::toggled!("VICTORY_KEEP_MOVED")
+}
+
+/// A slot that goes on showing its old texture by [`keep_moved`] (kept by
+/// heap and slot in [`SAFE_KEPT`]): the record it is made from (the old
+/// view's) and the one the title wrote, the title's slot, and the old texture's host copy with what
+/// its last upload put in it when it was kept (`None`: the slot shows an
+/// older copy than the texture's, which nothing fills any more).
+struct SafeKeep {
+    shown: u64,
+    new: u64,
+    handle: u64,
+    copy: Option<(std::sync::Arc<crate::resource::Holds>, Option<(u32, crate::texture::Digest)>)>,
+}
+
+impl SafeKeep {
+    /// Whether the copy it shows still holds what it held when kept.
+    fn intact(&self) -> bool {
+        self.copy.as_ref().is_none_or(|(holds, held)| *holds.lock().unwrap_or_else(|e| e.into_inner()) == *held)
+    }
+}
+
+/// The slots kept by [`keep_moved`], by heap and slot.
+static SAFE_KEPT: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), SafeKeep>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// Since the start: slots kept by [`keep_moved`], refused (other bytes, or
+/// not readable), and those that stopped keeping because their copy changed.
+static SAFE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The bytes compared of two places ([`same_content`]): so many pieces of
+/// so many bytes, spread over the texture, its last bytes (the small levels)
+/// among them.
+const SAME_PIECES: u64 = 16;
+const SAME_PIECE: u64 = 4096;
+
+/// Whether `bytes` of title memory at `a` and at `b` hold the same texture,
+/// by [`SAME_PIECES`] pieces read through `read` (title memory may be away):
+/// `None` if a piece cannot be read, or every piece read is zeros (memory
+/// nothing was put in yet says nothing).
+fn same_content(read: impl Fn(u64, &mut [u8]) -> bool, a: u64, b: u64, bytes: u64) -> Option<bool> {
+    if bytes == 0 {
+        return None;
+    }
+    let spots: Vec<(u64, u64)> = if bytes <= SAME_PIECE * SAME_PIECES {
+        vec![(0, bytes)]
+    } else {
+        (0..SAME_PIECES).map(|i| (((bytes - SAME_PIECE) * i / (SAME_PIECES - 1)) & !3, SAME_PIECE)).collect()
+    };
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    let mut any = false;
+    for (at, len) in spots {
+        x.resize(len as usize, 0);
+        y.resize(len as usize, 0);
+        if !read(a + at, &mut x) || !read(b + at, &mut y) {
+            return None;
+        }
+        if x != y {
+            return Some(false);
+        }
+        any |= x.iter().any(|&v| v != 0);
+    }
+    any.then_some(true)
+}
+
+/// The address of a view of memory the title placed a texture in.
+fn placed_address(desc: &[u32; 16]) -> u64 {
+    u64::from(desc[10]) | u64::from(desc[11]) << 32
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -3014,6 +3136,12 @@ impl HostHeap {
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
+            // A slot that keeps a texture moved away ([`keep_moved`]) stays
+            // on the copy it keeps: a new copy of the old place is made from
+            // what lies there now, which may be another texture.
+            if self.kept_moved(slot, key) {
+                continue;
+            }
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
@@ -3047,6 +3175,11 @@ impl HostHeap {
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
         };
+        // Kept as the same texture moved elsewhere ([`keep_moved`]): the old
+        // place goes away as a rule, and the copy holds the texture still.
+        if self.kept_moved(index, key) {
+            return false;
+        }
         let now = crate::host::now_ms();
         {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
@@ -3114,6 +3247,11 @@ impl HostHeap {
         if self.sampler || !full_standin() {
             return false;
         }
+        // Kept as the same texture ([`keep_moved`]): its own bytes, sharper
+        // once there is room.
+        if self.safely_kept(index, record_key(handle)) {
+            return false;
+        }
         let key = record_key(handle);
         let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
             return false;
@@ -3143,6 +3281,141 @@ impl HostHeap {
             stale
         };
         UNKEPT_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.unmake_stale(index, stale);
+        true
+    }
+
+    /// Whether slot `index`, written with the view of record `new` and
+    /// showing that of `shown` (`old`), goes on showing it as the same
+    /// texture ([`keep_moved`]); if so it is watched from now on. Asked
+    /// again by each draw that reads the slot while it waits: answered from
+    /// the watch then, without reading memory again.
+    fn keep_safely(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let own = std::ptr::from_ref(self) as usize;
+        {
+            let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(k) = kept.get(&(own, index)).filter(|k| k.shown == shown && k.new == new) {
+                return k.intact();
+            }
+        }
+        let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, view) else {
+            return false;
+        };
+        let (a, b) = (placed_address(from), placed_address(to));
+        let read = |at: u64, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
+        let same = crate::resource::placed_bytes(resource).and_then(|bytes| same_content(read, a, b, bytes)) == Some(true);
+        if !same {
+            SAFE_COUNTS[1].fetch_add(1, Relaxed);
+            return false;
+        }
+        // The copy the slot shows: watched if it is the texture's copy now
+        // (the one a slot showing the old address fills).
+        let shows = self.kept.get(index as usize).map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+        let copy = crate::resource::texture_at(a, resource)
+            .and_then(crate::resource::made_copy)
+            .filter(|c| windows::core::Interface::as_raw(&c.texture) == shows)
+            .map(|c| {
+                let held = *c.holds.lock().unwrap_or_else(|e| e.into_inner());
+                (c.holds.clone(), held)
+            });
+        if shows.is_null() {
+            return false;
+        }
+        SAFE_COUNTS[0].fetch_add(1, Relaxed);
+        let entry = SafeKeep { shown, new, handle, copy };
+        SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
+        true
+    }
+
+    /// Whether slot `index`, made from the record `shown`, keeps it by
+    /// [`keep_moved`] with its copy as it was.
+    fn kept_moved(&self, index: u32, shown: u64) -> bool {
+        if !keep_moved() {
+            return false;
+        }
+        let own = std::ptr::from_ref(self) as usize;
+        let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(&(own, index)).is_some_and(|k| k.shown == shown && k.intact())
+    }
+
+    /// Whether slot `index` goes on showing its old texture by
+    /// [`keep_moved`] for the record `new`, with that copy as it was.
+    fn safely_kept(&self, index: u32, new: u64) -> bool {
+        if !keep_moved() {
+            return false;
+        }
+        let own = std::ptr::from_ref(self) as usize;
+        let Some(shown) = self.made.get(index) else {
+            return false;
+        };
+        let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(&(own, index)).is_some_and(|k| k.shown == shown && k.new == new && k.intact())
+    }
+
+    /// The slots of this heap kept by [`keep_moved`]: those that show
+    /// something else by now are forgotten, and those whose copy holds other
+    /// bytes than when they were kept show the stand-in until their new one
+    /// is made. At every texture pass.
+    fn check_kept(&self) {
+        let own = std::ptr::from_ref(self) as usize;
+        let on = keep_moved();
+        // Those that show something else by now go; those whose copy changed
+        // go too, and are given the stand-in below (the slots' locks are not
+        // taken under the watch's).
+        let changed: Vec<(u32, u64, u64)> = {
+            let mut kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = Vec::new();
+            kept.retain(|&(heap, index), k| {
+                if heap != own {
+                    return true;
+                }
+                if self.made.get(index) != Some(k.shown) {
+                    return false;
+                }
+                if k.intact() && on {
+                    return true;
+                }
+                changed.push((index, k.handle, k.shown));
+                false
+            });
+            changed
+        };
+        for (index, handle, shown) in changed {
+            if self.standin_until_made(index, handle, shown) {
+                SAFE_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Slot `index`, made from the record `shown`, shows the stand-in for the
+    /// title's record at `handle` until that is made. False if the slot shows
+    /// something else by now, or the record is not a texture's.
+    fn standin_until_made(&self, index: u32, handle: u64, shown: u64) -> bool {
+        let key = record_key(handle);
+        let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
+            return false;
+        };
+        if !is_texture_view(&view) {
+            return false;
+        }
+        let stale = {
+            let _made = self.made.lock(index);
+            if self.made.get(index) != Some(shown) || shown == key {
+                return false;
+            }
+            let stale = self.note_buffer(index, Some(&view), true);
+            #[cfg(feature = "diagnostics")]
+            note_before(index, shown, "neutral, kept copy changed");
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            let kept = neutral_for(&view, self.at(index));
+            self.put(index);
+            self.clear_twin(index);
+            self.neutral_given(index, kept.is_some(), true);
+            self.keep(index, kept);
+            stale
+        };
         self.unmake_stale(index, stale);
         true
     }
@@ -3252,6 +3525,7 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        self.check_kept();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4337,7 +4611,12 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = keeps_shown(kin);
+                    // The same texture moved: kept, room or not, while its
+                    // copy stays as it is ([`keep_moved`]).
+                    let kept = match kin {
+                        Kin::Moved if keep_moved() => self.keep_safely(index, (shown, &old), (key, &view), handle),
+                        _ => keeps_shown(kin),
+                    };
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -4365,7 +4644,14 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| keeps_shown(kin(&old, &view)));
+                let kept = old.is_some_and(|old| {
+                    let kin = kin(&old, &view);
+                    keeps_shown(kin)
+                        || kin == Kin::Moved
+                            && keep_moved()
+                            && is_texture_view(&old)
+                            && self.keep_safely(index, (shown, &old), (key, &view), handle)
+                });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -6714,6 +7000,79 @@ mod tests {
         let View::Placed(_, resource, desc) = low.clone() else { unreachable!() };
         assert!(!same_placed_texture(&low, &View::Placed(true, resource, desc)));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    /// A texture moved elsewhere is told from another of the same
+    /// description by bytes of both places: the same texture, another one,
+    /// memory that cannot be read or holds nothing yet (not known).
+    #[test]
+    fn a_moved_texture_is_told_by_its_bytes() {
+        let bytes = 300_000u64;
+        let texture: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8 + 1).collect();
+        // Three places: the texture, the texture again, and the texture with
+        // its last (smallest) level changed.
+        let mut memory = texture.clone();
+        memory.extend(&texture);
+        memory.extend(&texture);
+        let last = memory.len() - 3;
+        memory[last] ^= 0xff;
+        let read = |memory: &[u8]| {
+            let memory = memory.to_vec();
+            move |at: u64, into: &mut [u8]| {
+                let at = at as usize;
+                match memory.get(at..at + into.len()) {
+                    Some(from) => {
+                        into.copy_from_slice(from);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        };
+        assert_eq!(same_content(read(&memory), 0, bytes, bytes), Some(true));
+        assert_eq!(same_content(read(&memory), 0, 2 * bytes, bytes), Some(false), "the small levels differ");
+        assert_eq!(same_content(read(&memory), 0, 3 * bytes, bytes), None, "past what can be read");
+        let zeros = vec![0u8; 2 * bytes as usize];
+        assert_eq!(same_content(read(&zeros), 0, bytes, bytes), None, "nothing put there yet");
+        // A small texture is compared whole.
+        let mut small = vec![9u8; 2048];
+        assert_eq!(same_content(read(&small), 0, 1024, 1024), Some(true));
+        small[1500] = 8;
+        assert_eq!(same_content(read(&small), 0, 1024, 1024), Some(false));
+        // Moved: the same description at another address.
+        let resource = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let view = |address: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[10], desc[11]) = (98, 4, address, 0xb);
+            View::Placed(false, resource, desc)
+        };
+        assert_eq!(kin(&view(0x1000_0000), &view(0x2000_0000)), Kin::Moved);
+        let View::Placed(_, _, desc) = view(0x2000_0000) else { unreachable!() };
+        assert_eq!(placed_address(&desc), 0xb_2000_0000);
+    }
+
+    /// A kept slot's copy is watched: intact while its last upload holds the
+    /// same bytes, not once another upload put others in it; one that shows
+    /// an older copy than its texture's is not watched.
+    #[test]
+    fn a_kept_copy_is_intact_until_it_is_filled_again() {
+        let holds: std::sync::Arc<crate::resource::Holds> =
+            std::sync::Arc::new(std::sync::Mutex::new(Some((0, crate::texture::Digest(7)))));
+        let held = *holds.lock().unwrap();
+        let kept = SafeKeep { shown: 1, new: 2, handle: 0, copy: Some((holds.clone(), held)) };
+        assert!(kept.intact());
+        *holds.lock().unwrap() = Some((0, crate::texture::Digest(8)));
+        assert!(!kept.intact(), "another texture's bytes went into the copy");
+        *holds.lock().unwrap() = None;
+        assert!(!kept.intact());
+        assert!(SafeKeep { shown: 1, new: 2, handle: 0, copy: None }.intact());
+    }
+
+    /// The stand-in is gray; opaque by default, half transparent as before.
+    #[test]
+    fn the_stand_in_is_gray_and_opaque_or_half() {
+        assert_eq!(standin_texel(true), [0x80, 0x80, 0x80, 0xff]);
+        assert_eq!(standin_texel(false), [0x80; 4]);
     }
 
     #[test]
