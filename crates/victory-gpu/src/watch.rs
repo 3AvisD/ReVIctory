@@ -3361,9 +3361,11 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 /// or the kernel writes it: what the title wrote there meanwhile faulted on
 /// nothing, and only the first write stamped the table's page. As [`guard`]
 /// tells a block it makes read-only as written, so is the table's page whose
-/// view is made read-only again. With view guarding off
-/// (`VICTORY_VIEW_GUARD=0`), nothing.
-pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
+/// view is made read-only again. Each with whether a view of it was open
+/// until now (`false`: one only cannot be guarded now, while it rests or
+/// the kernel writes it). With view guarding off (`VICTORY_VIEW_GUARD=0`),
+/// nothing.
+pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool)> {
     if !view_guard() || end <= start {
         return Vec::new();
     }
@@ -3380,16 +3382,18 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
     let mut written = Vec::new();
     let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
         for (page, others) in &pairs {
-            let mut kept = true;
+            let (mut covered, mut opened) = (true, false);
             for &other in others {
                 let block = other / BLOCK;
                 // Read-only since before (or a page of the table itself,
                 // which faults): nothing came through it unseen.
                 let guarded = g.protected.contains(block) || crate::soft::any(block * BLOCK, (block + 1) * BLOCK);
-                kept &= protect_alias(g, block, claims.as_deref_mut()) && guarded;
+                let now = protect_alias(g, block, claims.as_deref_mut());
+                covered &= now;
+                opened |= now && !guarded;
             }
-            if !kept {
-                written.push(*page);
+            if !covered || opened {
+                written.push((*page, opened));
             }
         }
     };
