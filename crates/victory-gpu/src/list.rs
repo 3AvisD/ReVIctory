@@ -21,6 +21,7 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 pub(crate) mod thin;
 pub(crate) mod groups;
+pub(crate) mod syncs;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1645,33 +1646,47 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
 /// nothing between dispatches by itself: what shaders wrote is waited for
 /// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
+/// no other wait between its stages). What each sync waits for is read from
+/// its flags ([`syncs`]): cache operations alone wait for nothing.
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        // The shapes of the title's calls, each once.
+        static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = (flags, control, address == 0);
+        if seen.len() < 64 && !seen.contains(&shape) {
+            seen.push(shape);
+            tracing::info!(
+                flags = format_args!("{flags:#x}"),
+                control = format_args!("{control:#x}"),
+                address = format_args!("{address:#x}"),
+                size = format_args!("{size:#x}"),
+                "a pipeline sync"
+            );
+        }
+    }
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
+        let plan = syncs::plan(flags, syncs::cache_only());
+        syncs::count(plan);
+        if plan == syncs::Plan::Nothing {
+            return;
+        }
+        if !syncs::batch_pfp() || syncs::holds_parser(flags, control) {
+            with_state(this, |_, state| state.synced());
+        } else {
+            with_state(this, |_, state| state.waited_without_parser());
+        }
+        if plan == syncs::Plan::Arguments {
+            return;
+        }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
-                }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-            }
+            crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2281,7 +2296,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
+        // SAFETY: the title's groups for this call, or ones carried
+        // (`thin::rebuild`), or null.
+        if !syncs::batch_pfp() || syncs::groups_hold_parser(unsafe { groups::items(count, groups.cast()) }.as_deref()) {
+            with_state(this, |_, state| state.synced());
+        } else {
+            with_state(this, |_, state| state.waited_without_parser());
+        }
         if groups::on() && precise(list, count, groups.cast()) {
             return;
         }
