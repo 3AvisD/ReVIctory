@@ -406,6 +406,15 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Precomputed hot-path flags derived once from `stages` at pipeline creation.
+    pub(crate) any_stores: bool,
+    pub(crate) is_bake: bool,
+    pub(crate) has_probe: bool,
+    pub(crate) needs_view_heap: bool,
+    pub(crate) is_ui_composite: bool,
+    pub(crate) mesh_split: u32,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) any_watched: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -617,6 +626,27 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let any_stores = bound.iter().any(|s| s.translated().stores);
+        let is_bake = bound
+            .iter()
+            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let has_probe = bound.iter().any(|s| s.shader.probe.is_some());
+        let needs_view_heap = bound
+            .iter()
+            .any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty());
+        let is_ui_composite = bound
+            .iter()
+            .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Vertex))
+            && bound
+                .iter()
+                .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Pixel));
+        let mesh_split = bound
+            .iter()
+            .flat_map(|s| s.translated().host.user_data.iter())
+            .find(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_MESH_SPLIT))
+            .map_or(1, |u| u.dword.max(1));
+        #[cfg(feature = "diagnostics")]
+        let any_watched = bound.iter().any(|s| s.shader.watched);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -668,6 +698,14 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                any_stores,
+                is_bake,
+                has_probe,
+                needs_view_heap,
+                is_ui_composite,
+                mesh_split,
+                #[cfg(feature = "diagnostics")]
+                any_watched,
                 state: String::new(),
             });
         }
@@ -721,6 +759,14 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                any_stores,
+                is_bake,
+                has_probe,
+                needs_view_heap,
+                is_ui_composite,
+                mesh_split,
+                #[cfg(feature = "diagnostics")]
+                any_watched,
                 state: String::new(),
             });
         }
@@ -863,6 +909,14 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            any_stores,
+            is_bake,
+            has_probe,
+            needs_view_heap,
+            is_ui_composite,
+            mesh_split,
+            #[cfg(feature = "diagnostics")]
+            any_watched,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

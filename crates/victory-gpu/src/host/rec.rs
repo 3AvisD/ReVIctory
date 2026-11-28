@@ -79,13 +79,19 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list1: Option<ID3D12GraphicsCommandList1>,
+    list6: Option<ID3D12GraphicsCommandList6>,
+    list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
+        let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
+        let list7 = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
+        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -107,40 +113,94 @@ impl Rec {
         }
         let more = more();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = barriers.iter().collect();
-        if more {
-            // Folded into what is held, each in turn: what is left is added.
-            let before = rest.len();
-            rest.retain(|b| !fold(&mut held.0, b));
-            STATS[2].fetch_add((before - rest.len()) as u64, Relaxed);
-        }
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        if rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
-            if !held.0.is_empty() {
-                // SAFETY: as in `flush`.
-                unsafe { self.list.ResourceBarrier(&held.0) };
-                STATS[1].fetch_add(1, Relaxed);
+        if barriers.len() <= 64 {
+            let mut keep = 0u64;
+            let mut folded = 0u64;
+            for (i, b) in barriers.iter().enumerate() {
+                if more && fold(&mut held.0, b) {
+                    folded += 1;
+                } else {
+                    keep |= 1u64 << i;
+                }
             }
-            held.0.clear();
+            if folded > 0 {
+                STATS[2].fetch_add(folded, Relaxed);
+            }
+            if keep != 0 {
+                let conflict = !held.0.is_empty()
+                    && barriers.iter().enumerate().any(|(i, b)| {
+                        keep & (1u64 << i) != 0
+                            && named(b).is_some_and(|r| held.0.iter().filter_map(named).any(|h| h == r))
+                    });
+                if conflict {
+                    // SAFETY: as in `flush`.
+                    unsafe { self.list.ResourceBarrier(&held.0) };
+                    STATS[1].fetch_add(1, Relaxed);
+                    held.0.clear();
+                }
+                for (i, b) in barriers.iter().enumerate() {
+                    if keep & (1u64 << i) != 0 {
+                        // SAFETY: a plain copy of the descriptions; nothing is released
+                        // through them (their pointers are borrowed, `ManuallyDrop`).
+                        held.0.push(unsafe { std::ptr::read(b) });
+                    }
+                }
+            }
+        } else {
+            let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = barriers.iter().collect();
+            if more {
+                // Folded into what is held, each in turn: what is left is added.
+                let before = rest.len();
+                rest.retain(|b| !fold(&mut held.0, b));
+                STATS[2].fetch_add((before - rest.len()) as u64, Relaxed);
+            }
+            // A resource whose state changes again: what is held goes first, so
+            // that no call holds two changes of one resource.
+            if rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
+                if !held.0.is_empty() {
+                    // SAFETY: as in `flush`.
+                    unsafe { self.list.ResourceBarrier(&held.0) };
+                    STATS[1].fetch_add(1, Relaxed);
+                }
+                held.0.clear();
+            }
+            // SAFETY: a plain copy of the descriptions; nothing is released
+            // through them (their pointers are borrowed, `ManuallyDrop`).
+            held.0.extend(rest.iter().map(|b| unsafe { std::ptr::read(*b) }));
         }
-        // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(rest.iter().map(|b| unsafe { std::ptr::read(*b) }));
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(true, Relaxed);
+        self.any.store(!held.0.is_empty(), Relaxed);
     }
 
     /// The list for state that no barrier has to go before: the root
-    /// signature, the pipeline, view heaps, root constants and root views
-    /// (none of them reads or writes a resource until a draw or dispatch,
-    /// which goes through `Deref`). With [`more`] what is held stays held;
-    /// else as `Deref`.
+    /// signature, the pipeline, view heaps, root constants, root views,
+    /// vertex/index buffers, targets, topology, viewports, scissors, blend
+    /// factor, stencil reference and depth bounds (none of them reads or
+    /// writes a resource until a draw, clear or dispatch, which goes through
+    /// `Deref`). With [`more`] what is held stays held; else as `Deref`.
     pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
         if more() {
             return &self.list;
         }
         self
+    }
+
+    /// Cached `ID3D12GraphicsCommandList1`, leaving held barriers held when
+    /// [`more`] is on (for `OMSetDepthBounds`).
+    pub(crate) fn list1_quiet(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        if !more() && self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list1.as_ref()
+    }
+
+    /// Cached `ID3D12GraphicsCommandList6`, with held barriers recorded first
+    /// (for `DispatchMesh`).
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list6.as_ref()
     }
 
     /// Records one enhanced global barrier, after what is held; `false` if
@@ -149,8 +209,10 @@ impl Rec {
     /// # Safety
     /// An open list.
     pub(crate) unsafe fn global(&self, barrier: &D3D12_GLOBAL_BARRIER) -> bool {
-        let list: &ID3D12GraphicsCommandList = self;
-        let Ok(list) = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(list) else {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        let Some(list) = self.list7.as_ref() else {
             return false;
         };
         let group = D3D12_BARRIER_GROUP {
@@ -234,8 +296,16 @@ fn fold(held: &mut Vec<D3D12_RESOURCE_BARRIER>, b: &D3D12_RESOURCE_BARRIER) -> b
     let Some(resource) = named(b) else {
         return false;
     };
-    let mut of: Vec<usize> = held.iter().enumerate().filter(|(_, h)| named(h) == Some(resource)).map(|(i, _)| i).collect();
-    let Some(i) = of.pop().filter(|_| of.is_empty()) else {
+    let mut found = None;
+    for (i, h) in held.iter().enumerate() {
+        if named(h) == Some(resource) {
+            if found.is_some() {
+                return false;
+            }
+            found = Some(i);
+        }
+    }
+    let Some(i) = found else {
         return false;
     };
     let h = &held[i];

@@ -4459,11 +4459,25 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
+        // Ranges wholly covered by an in-flight shader write are skipped by
+        // `update_in` without reading or copying anything; partial overlaps
+        // still ask gap by gap.
+        {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut overlapping = false;
+            for &(a, e) in pending.iter() {
+                if a <= from && e >= to {
+                    return true;
+                }
+                if a < to && e > from {
+                    overlapping = true;
+                }
+            }
+            if overlapping {
+                return false;
+            }
         }
-        // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
         // Taken whole and nothing noted since in its part of the address
