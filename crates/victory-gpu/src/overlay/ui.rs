@@ -137,6 +137,9 @@ pub(crate) struct Generation {
     pub(crate) measured: bool,
     /// The share of real frames a frame was generated before.
     pub(crate) share: f64,
+    /// The share of generated frames given the HUD-less picture (the
+    /// title's UI kept out of interpolation).
+    pub(crate) hudless: f64,
 }
 
 /// What the overlay shows, taken a few times a second.
@@ -613,6 +616,14 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
                 format!("{presented} presented a second · {:.0} the game's · generated before {:.0}% of them", g.real_fps, g.share * 100.0),
                 TEXT,
             );
+            if g.share > 0.0 {
+                kv(
+                    ui,
+                    "Game's UI kept out",
+                    format!("{:.0}% of generated frames (HUD-less picture, VICTORY_FRAMEGEN_HUDLESS)", g.hudless * 100.0),
+                    if g.hudless < 0.5 { AMBER } else { TEXT },
+                );
+            }
         }
         if s.dropped > 0 {
             kv(ui, "Draws skipped", format!("{} a frame", s.dropped), AMBER);
@@ -1398,7 +1409,7 @@ pub(crate) mod tests {
         }
         // The HUD with frame generation's rates.
         let mut stats = stats;
-        stats.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0 });
+        stats.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0, hudless: 1.0 });
         let out = ctx.run(egui::RawInput::default(), |ctx| hud(ctx, &stats));
         assert!(!out.shapes.is_empty());
     }
@@ -1409,12 +1420,12 @@ pub(crate) mod tests {
     fn the_fps_shown_follows_frame_generation() {
         let mut s = sample_stats();
         assert_eq!(shown_rate(&s), (s.fps, None));
-        s.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0 });
+        s.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0, hudless: 1.0 });
         assert_eq!(shown_rate(&s), (118.0, Some("real 60".to_owned())));
-        s.generation = Some(Generation { presented_fps: 90.0, real_fps: 60.0, measured: false, share: 0.5 });
+        s.generation = Some(Generation { presented_fps: 90.0, real_fps: 60.0, measured: false, share: 0.5, hudless: 0.0 });
         assert_eq!(shown_rate(&s), (90.0, Some("real 60 · est.".to_owned())));
         // Its swap chain, generation switched off.
-        s.generation = Some(Generation { presented_fps: 60.0, real_fps: 60.0, measured: true, share: 0.0 });
+        s.generation = Some(Generation { presented_fps: 60.0, real_fps: 60.0, measured: true, share: 0.0, hudless: 0.0 });
         assert_eq!(shown_rate(&s), (s.fps, None));
     }
 

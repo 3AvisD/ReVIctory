@@ -11002,12 +11002,16 @@ impl Host {
             let panel_slot = slot.map_or(0, |i| i + 1);
             let buffer_size = (buffer_width, buffer_height);
             // FSR frame generation: this present's configuration (the
-            // picture's rectangle in the buffer, borderless or not), and
+            // picture's rectangle in the buffer, borderless or not, and the
+            // title's picture without its UI where it was taken), and
             // whether a frame is generated before it.
             let generated = p.framegen.as_mut().is_some_and(|fg| {
-                let (x, y) = boxed.map_or((0, 0), |(_, at)| at);
+                crate::framegen::presented_picture((width, height), desc.Format);
+                let at = boxed.map(|(_, at)| at);
+                let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
-                fg.before_present(frame, (x, y, w, h), || settle_now(WHY_SYNC))
+                let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format);
+                fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
             match p.framegen.as_mut() {
                 // Generating: the overlay in a texture of its own that FFX

@@ -157,11 +157,16 @@ or `1` at launch takes precedence).
   the camera's position and axes, which the title's upscaling does not pass.
 - Frames are generated only for presents whose frame went through the
   upscaler; the title's menus and loading screens are shown as they are.
-- The title's HUD is drawn into its picture after upscaling, and no picture
-  without it exists, so it is interpolated with the scene: text and markers
-  over moving backgrounds can smear or wobble on generated frames. Our
-  overlay (HUD, menu) is laid over every presented frame by FFX, not
-  interpolated.
+- The title draws its HUD into a target of its own and lays it over the
+  finished picture with one draw (`sga_dr_vs_pos_color_tex` +
+  `default_ps_tex`, capture-1 `337:14`). Right before that draw the picture
+  is copied on the title's list and given to FFX as the HUD-less picture,
+  which keeps the UI's pixels out of interpolation
+  (`VICTORY_FRAMEGEN_HUDLESS`, on; `0`: without it, the HUD smears over
+  moving backgrounds as before). A frame without that draw goes without it;
+  the log says when the first copy is taken and first given, and the Stats
+  tab the share of generated frames that had it. Our overlay (HUD, menu) is
+  laid over every presented frame by FFX, not interpolated.
 - Pacing is FFX's swap chain's own, on its own thread. The title's frame
   clock (`VICTORY_FRAME_INTERVAL_MS`, the menu's frame rate cap) paces the
   title's frames; presented frames are about twice that. For an even
