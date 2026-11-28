@@ -94,14 +94,24 @@ pub(crate) struct Replay {
     merge_clamp_barriers: bool,
     /// The reflections' stand-in (VICTORY_REFLECT_STANDIN) after each
     /// CS_TemporalResolve2_Opaque: <share>[,<most>[,<least>[,<outdoors>]]] (most
-    /// 2, least 0; outdoors 1: views with sky keep the title's, 0: not), with the stand-in's cells and points of
-    /// a capture recorded with VICTORY_AMBIENT=<share>
+    /// 2, least 0; outdoors 1: views with sky or the title's own light out of
+    /// doors keep the title's, 0: only by the title's own light, as when looking
+    /// down, -1: none), with the stand-in's cells and points of a capture
+    /// recorded with VICTORY_AMBIENT=<share> (the title's own light needs
+    /// --ambient)
     #[arg(long, value_name = "SHARE[,MOST[,LEAST[,OUTDOORS]]]")]
     reflect: Option<String>,
     /// The indirect light's stand-in of the capture reads the depth this many
     /// dwords into the title's table of root parameter 0 (688: the depth plane)
     #[arg(long, value_name = "DWORDS")]
     ambient_depth: Option<u32>,
+    /// This build's stand-in for the diffuse light in place of the one the
+    /// capture has: `recorded` (its share as recorded) or the estimate's
+    /// share (small: a view whose estimate fell, as when looking down at the
+    /// road; 0: the title's own light); `,old`: the capture's own passes with
+    /// that share. The report gives the title's own light it found
+    #[arg(long, value_name = "SHARE|recorded[,old]")]
+    ambient: Option<String>,
 
     /// Let copies of what the CPU wrote also overwrite what the card wrote in
     /// the replay (as the recorded commands say).
@@ -281,14 +291,35 @@ fn range(text: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// `--reflect`: the share, the most (2), the least (0) and whether views with
-/// sky keep the title's (1).
+/// `--reflect`: the share, the most (2), the least (0) and what says the view
+/// is out of doors (1: sky in it or the title's own light; 0: only the
+/// latter, as when looking down; -1: nothing).
 fn reflect_set(text: &str) -> Result<[f32; 4]> {
     let mut set = [1.0, 2.0, 0.0, 1.0];
-    for (to, part) in set.iter_mut().zip(text.split(',')) {
-        *to = part.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).with_context(|| format!("--reflect {text}"))?;
+    for (i, (to, part)) in set.iter_mut().zip(text.split(',')).enumerate() {
+        *to = part
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (*v >= 0.0 || i == 3))
+            .with_context(|| format!("--reflect {text}"))?;
     }
     Ok(set)
+}
+
+/// `--ambient`: `recorded` (the share as recorded) or the estimate's share,
+/// and `,old` for the capture's own passes.
+fn ambient_set(text: &str) -> Result<(Option<f32>, bool)> {
+    let (share, old) = match text.trim().split_once(',') {
+        Some((share, "old")) => (share.trim(), true),
+        Some(_) => anyhow::bail!("--ambient {text}"),
+        None => (text.trim(), false),
+    };
+    if share == "recorded" {
+        return Ok((None, old));
+    }
+    let share = share.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    share.map(|s| (Some(s), old)).with_context(|| format!("--ambient {text}"))
 }
 
 /// Two numbers with `by` between them.
@@ -358,6 +389,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         merge_clamp_barriers: r.merge_clamp_barriers,
         reflect: r.reflect.as_deref().map(reflect_set).transpose()?,
         ambient_depth: r.ambient_depth,
+        ambient: r.ambient.as_deref().map(ambient_set).transpose()?,
 
         merge: !r.no_merge,
         wait_all: r.wait_all,

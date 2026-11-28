@@ -5,8 +5,8 @@
 //! of its screen probes (`CS_ScreenProbes_TemporalResolve_*`) then leaves the
 //! sky's light outdoors, nothing indoors (walls are black where no lamp or
 //! sun reaches) and, in blocks of the picture's tiles, what the probes'
-//! memory held. Right after that program the light is raised to an estimate
-//! and bounded by a multiple of it.
+//! memory held. Right after that program the light is raised where the
+//! title's is missing and bounded where it stands out (below).
 //!
 //! That a stand-in can be put there, and in which of the program's images,
 //! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
@@ -23,6 +23,29 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
+//! That fails when the screen shows little of what lights the place: out of
+//! doors, looking down at the road, the screen is dark asphalt and the
+//! estimate falls to a fraction of the sky's light, which the title's probes
+//! hold whichever way the camera looks. So the estimate never darkens what
+//! the title computed; its own light decides. Each frame its resolve's
+//! output is tallied at the 160x90 points (four places each, not the sky,
+//! not the magenta garbage) and its median taken: the title's typical light
+//! (0 indoors, where it leaves black; the sky's light out of doors). Then:
+//! - bound: what it left counts up to `most` (4) times the estimate or its
+//!   typical light, whichever is more. Only what stands out of both is
+//!   garbage (blocks of other memory); out of doors nothing it computed is
+//!   bounded by a view that changed.
+//! - raise: by the share of the estimate its typical light does not give
+//!   (indoors all of it, as before), and at pixels far below its typical
+//!   light (blocks it left black). Out of doors the sky's light already
+//!   there is not raised.
+//! - for `fresh` seconds after a jump of the light around (below), its
+//!   typical light counts for nothing at first, as its history holds the
+//!   place before.
+//!
+//! Indoors the typical light is 0 and all is as the estimate alone made it.
+//! The reflections and the air use it too (below).
+//!
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
@@ -32,7 +55,8 @@
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
-//! bounds what the air scatters by a multiple of the light around.
+//! bounds what the air scatters by a multiple of the light around, or of the
+//! title's typical light if that is more.
 //!
 //! Reflections. The light surfaces reflect is one image of the picture's
 //! size (R9G9B9E5): the probes' resolve writes it for rough surfaces, then
@@ -49,9 +73,15 @@
 //! (its harmonics taken in that direction instead of the normal's), except
 //! the share of that direction where the sky is seen (cells at the far
 //! plane; for directions back towards the eye, by bands of height of the
-//! whole view), where the title's value stays. A view with sky in more than
-//! a few hundredths of it (out of doors) keeps the title's reflections
-//! altogether. `VICTORY_REFLECT_STANDIN_LEAST`
+//! whole view), where the title's value stays. A view out of doors keeps the
+//! title's reflections altogether: one with sky in more than a few
+//! hundredths of it, or, whichever way the camera looks, one where the
+//! title's typical diffuse light (above) is a fair part of the light the
+//! screen shows (from a tenth to a quarter of the cells' slow mean; 1.40
+//! by day in capture-3, 0.40 at night in capture-1, about 0 indoors, where
+//! it leaves black). Looking down at the road has no sky in the view, but
+//! the title's light is still the sky's. Nor is the bound ever below `most`
+//! times the typical light. `VICTORY_REFLECT_STANDIN_LEAST`
 //! (0) raises what is darker than that share of the estimate. It needs the
 //! estimate (`VICTORY_AMBIENT=<share>`, not a constant) and is off while
 //! the builder runs.
@@ -370,6 +400,16 @@ const SOURCE: &str = r#"
 #define PX 160
 #define PY 90
 #define BANDS 8
+// Where in `stats` the title's own light is tallied, in how many octaves,
+// and where its median is.
+#define TALLY 64
+#define BINS 32
+#define TITLE_AT 192
+// The title's own light against the screen's from which on it is out of
+// doors, and from which on altogether (outdoors 1.40 by day, capture-3, and
+// 0.40 at night, capture-1; indoors it leaves black).
+#define OUT_FROM 0.1
+#define OUT_TO 0.25
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -383,12 +423,33 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 // For the light probe (`crate::lightprobe`): sampled pixels, and the sums of
-// what the title's resolve left, what was found and what was written.
+// what the title's resolve left, what was found and what was written (bytes
+// 0 to 15); the title's own light (TALLY, TITLE_AT).
 RWByteAddressBuffer stats : register(u3);
 // A point: the share of its surroundings that is sky (cells at the far
 // plane), a mean and a direction.
 RWStructuredBuffer<float4> sky : register(u4);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// The title's own light this frame: the median of what its resolve left on
+// the surfaces seen (0 indoors, where it leaves black; out of doors the
+// sky's light, whichever way the camera looks).
+float title_light() {
+    return asfloat(stats.Load(TITLE_AT));
+}
+
+// Out of doors, as a share: the title's own light is a fair part of the
+// light the screen shows (the slow mean of the cells), not the black it
+// leaves indoors.
+float outdoors() {
+    float shown = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
+    return smoothstep(OUT_FROM, OUT_TO, title_light() / shown);
+}
+
+// The garbage of the probes' memory on AMD: magenta.
+bool garbage(float3 c) {
+    return c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -522,6 +583,52 @@ void gather(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef TITLE
+// The title's own light: what its resolve left, tallied by octaves of
+// brightness at four places around each of the 160x90 points (not the sky,
+// not the garbage), in `stats` from TALLY; then its median at TITLE_AT, with
+// how many places were tallied, and the tally cleared for the next frame.
+RWTexture2D<uint> light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void tally(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float2 cell = size / float2(PX, PY);
+    for (uint k = 0; k < 4; k++) {
+        int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+        if (seen(p, size).z > 900.0) continue;
+        float3 c = unpack(light[p]);
+        if (garbage(c)) continue;
+        float l = dot(c, LUMA);
+        uint bin = l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+        uint ignored;
+        stats.InterlockedAdd(TALLY + 4 * bin, 1, ignored);
+    }
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void typical() {
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) all += stats.Load(TALLY + 4 * i);
+    // (Fewer than 64 places: the view is sky, or nothing is known.)
+    float middle = float(all) * 0.5, before = 0.0, t = 0.0;
+    if (all >= 64) {
+        for (uint j = 0; j < BINS; j++) {
+            float n = float(stats.Load(TALLY + 4 * j));
+            if (before + n >= middle) {
+                // Within the octave by the share below the middle; the
+                // lowest octave is black.
+                t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(n, 1.0)));
+                break;
+            }
+            before += n;
+        }
+    }
+    stats.Store2(TITLE_AT, uint2(asuint(t), all));
+    for (uint k = 0; k < BINS; k++) stats.Store(TALLY + 4 * k, 0);
+}
+#endif
+
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
@@ -537,7 +644,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    // (Nor less than a multiple of the title's own light: out of doors the
+    // sky's, which the screen may not show.)
+    float cap = air * max(lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far), title_light());
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -596,18 +705,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (garbage(was)) was = 0.0;
     float left = dot(was, LUMA);
-    // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    // For `fresh` seconds after the light around jumped (a new room) the
-    // title's leftover counts for no more than the estimate, then up to
-    // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
-    float has = dot(was, LUMA);
+    float has = left;
+    float estimate = max(dot(found, LUMA), 1e-6);
+    // The title's own light this frame (its median), counted for as much as
+    // it can be true: for `fresh` seconds after the light around jumped (a
+    // new room) not at all at first, as its history holds the place before.
+    float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+    float typical = title_light() * ramp;
+    // What the program left counts up to `most` times the estimate or the
+    // title's own typical light, whichever is more: only what stands out of
+    // both is the blocks of other memory. Out of doors its light is the
+    // sky's whichever way the camera looks; the estimate is only what the
+    // screen shows (dark asphalt when looking down), so it alone does not
+    // bound it.
+    float top = max(estimate * lerp(1.0, most, ramp), typical * most);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 written = max(was, found);
+    // Raised only where the title's light is missing: by the share of the
+    // estimate its typical light does not give (all of it indoors, where it
+    // leaves black), and at pixels far below its typical light (blocks it
+    // left black).
+    float lack = saturate(1.0 - typical / estimate);
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
+    float3 written = max(was, found * max(lack, hole));
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -725,11 +846,17 @@ void mirror(uint3 at : SV_DispatchThreadID) {
         clear += max(band.x, 0.0) * band.y;
         counted += band.y;
     }
-    // (constant below 0: not so, for the frame replayer's comparisons.)
+    // (constant below 0: not so, for the frame replayer's comparisons: as
+    // when looking down at the road, no sky in the view.)
     if (constant >= 0.0) open = max(open, smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
+    // Out of doors by the title's own light too, which does not go when the
+    // sky leaves the view (constant -2: not so either, to see what the bound
+    // does indoors).
+    if (constant > -1.5) open = max(open, outdoors());
     float3 was = unpack(light[p]);
     float has = dot(was, LUMA);
-    float cap = most * dot(found, LUMA);
+    // No less than `most` times the title's own typical light either.
+    float cap = most * max(dot(found, LUMA), title_light());
     float top = lerp(cap, max(has, cap), open);
     if (has > top) was *= top / max(has, 1e-6);
     if (air > 0.0) was = max(was, air * found);
@@ -753,6 +880,8 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    tally: ID3D12PipelineState,
+    typical: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     sky: ID3D12PipelineState,
@@ -808,17 +937,48 @@ pub(crate) fn reflect_pipelines(
     Ok((root, sky, mirror))
 }
 
+/// The diffuse light's passes after its resolve, as a run has them (for the
+/// frame replayer's `--ambient`): the root signature, the cells' places
+/// (dispatched 8x9), the points (20x45), the tally of the title's own light
+/// (20x45), its median (1x1) and the raise (8x8 pixels a group). Bound as
+/// [`after`] binds them for [`Role::Resolve`].
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn resolve_pipelines(
+    device: &ID3D12Device,
+) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; 5])> {
+    pipelines(device, [
+        ("PLACE", s!("place")),
+        ("GATHER", s!("gather")),
+        ("TITLE", s!("tally")),
+        ("TITLE", s!("typical")),
+        ("RAISE", s!("raise")),
+    ])
+}
+
+/// Where the title's own light (its median, `f32`) and the number of places
+/// it was taken from (`u32`) are in the probe's sums: the replayer's report.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) const TITLE_AT: usize = 192;
+
 /// The root constants of the reflections' passes: the estimate's share,
 /// the most and the least, for a picture of that size.
 pub(crate) fn reflect_words(level: f32, most: f32, least: f32, size: [u32; 2]) -> [u32; 15] {
-    reflect_words_gated(level, most, least, size, true)
+    reflect_words_gated(level, most, least, size, 1.0)
 }
 
-/// The same, and whether views with sky in them (out of doors) keep the
-/// title's reflections (always so in a run).
-pub(crate) fn reflect_words_gated(level: f32, most: f32, least: f32, size: [u32; 2], outdoors: bool) -> [u32; 15] {
+/// The same, and what says the view is out of doors, where the title's
+/// reflections stay: above 0 (always so in a run) sky in the view or the
+/// title's own light; 0 only the title's own light (as when looking down at
+/// the road); below 0 nothing (what the bound does indoors).
+pub(crate) fn reflect_words_gated(level: f32, most: f32, least: f32, size: [u32; 2], outdoors: f32) -> [u32; 15] {
     let mut words = [0u32; 15];
-    let gate = if outdoors { 0.0 } else { -1.0 };
+    let gate = if outdoors > 0.0 {
+        0.0
+    } else if outdoors == 0.0 {
+        -1.0
+    } else {
+        -2.0
+    };
     for (to, v) in words.iter_mut().zip([level, gate, 0.0, 1.0, 0.1, 0.45]) {
         *to = v.to_bits();
     }
@@ -830,11 +990,13 @@ pub(crate) fn reflect_words_gated(level: f32, most: f32, least: f32, size: [u32;
 }
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let (root, [keep, mean, place, gather, raise, air, sky, mirror]) = pipelines(device, [
+    let (root, [keep, mean, place, gather, tally, typical, raise, air, sky, mirror]) = pipelines(device, [
         ("KEEP", s!("keep")),
         ("KEEP", s!("mean")),
         ("PLACE", s!("place")),
         ("GATHER", s!("gather")),
+        ("TITLE", s!("tally")),
+        ("TITLE", s!("typical")),
         ("RAISE", s!("raise")),
         ("AIR", s!("clear_air")),
         ("SKY", s!("sky_share")),
@@ -847,6 +1009,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        tally,
+        typical,
         raise,
         air,
         sky,
@@ -1002,6 +1166,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    run(&pass.tally, 20, 45, 1);
+                    run(&pass.typical, 1, 1, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     if let Ok(mut size) = GATHERED_SIZE.lock() {
                         *size = views.size;
@@ -1091,6 +1257,8 @@ mod tests {
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("TITLE", s!("tally")),
+            ("TITLE", s!("typical")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("SKY", s!("sky_share")),
@@ -1099,6 +1267,10 @@ mod tests {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{part}: {e}"));
         }
+        // The replayer reads the title's own light where the passes put it,
+        // past the light probe's sums, in the 256 bytes they have.
+        assert!(SOURCE.contains(&format!("#define TITLE_AT {TITLE_AT}\n")));
+        const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= 256) };
     }
 
     #[test]

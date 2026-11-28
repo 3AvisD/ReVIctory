@@ -108,6 +108,13 @@ pub struct Options {
     /// from this place of the title's table instead (dwords into the table of
     /// root parameter 0: `crate::ambient::DEPTH` before and after a fix).
     pub ambient_depth: Option<u32>,
+    /// This build's stand-in for the diffuse light (`crate::ambient`) in
+    /// place of the one the capture has, with the estimate's share given
+    /// (`None`: as recorded; a small share stands for a view whose estimate
+    /// fell, as when looking down at the road; 0: the title's own light).
+    /// The report gives the title's own light it found. With `true`, the
+    /// capture's own passes stay, with that share ([`edit::ambient`]).
+    pub ambient: Option<(Option<f32>, bool)>,
 
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
@@ -165,6 +172,7 @@ impl Default for Options {
             merge_clamp_barriers: false,
             reflect: None,
             ambient_depth: None,
+            ambient: None,
             merge: true,
             wait_all: false,
             wait_lists: false,
@@ -197,6 +205,7 @@ impl Options {
             || self.merge_clamp_barriers
             || self.reflect.is_some()
             || self.ambient_depth.is_some()
+            || self.ambient.is_some()
             || self.wait_all
             || self.wait_lists
             || self.only.is_some()
@@ -219,6 +228,7 @@ impl Options {
             merge_clamp_barriers: false,
             reflect: None,
             ambient_depth: None,
+            ambient: None,
             wait_all: false,
             wait_lists: false,
             awake: false,
@@ -2437,11 +2447,12 @@ impl Player {
                 .filter(|p| self.program_names(p).iter().any(|n| n.contains("CS_TemporalResolve2_Opaque")))
                 .map(|p| p.id)
                 .collect();
-            let words = crate::ambient::reflect_words_gated(level, most, least, ambient.size, outdoors > 0.0);
+            let words = crate::ambient::reflect_words_gated(level, most, least, ambient.size, outdoors);
             Some((ambient, resolves, words))
         });
         let mut reflected = 0;
         let mut deepened = 0;
+        let mut replaced = 0;
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
@@ -2529,6 +2540,10 @@ impl Player {
                     (cmds, n) = edit::ambient_depth(cmds, dwords);
                     deepened += n;
                 }
+                if let Some((level, old)) = o.ambient {
+                    (cmds, n) = edit::ambient(cmds, level, old);
+                    replaced += n;
+                }
                 if let Some((ambient, resolves, words)) = &reflect {
                     let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::REFLECTED[0]);
                     (cmds, n) = edit::reflect(cmds, resolves, ambient, words, at);
@@ -2573,6 +2588,19 @@ impl Player {
         if let Some(dwords) = o.ambient_depth {
             report.notes.push(format!("--ambient-depth: the stand-in's depth at {dwords} dwords, {deepened} times"));
         }
+        if (o.ambient.is_some() || reflect.is_some())
+            && let Err(e) = self.make_skies()
+        {
+            report.notes.push(format!("--ambient/--reflect: no sky shares' buffer: {e:#}"));
+        }
+        match o.ambient {
+            Some((_, true)) => report.notes.push(format!("--ambient: the capture's stand-in for the diffuse light with that share, {replaced} times")),
+            Some((_, false)) => match self.make_ambient() {
+                Ok(()) => report.notes.push(format!("--ambient: this build's stand-in for the diffuse light in place of the capture's, {replaced} times")),
+                Err(e) => report.notes.push(format!("--ambient failed: {e:#}")),
+            },
+            None => {}
+        }
         if let Some((ambient, resolves, _)) = &reflect {
             match self.make_reflect() {
                 Ok(()) => report.notes.push(format!(
@@ -2611,6 +2639,43 @@ impl Player {
         self.roots.insert(edit::REFLECT_ROOT, root);
         self.pipelines.insert(edit::REFLECT_SKY, sky);
         self.pipelines.insert(edit::REFLECT_MIRROR, mirror);
+        Ok(())
+    }
+
+    /// What lists edited by [`edit::ambient`] name: this build's passes.
+    fn make_ambient(&mut self) -> Result<()> {
+        let (root, passes) = crate::ambient::resolve_pipelines(&self.device)?;
+        self.roots.insert(edit::AMBIENT_ROOT, root);
+        for (id, pso) in edit::AMBIENT_PASSES.into_iter().zip(passes) {
+            self.pipelines.insert(id, pso);
+        }
+        Ok(())
+    }
+
+    /// What the stand-in for the diffuse light found in the run: the title's
+    /// own light (`crate::ambient::TITLE_AT` in the probe's sums), the places
+    /// it was taken from, and the screen's slow mean in the cells.
+    fn ambient_found(&mut self) -> Result<Option<String>> {
+        let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
+            return Ok(None);
+        };
+        let (Some(stats), Some(cells)) = (self.contents(ambient.stats)?, self.contents(ambient.cells)?) else {
+            return Ok(None);
+        };
+        let word = |b: &[u8], at: usize| b.get(at..at + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        let title = f32::from_bits(word(&stats, crate::ambient::TITLE_AT));
+        let places = word(&stats, crate::ambient::TITLE_AT + 4);
+        let at = crate::ambient::CELLS_AT as usize * 16;
+        let rgb = [0, 4, 8].map(|o| f32::from_bits(word(&cells, at + o)));
+        let shown = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        Ok(Some(format!(
+            "the title's own light (median of its diffuse resolve) {title:.4} from {places} places; the screen's slow mean {shown:.4}; ratio {:.3}",
+            title / shown.max(1e-6)
+        )))
+    }
+
+    /// The sky shares' buffer of the stand-in's passes ([`edit::REFLECT_SKIES`]).
+    fn make_skies(&mut self) -> Result<()> {
         let (res, _) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_DEFAULT,
@@ -3857,6 +3922,13 @@ impl Player {
             report.notes.extend(notes);
         }
         self.picture(o, &mut report)?;
+        if o.ambient.is_some() {
+            match self.ambient_found() {
+                Ok(Some(found)) => report.notes.push(format!("--ambient: {found}")),
+                Ok(None) => report.notes.push("--ambient: the capture has no stand-in for the indirect light".into()),
+                Err(e) => report.notes.push(format!("--ambient: not read back: {e:#}")),
+            }
+        }
         if let Some(q) = &self.info {
             report.notes.extend(std::mem::take(&mut self.said));
             report.notes.extend(debug_messages(q));

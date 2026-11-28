@@ -151,7 +151,22 @@ traces, the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`,
 points, each cell weighted by the share of the surroundings it covers, as a
 directional value; each pixel takes it between the points by depth, with its
 normal and a shade in creases. So level and tint follow the hour, the room and
-its lamps. What the program left counts up to four times the estimate.
+its lamps.
+
+The estimate is only what the screen shows: out of doors, looking down at the
+road, it falls to dark asphalt while the title's probes still hold the sky's
+light, and bounding the title's light by four times the estimate made car,
+road and trucks nearly black. So the title's own light decides: each frame
+the median of what its resolve left on the surfaces seen (the "typical
+light": about 0 indoors, where it leaves black; 2.6 by day in capture-3,
+against a screen mean of 1.9) is taken, and what the program left counts up
+to four times the estimate or the typical light, whichever is more. It is
+raised only by the share of the estimate the typical light does not give
+(all of it indoors, as before) and where it is far below its typical light
+(blocks left black). In capture-3 with the estimate cut to a tenth (the
+replay's `--ambient 0.08`, a view that shows only asphalt) the old rule
+darkens 10.8 % of the pixels by more than a tenth (37 dB against the
+presented frame); the new one none (the same picture as the title's own).
 
 Where it can be put, and the crease shade, are beloooo's (VIctory-Belobug-AMD
 06031237, 4f45ab88, cd9f78ce); `VICTORY_AMBIENT=constant:<level>` is that
@@ -191,7 +206,11 @@ for directions into the picture and by eight bands of height of the view for
 those back towards the eye: then the title's value stays). In a view with sky
 in more than a few hundredths of it (out of doors) the title's reflections
 stay altogether: its sky probe is roughly what is seen there, and what lies
-behind the eye is unknown. So outdoors it changes nothing (capture-2, street
+behind the eye is unknown. Looking down at the road there is no sky in the
+view, so the view also counts as out of doors where the title's typical
+diffuse light (above) is from a tenth to a quarter of the screen's slow mean
+or more (1.4 by day in capture-3, about 0.4 at night in capture-1, about 0
+indoors), and the bound is never below twice the typical light. So outdoors it changes nothing (capture-2, street
 at sunset: 74.9 dB against the replay without it, which differs from itself by
 ~70 dB between runs); without that rule (the replay's `--reflect 1,2,0,0`, what
 it does indoors) the metal pole and the shaded truck reflect the warm street
