@@ -226,6 +226,98 @@ Not changed:
 - **The card's sync list** (copies to copies in the card's memory before a
   submission) is a call of its own; capture-2 has 3 a frame: ~0.04 ms.
 
+## What the translation adds to the title's programs (third pass, 2026-11-27)
+
+Capture-2 again, `--awake --loops 9`, the game closed (runs it overlapped
+were thrown away), the translations made by `--retranslate` (with
+`--view-limit 2097151 --raw-views 2097152` they are byte for byte the
+captured ones). Card memory 11.7 GB of a budget of 11.9 to 12.8 GB (it moves
+with what other programs hold; the one run over it is not counted).
+
+### The baseline is ActivateRays
+
+The unchanged frame took **56.7 to 59.1 ms** (busy 52 to 54), the state the
+second pass saw. Of that, **`CS_ScreenProbes_ActivateRays` alone is 22.7 to
+24.8 ms** (one dispatch of 3,600 groups of 32); everything else is busy
+**29.4 to 29.7 ms**, as in the first pass. The program's time follows the
+data it is given, not its translation: 0.12 ms when its list runs alone
+(`--only 203`, the frame's start as memory), 0.73 ms in the first pass, 36 ms
+with `--no-merge`, and the same 23 to 25 ms with every loop cut at 1,024
+iterations (`VICTORY_SHADER_LOOP_LIMIT`). It reads 30 buffers, most of them
+in the PC's memory, and loops over counts from them. So the replay's
+ActivateRays is not the game's (whose whole frame is ~30 ms); the numbers
+below leave it out ("busy without ActivateRays").
+
+The costliest pipelines otherwise are those of the first pass (TransformLit
++ TexturedDeferred 0.57 ms, vehicle G-buffer 0.48, Gather_Classified_1 0.45,
+FinalGather_0_1_1_0 0.43, TAA2_Resolve 0.41, terrain glints 0.40...).
+
+### Where the translation adds instructions
+
+DXIL of the 1,811 programs of the frame (`dxc -dumpbin`), against the
+console code (`victory shader-info --disasm`):
+
+| what | DXIL in the frame's programs | cost |
+|---|---:|---|
+| **legacy products**: the title's compiler writes every product as `v_mul_legacy_f32` (0 × anything = 0; PS_TexturedDeferred: 976 of them, no `v_mul_f32`), DXIL has none; each became a product, the minimum of the factors' sizes, a comparison and a select | **759,000** (of 1.07 M products, 0.98 M FMads) | 3 more instructions each, the largest by far |
+| view index clamps (`umin` to the null slot, samplers to 2,047) | 118,000 | one scalar operation on a uniform index |
+| f16 results rounded through f32 (`f32tof16`/`f16tof32`) | 84,000 | |
+| first-lane reads (the console's `v_readfirstlane`) | 27,500 | the console's own |
+| interpolation by `attributeAtVertex` and FMAs where the console interpolates itself | 5,100 | as the hardware's |
+
+Wave sizes: compute programs keep the console's (WaveSize only where they
+read other lanes); nothing else stood out.
+
+### Experiments (A side of `--compare`, median of 3 runs against 3)
+
+**`--compare --shaders-b` puts ~5.3 ms on the second side** with the very same
+shaders (`shaders-b` a copy of `shaders`: mesh draws 6.8 → 9.2 ms, draws 3.6 →
+4.5, indirect 2.0 → 2.7). So a set is measured on the first side (`--shaders`)
+across runs, and the second side ignored. (And `replay-unchanged.png` was
+the second side's picture: fixed, the first side's report and picture are now
+taken before the second's last loop.) Pictures were compared from runs of
+their own (`--loops 3`, no compare): two runs of the unchanged set differ by
+71.7 dB (24,552 pixels, two by more than 32 of 255).
+
+| `VICTORY_LEGACY_MUL` | busy without ActivateRays | what |
+|---|---:|---|
+| unset (exact, as before) | 29.66 ms | |
+| `plain` (the host's product; wrong) | dispatches −1.63, draws −0.34, indirect draws −0.31; but +5 ms | upper bound: the ALU-bound passes 25 to 40 % faster (Gather_Classified 0.45 → 0.31, TAA2_Resolve 0.41 → 0.30, FinalGather 0.43 → 0.33, TransformLit + TexturedDeferred 0.57 → 0.44, SpotLightAtmosphericVolumetric 0.28 → 0.17, terrain glints 0.40 → 0.31). 0 × an infinity gives no number: `CS_GatherRaymarchedLocalLightsClassified16` takes 5.4 ms instead of 0.1 and foliage culling lets more through. Not usable |
+| `or` (exact: two comparisons, each factor's shared) | +0.1 (noise) | the driver makes the same of both forms: only fewer tests help |
+| **`data`** | **28.20 ms (−1.46, −5 %)** | dispatches −0.87, mesh draws −0.29, indirect dispatches −0.23, draws −0.11, indirect draws −0.10; the passes above 10 to 20 % faster. Pictures 70.8 and 73.4 dB from the unchanged runs (within their noise); no pass slower |
+
+`data` (`bitcode/opt.rs`, `Module::nonfinite`, `Module::legacy_product`):
+what a program reads (memory, constants, inputs, other lanes) is taken to be
+finite, and sums and products of finite values too (no overflow); what it
+computes by a quotient, a reciprocal square root, a logarithm or a square
+root of what may be 0 or below, or a power may not be (a fixpoint over the
+finished module, so registers' joins and loops count). Saturations, clamps
+between constants, sums of squares under a square root and normalisations
+(a component times the reciprocal length of its vector, 0 only where the
+component is) are numbers. A legacy product loses the test of each finite
+factor: none left where both are, one where one is. 30 % of the tests go
+(759,000 → 531,000); what is left is products with reciprocals (`x / y` as
+`x × 1/y`, 0 / 0 = 0 on the console) and reciprocal square roots, where the
+legacy product is what the title relies on.
+
+Risk of `data`: 0 times an infinity or no number **read from memory** (a
+render target or buffer holding one, an input) gives no number where the
+console gives 0; so do products that overflow in sums of finite values.
+Capture-2 shows no such case, but one frame proves little: **off by default**,
+not in `-Fast`. The default translation is unchanged (byte for byte for the
+1,811 programs), so the translator's version stays 6.
+
+To try it in game (its translations are cached under a key of their own):
+
+    scripts\play.ps1 -Fast -Shaders -More @{VICTORY_LEGACY_MUL='data'}
+    scripts\play.ps1 -Fast -WarmAll -More @{VICTORY_LEGACY_MUL='data'}
+    scripts\play.ps1 -Fast -More @{VICTORY_LEGACY_MUL='data'} -Exe ...
+
+Black or flashing pixels that the unset switch does not show would be such a
+case. Not tried: a range analysis that proves divisors away from 0 (most of
+the remaining tests), and f16 arithmetic as DXIL halves instead of rounded
+f32 (84,000 conversions, small).
+
 ## The hang that blocked these measurements
 
 Every replay of capture-2 lost the card while loading, before a line was
