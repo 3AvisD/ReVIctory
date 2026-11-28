@@ -513,6 +513,53 @@ mod tests {
         false
     }
 
+    /// A copy of title memory that holds a real hole (nothing mapped, and
+    /// not the table's) beside pages the table shows: the bulk read fails on
+    /// the hole and the copy goes on region by region (`host::read_sparse`).
+    /// The table's pages lie in reserved memory too, and must be read
+    /// through it, not taken for holes and filled with zeros (window copies
+    /// of the heap held zeros for streamed pages until the next change of
+    /// mapping: the ground and the body missing, play-20261127-232330).
+    #[test]
+    fn a_copy_around_a_hole_reads_the_table_pages_beside_it() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // Four pages reserved: a hole, two the table shows, a hole.
+        // SAFETY: a plain reservation of our own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(base, 0);
+        for (k, byte) in [(1, 3u8), (2, 4u8)] {
+            FAKE.lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(base + k * PAGE, vec![byte; PAGE]);
+            title_memory_soft(base + k * PAGE, PAGE, true);
+        }
+        let mut out = vec![0xffu8; 4 * PAGE];
+        crate::host::copy_mapped(out.as_mut_ptr(), base as *const u8, 4 * PAGE, false);
+        assert!(
+            out[..PAGE].iter().all(|&b| b == 0),
+            "the hole reads as zeros"
+        );
+        assert!(
+            out[PAGE..2 * PAGE].iter().all(|&b| b == 3),
+            "a table page beside a hole is read through the table"
+        );
+        assert!(out[2 * PAGE..3 * PAGE].iter().all(|&b| b == 4));
+        assert!(out[3 * PAGE..].iter().all(|&b| b == 0));
+        for k in [1, 2] {
+            title_memory_soft(base + k * PAGE, PAGE, false);
+        }
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// The kernel's copies of title memory (`crate::host`) read and write
     /// pages the table shows through it, and the others as before, in one
     /// call; the guards' questions about such pages are answered from the

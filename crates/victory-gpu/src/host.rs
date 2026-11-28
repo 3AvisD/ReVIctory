@@ -9736,7 +9736,27 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining);
             break;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        if (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS)
+            && crate::soft::any(at as usize, at as usize + n)
+        {
+            // Not mapped, but pages of it the runtime shows through its table
+            // (`crate::soft`, VICTORY_SOFT_PAGES): those are read through it,
+            // page by page, zeros for the others. (Zeros here were the
+            // copy's bytes of streamed pages in a window that also holds a
+            // real hole, until the next change of the page: the ground and
+            // the body missing, play-20261127-232330.)
+            for_pieces(at as usize, n, 64 << 10, |piece, k| {
+                let into = to.wrapping_add(piece - at as usize);
+                if crate::soft::any(piece, piece + k) {
+                    if !read(piece as *const u8, into, k) {
+                        read_pieces(piece as *const u8, into, k);
+                    }
+                } else {
+                    // SAFETY: as below, a writable host destination.
+                    unsafe { into.write_bytes(0, k) };
+                }
+            });
+        } else if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
