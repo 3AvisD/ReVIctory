@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod soft;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -178,6 +180,11 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    // Reservations that take physical pages, for the table of streamed
+    // pages (`soft`).
+    if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        soft::reserved(at as usize, size);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
@@ -561,6 +568,12 @@ impl Physical {
                 section: s.section.clone(),
             })
     }
+
+    /// What the page at `at` shows: the table of streamed pages' (`soft`),
+    /// else a view's.
+    fn shown_at(&self, at: usize) -> Option<Slice> {
+        soft::slice_at(at).or_else(|| self.slice_at(at))
+    }
 }
 
 /// The title's pages by number.
@@ -631,6 +644,14 @@ impl Shown {
         }
         out
     }
+}
+
+/// The kernel is about to write title memory `[at, at + len)` (a file read,
+/// a DirectStorage read to an address): pages the table of streamed pages
+/// shows there are mapped first, since the kernel's write does not fault
+/// (`soft`).
+pub(crate) fn before_kernel_write(at: usize, len: usize) {
+    soft::before_kernel_write(at, len);
 }
 
 /// See [`pages_written`].
@@ -1251,6 +1272,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // Into the title's page pool, with `VICTORY_SOFT_PAGES=2`: in the table
+    // of streamed pages, mapped when touched (`soft`).
+    if n > 0 && soft::takes_title_maps((0..n).map(|k| base + k * PAGE)) {
+        let wanted: Vec<(usize, usize)> =
+            (0..n).map(|k| (base + k * PAGE, pages.as_ref().map_or(0, |pages| pages[k]))).collect();
+        return if soft::title_maps(&wanted) { address } else { std::ptr::null_mut() };
+    }
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1288,6 +1316,8 @@ pub extern "system" fn XMemMapPhysicalPages(
         return address;
     }
     let _changing = victory_gpu::title_memory_remapping();
+    // (Pages the table of streamed pages shows there: shown by it no longer.)
+    soft::take(&mut physical, base, n * PAGE);
     unmap(&mut physical, base, n * PAGE);
     let Some(slices) = slices else {
         return address;
@@ -1338,6 +1368,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    if soft::level() >= 2 {
+        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        let wanted: Vec<(usize, usize)> = (0..n)
+            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+            .collect();
+        // Into the title's page pool: in the table of streamed pages (`soft`).
+        if n > 0 && soft::takes_title_maps(wanted.iter().map(|w| w.0)) {
+            return soft::title_maps(&wanted).into();
+        }
+    }
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -1380,13 +1420,17 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    // The sources first: the table may show them, and stops showing `to`.
+    let sources: Vec<Option<Slice>> =
+        (0..len).step_by(PAGE).map(|k| (from != 0).then(|| physical.shown_at(from + k)).flatten()).collect();
+    soft::take(&mut physical, to, len);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
         }
         let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
+        let Some(slice) = physical.shown_at(at).or_else(|| sources[k / PAGE].clone()) else {
             return false;
         };
         if !map(&mut physical, to + k, PAGE, slice) {
@@ -1429,7 +1473,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
-            let slice = from.map(|from| physical.slice_at(from));
+            let slice = from.map(|from| physical.shown_at(from));
             ok &= !matches!(slice, Some(None));
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
@@ -1972,6 +2016,9 @@ fn title_waits_line() {
         ms(over[2]) / secs,
         SAME_MAPS.swap(0, Ordering::Relaxed) as f64 / secs
     );
+    if let Some(line) = soft::line(secs) {
+        tracing::info!("{line}");
+    }
     let folds: [u64; 3] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "page-mapping copies beside the title per second: {:.1} folded into the one before them, {:.0} pages that needed no change of their own (VICTORY_ALIAS_FOLD); \
@@ -2044,6 +2091,14 @@ pub(crate) fn held_while_idle() {
 /// thread gets to it. Ranges mapped from one another, or not on whole pages,
 /// are mapped in the call, after what was asked before.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> bool {
+    // In the table of streamed pages, at once (`VICTORY_SOFT_PAGES`, `soft`).
+    if soft::level() >= 1 {
+        if let Some(ok) = soft::copies(ranges) {
+            return ok;
+        }
+        wait_aliases();
+        return map_aliases(ranges);
+    }
     if !async_aliases() {
         return map_aliases(ranges);
     }
@@ -2074,7 +2129,7 @@ fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         pages
             .iter()
             .map(|&(to, from)| {
-                let slice = from.map(|from| physical.slice_at(from));
+                let slice = from.map(|from| physical.shown_at(from));
                 ok &= !matches!(slice, Some(None));
                 Op::new(to, slice.flatten())
             })
@@ -2603,6 +2658,10 @@ fn copy_outside<Changing>(mut physical: MutexGuard<'static, Physical>, changing:
 /// what is noted of them goes and what must be cut is, and the ops left
 /// for the system calls one by one are returned.
 fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
+    // Pages the table of streamed pages shows: shown by it no longer (`soft`).
+    for op in &ops {
+        soft::take(physical, op.at, PAGE);
+    }
     let mut ops = if map_runs() { change_runs(physical, ops) } else { ops };
     if map_same() {
         // A page that shows already, alone, the slice asked: left as it is.
@@ -2825,6 +2884,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
+    // One cut at a time: a fault on a page of the table of streamed pages
+    // (`soft`) cuts its placeholder without the page lock.
+    static CUTS: Mutex<()> = Mutex::new(());
+    let _one = CUTS.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -3085,6 +3148,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     wait_aliases();
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        // The table of streamed pages forgets it first (`soft`).
+        soft::freed(address as usize, size);
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
