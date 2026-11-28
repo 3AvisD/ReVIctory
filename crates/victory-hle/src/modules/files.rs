@@ -565,11 +565,9 @@ pub extern "system" fn ReadFile(
 
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// faulting into the guard: opened first, and not guarded again before the
+/// call is done, as for [`ReadFile`]. (A failed write would be a short read
+/// to the title, with nothing tried again.)
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     super::xmem::before_kernel_write(buffer as usize, size.saturating_mul(count));
     let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
