@@ -564,6 +564,100 @@ pub(crate) fn wait_standin() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_STANDIN").is_some_and(|v| v == "1"))
 }
 
+/// Diagnostics: why a slot stopped showing the texture it showed
+/// ([`flap_note`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum Unshown {
+    /// Written with a view that waits (its texture has no host copy yet,
+    /// or a buffer view): null, or the stand-in.
+    Waits = 0,
+    /// The texture pass shows the new view after its upload: the stand-in
+    /// meanwhile.
+    ShowAfter,
+    /// Made while lists sent before may still run: the stand-in until
+    /// they have.
+    NewLater,
+    /// Its texture's memory went away.
+    Away,
+    /// A view placed in its memory made it stale.
+    Stale,
+}
+
+/// Diagnostics: whether slots that stop showing a texture are watched for
+/// doing so again and again (`VICTORY_WATCH_FLAP=1`).
+#[cfg(feature = "diagnostics")]
+fn flap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_FLAP").is_some_and(|v| v == "1"))
+}
+
+/// Diagnostics: per slot (heap, index) that stopped showing a texture since
+/// the last line: how often, how often two frames after the time before,
+/// why (by [`Unshown`]), the frame of the last time, and the view it showed.
+#[cfg(feature = "diagnostics")]
+struct Flap {
+    times: u32,
+    two_apart: u32,
+    why: [u32; 5],
+    last: u64,
+    view: View,
+}
+
+#[cfg(feature = "diagnostics")]
+static FLAPS: Mutex<Option<std::collections::HashMap<(usize, u32), Flap>>> = Mutex::new(None);
+
+/// A slot (`heap`, `index`) stops showing the texture view `view` for `why`.
+/// Every 300 frames the slots that did so most often are logged: a lamp's
+/// glass or any texture blinking black or gray frame after frame shows as a
+/// slot made and unmade over and over, two frames apart.
+#[cfg(feature = "diagnostics")]
+fn flap_note(heap: usize, index: u32, view: &View, why: Unshown) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let mut flaps = FLAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let flaps = flaps.get_or_insert_with(std::collections::HashMap::new);
+    if flaps.len() < 200_000 {
+        let f = flaps.entry((heap, index)).or_insert_with(|| Flap { times: 0, two_apart: 0, why: [0; 5], last: 0, view: view.clone() });
+        f.times += 1;
+        f.two_apart += u32::from(f.last != 0 && frame == f.last + 2);
+        f.why[why as usize] += 1;
+        f.last = frame;
+        f.view = view.clone();
+    }
+    let last = LAST.load(Relaxed);
+    if frame < last + 300 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let mut all: Vec<((usize, u32), Flap)> = flaps.drain().collect();
+    let slots = all.len();
+    let events: u64 = all.iter().map(|(_, f)| u64::from(f.times)).sum();
+    all.sort_by_key(|(_, f)| std::cmp::Reverse(f.times));
+    let top: Vec<String> = all
+        .iter()
+        .take(16)
+        .map(|((_, index), f)| {
+            let what = match &f.view {
+                View::Placed(_, resource, desc) => format!(
+                    "placed {:#x} {}x{} format {}",
+                    u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                    resource[4],
+                    resource[6],
+                    desc[0]
+                ),
+                View::Shader(r, _) => format!("resource {r:#x}"),
+                _ => "other".into(),
+            };
+            format!("slot {index}: {} times ({} two frames apart), why [waits, after upload, new later, away, stale] {:?}, {what}", f.times, f.two_apart, f.why)
+        })
+        .collect();
+    tracing::info!(
+        "slots that stopped showing a texture (VICTORY_WATCH_FLAP), frames {last}-{frame}: {events} times in {slots} slots; the most: {}",
+        top.join("; ")
+    );
+}
+
 /// Whether a slot that showed a texture, written with a view of another
 /// texture that waits for its host copy and that the slot cannot go on
 /// showing ([`keeps_shown`]), shows the gray stand-in of the new view's
@@ -2425,6 +2519,19 @@ impl HostHeap {
         self.count
     }
 
+    /// Diagnostics (`VICTORY_WATCH_FLAP=1`): slot `index`, which showed the
+    /// view of record `key`, stops showing it for `why` ([`flap_note`]).
+    #[cfg(feature = "diagnostics")]
+    fn unshown(&self, index: u32, key: u64, why: Unshown) {
+        if key == 0 || self.sampler || !flap_on() {
+            return;
+        }
+        let Some(view) = view_at(key as u32, (key >> 32) as u32).filter(is_texture_view) else {
+            return;
+        };
+        flap_note(std::ptr::from_ref(self) as usize, index, &view, why);
+    }
+
     /// Diagnostics (`crate::watchdraw`): slot `index` against the title's
     /// record at `handle`: the record's key, the key the host slot was made
     /// from (0: null or a stand-in), and what each view's resource is (its
@@ -2873,6 +2980,8 @@ impl HostHeap {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.unshown(index, key, Unshown::Away);
         // (`VICTORY_WAIT_STANDIN=1`: the gray stand-in rather than nothing;
         // it holds no host copy either.)
         match view_at(key as u32, (key >> 32) as u32).filter(|view| wait_standin() && is_texture_view(view)) {
@@ -2946,6 +3055,8 @@ impl HostHeap {
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
+                #[cfg(feature = "diagnostics")]
+                self.unshown(index, shown, Unshown::ShowAfter);
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
@@ -3225,6 +3336,8 @@ impl HostHeap {
             }
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
+                #[cfg(feature = "diagnostics")]
+                self.unshown(slot, key, Unshown::Stale);
                 self.unmake(slot);
             }
         }
@@ -4122,6 +4235,8 @@ impl HostHeap {
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
+                    #[cfg(feature = "diagnostics")]
+                    self.unshown(index, shown, Unshown::NewLater);
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
@@ -4141,6 +4256,10 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            #[cfg(feature = "diagnostics")]
+            if later && !self.sampler {
+                self.unshown(index, shown, Unshown::Waits);
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
@@ -6160,6 +6279,32 @@ fn null_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot unmade every other frame is counted each time, and as two
+    /// frames apart from the second time on; others alone.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_slot_unmade_every_other_frame_is_counted_two_frames_apart() {
+        let view = View::Shader(0x1234_5670, None);
+        let heap = 0x5eed_0000_usize;
+        for _ in 0..3 {
+            flap_note(heap, 7, &view, Unshown::ShowAfter);
+            flap_note(heap, 8, &view, Unshown::Away);
+            crate::frame::test_advance();
+            crate::frame::test_advance();
+        }
+        flap_note(heap, 7, &view, Unshown::Waits);
+        let flaps = FLAPS.lock().unwrap();
+        let Some(flaps) = flaps.as_ref() else {
+            // (Drained by a line: another test moved the frames past it.)
+            return;
+        };
+        if let (Some(a), Some(b)) = (flaps.get(&(heap, 7)), flaps.get(&(heap, 8))) {
+            assert_eq!((a.times, a.why[Unshown::ShowAfter as usize], a.why[Unshown::Waits as usize]), (4, 3, 1));
+            assert!(a.two_apart >= 2);
+            assert_eq!((b.times, b.why[Unshown::Away as usize]), (3, 3));
+        }
+    }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
