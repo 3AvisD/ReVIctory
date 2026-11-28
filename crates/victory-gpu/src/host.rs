@@ -3690,14 +3690,57 @@ pub(crate) fn settle_for_fence() {
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    let began = std::time::Instant::now();
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
         line.landed.drain(..n).collect()
     };
+    let lists = landed.iter().map(|(lists, _)| lists.len() as u64).sum::<u64>();
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
+    if lists > 0 {
+        let at = if LANDS_FOR_SUBMIT.get() { 2 } else { 0 };
+        LANDED_RESET[at].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LANDED_RESET[at + 1].fetch_add(lists, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// Set while the thread that prepares submissions calls [`land`] after
+    /// one ([`LANDED_RESET`]).
+    static LANDS_FOR_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the last frame line, for the relay's line: nanoseconds of [`land`]
+/// and the lists it reset, by the other threads (the late helper's, the send
+/// stage's), and by the thread that prepares submissions after one.
+static LANDED_RESET: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether, with the relay, the thread that prepares submissions leaves the
+/// reset of the landed flights' lists to the late helper
+/// (`VICTORY_LAND_HELPER=1`; off by default): it resets them after each
+/// submission, while the helper is woken after every landing to do the same
+/// ([`Host::relay_land`] sets `poke`), and they took turns at whatever was
+/// there.
+///
+/// That thread is the frame's limit (31 of 34 ms a frame in the runs of
+/// 2026-11-27). A reset drops the list's descriptor slots and upload memory
+/// and resets its host list ([`crate::list::recycle`]). Nothing waits for
+/// it but the pool of idle lists, and the helper runs [`land`] after every
+/// landing whatever this says. (Not on the relay's own thread: the resets
+/// take locks a thread waiting for a landing may hold.)
+fn land_by_helper() -> bool {
+    if !relay() || send_stage::on() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LAND_HELPER") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_HELPER"))
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -4075,6 +4118,17 @@ fn late_line(frames: f64) {
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+        );
+        let l: Vec<f64> = LANDED_RESET.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "landed flights' lists reset per frame: {:.0} lists in {:.2} ms by the thread that prepares submissions, after them, \
+             {:.0} lists in {:.2} ms by other threads (the late helper, woken after each landing; the send stage) \
+             (VICTORY_LAND_HELPER={}: the preparing thread leaves them to the helper)",
+            l[3],
+            l[2] / 1e6,
+            l[1],
+            l[0] / 1e6,
+            u8::from(land_by_helper()),
         );
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -5822,10 +5876,13 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        // (With the send stage its thread does it, after each send.)
-        if !send_stage::on() {
+        // (With the send stage its thread does it, after each send; with
+        // `VICTORY_LAND_HELPER` the late helper, after each landing.)
+        if !send_stage::on() && !land_by_helper() {
             let _landing = crate::timeline::span("landed lists reset and given back");
+            LANDS_FOR_SUBMIT.set(true);
             land();
+            LANDS_FOR_SUBMIT.set(false);
         }
     }
 
