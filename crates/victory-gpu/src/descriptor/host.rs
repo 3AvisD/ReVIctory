@@ -606,6 +606,19 @@ struct Flap {
     next: Option<View>,
 }
 
+/// Diagnostics: whether `view` counts as a texture for [`flap_note`]: a
+/// texture view ([`is_texture_view`]) other than the title's null view
+/// (resource 0). Capture-1: the lamp slots 331509 and 331537 were counted
+/// 150 times in 300 frames as "stopped showing a texture", but they held
+/// the title's null view in one frame and a placed buffer view (511 words of
+/// title memory) in the other: a table slot the title uses for buffers, not
+/// a texture blinking. A slot written with a buffer view that waits for a
+/// draw is no texture waiting either.
+#[cfg(feature = "diagnostics")]
+fn flap_texture(view: &View) -> bool {
+    !matches!(view, View::Shader(0, _)) && is_texture_view(view)
+}
+
 /// The slot (`heap`, `index`) whose stop [`flap_note`] just counted was
 /// written with `view`, which waits.
 #[cfg(feature = "diagnostics")]
@@ -2553,7 +2566,7 @@ impl HostHeap {
         if key == 0 || self.sampler || !flap_on() {
             return;
         }
-        let Some(view) = view_at(key as u32, (key >> 32) as u32).filter(is_texture_view) else {
+        let Some(view) = view_at(key as u32, (key >> 32) as u32).filter(flap_texture) else {
             return;
         };
         flap_note(std::ptr::from_ref(self) as usize, index, &view, why);
@@ -4285,7 +4298,7 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             #[cfg(feature = "diagnostics")]
-            if later && !self.sampler {
+            if later && !self.sampler && flap_texture(&view) {
                 self.unshown(index, shown, Unshown::Waits);
                 if flap_on() {
                     flap_next(std::ptr::from_ref(self) as usize, index, &view);
@@ -6333,6 +6346,18 @@ mod tests {
             assert!(a.two_apart >= 2);
             assert_eq!((b.times, b.why[Unshown::Away as usize]), (3, 3));
         }
+    }
+
+    /// The flap watch counts texture views only: not the title's null view
+    /// (resource 0) nor a placed buffer view (capture-1's lamp slots).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_flap_watch_leaves_out_null_and_buffer_views() {
+        assert!(!flap_texture(&View::Shader(0, None)));
+        let buffer = View::Placed(false, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0; 16]);
+        assert!(!flap_texture(&buffer));
+        let texture = View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0], [0; 16]);
+        assert!(flap_texture(&texture));
     }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
