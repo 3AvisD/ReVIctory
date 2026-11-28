@@ -190,8 +190,11 @@ if ($StreamLog) {
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
-$victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if ($Victory) { $victory = $Victory }
+# (PowerShell names are not case-sensitive: $Victory, the parameter, is
+# this same variable, so the default is taken only when none was given.)
+if (-not $Victory) { $Victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe" }
+$victory = $Victory
+Write-Host "victory.exe: $victory"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not $Warm -and -not $Shaders -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
@@ -233,7 +236,7 @@ try {
                 '0x00000001' { 'ended from outside (Task Manager and the like) or an error' }
                 default { 'see the log''s last lines' }
             }
-            $line = "victory.exe exited with $hex ($how)"
+            $line = "victory.exe exited with $hex ($how); it was $victory"
             Write-Host $line
             if ($Log) {
                 $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'")
