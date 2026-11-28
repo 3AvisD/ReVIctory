@@ -1679,6 +1679,8 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`soft_guard_quick`] off, for what this thread does.
+    pub(crate) static SOFT_QUICK_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -1764,6 +1766,16 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     tracing::info!("guards per frame: {}", guard_classes_line(frames));
+    let looks: Vec<f64> = SOFT_ALIAS_LOOKS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if looks[0] != 0.0 {
+        tracing::info!(
+            "the table's pages' other views guarded at askings, per frame (VICTORY_SOFT_GUARD_QUICK=1): {:.0} askings, {:.0} table pages \
+             shown elsewhere looked at, {:.0} of them with every other view guarded already (no claim taken, nothing changed)",
+            looks[0],
+            looks[1],
+            looks[2],
+        );
+    }
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -3381,6 +3393,131 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool, 
     if !view_guard() || end <= start {
         return Vec::new();
     }
+    if !soft_guard_quick() {
+        return guard_soft_aliases_as_before(start, end);
+    }
+    // The buffers of this thread's last call (nothing here runs another).
+    thread_local! {
+        static BUFFERS: std::cell::RefCell<(Vec<(usize, usize, usize)>, Vec<usize>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => {
+            let (pages, others) = &mut *buffers;
+            guard_soft_aliases_in(start, end, pages, others)
+        }
+        Err(_) => guard_soft_aliases_in(start, end, &mut Vec::new(), &mut Vec::new()),
+    })
+}
+
+/// Whether [`guard_soft_aliases`] goes the quick way (`VICTORY_SOFT_GUARD_QUICK=0`:
+/// as before; A/B-able by that name). The same answers and the same guards
+/// set, with less work for each page:
+/// - only the table's pages are looked up in the runtime's census, into
+///   buffers kept by the thread (before: a vector for every page of the range
+///   shown twice, the table's or not, and an ordered map looked up for each);
+/// - a table page all of whose other views are read-only by our hand, noted
+///   aliased already and claimed by nobody (or are the table's pages
+///   themselves) takes no claims: [`protect_alias`] would change nothing of
+///   them and say covered. Who opens such a view (a fault, a kernel write,
+///   [`open_given`]) holds its claim or the lock alone, and clears its aliased
+///   and read-only bits before the view can be written, telling the table's
+///   pages first ([`crate::soft::view_opened`]); who guards one stamps the
+///   table's pages before it lets go of the claim ([`stamp_soft_written`]).
+///   Bits read set with no claim held are a look made before such an opening
+///   and after such a guarding, as a claim taken first would be.
+///
+/// What it was (profile of play-20261128-012521, driving at 20-22 fps):
+/// these askings were 46 s of the refreshes' 90 s of wall time on the seven
+/// threads that refresh, and the refresh flushes the submitting thread waits
+/// for 16.8 ms a frame (101.7 ms of the threads' time).
+pub(crate) fn soft_guard_quick() -> bool {
+    #[cfg(test)]
+    if SOFT_QUICK_OFF_IN_TEST.get() {
+        return false;
+    }
+    crate::toggled!("VICTORY_SOFT_GUARD_QUICK")
+}
+
+/// Since the last frame line: [`guard_soft_aliases`] calls the quick way,
+/// the table's pages they looked at that are shown elsewhere too, and of
+/// those the pages all of whose other views were guarded already.
+static SOFT_ALIAS_LOOKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`guard_soft_aliases`] the quick way ([`soft_guard_quick`]).
+fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> Vec<(usize, bool, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (However many views show the page: a page the title maps at many
+    // addresses at once is still one page its pool writes.)
+    crate::inplace::shown_elsewhere_into(start / BLOCK * BLOCK, end, |page| crate::soft::any(page, page + BLOCK), pages, others);
+    SOFT_ALIAS_LOOKS[0].fetch_add(1, Relaxed);
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    SOFT_ALIAS_LOOKS[1].fetch_add(pages.len() as u64, Relaxed);
+    install();
+    let mut written = Vec::new();
+    let mut quiet = 0u64;
+    let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
+        for &(page, first, count) in pages.iter() {
+            let others = &others[first..first + count];
+            // Every other view guarded for the table's pages already: nothing
+            // to change, nothing to tell (see [`soft_guard_quick`]).
+            let guarded_already = |other: usize| {
+                let block = other / BLOCK;
+                (g.protected.contains(block) && g.aliased.contains(block) && !BUSY.any(block, block + 1))
+                    || crate::soft::any(block * BLOCK, (block + 1) * BLOCK)
+            };
+            if others.iter().all(|&other| guarded_already(other)) {
+                quiet += 1;
+                continue;
+            }
+            let (mut covered, mut opened) = (true, false);
+            for &other in others {
+                // Read-only since before (or a page of the table itself,
+                // which faults): nothing came through it unseen. (As found
+                // under the block's claim.)
+                let (now, guarded) = protect_alias_was(g, other / BLOCK, claims.as_deref_mut());
+                covered &= now;
+                opened |= now && !guarded;
+            }
+            if !covered || opened {
+                written.push((page, opened, covered));
+            }
+        }
+    };
+    if port_guard() {
+        let g = guards_timed_shared();
+        let mut claims = Claims::none();
+        each(&g, Some(&mut claims));
+        stamp_soft_written(&written);
+    } else {
+        let g = guards_timed();
+        each(&g, None);
+        stamp_soft_written(&written);
+    }
+    SOFT_ALIAS_LOOKS[2].fetch_add(quiet, Relaxed);
+    written
+}
+
+/// The table's pages [`guard_soft_aliases`] answers (a view of theirs
+/// opened until now, or one that cannot be guarded now) stamped, before the
+/// guards' lock and the claims of their views are let go: from the moment a
+/// view is read-only and noted so, another asking finds nothing to do for
+/// its table page (with renderer port #6, once the claim is let go) and
+/// answers from the stamps, so the stamp of what came through it while it
+/// was open must be there by then. (Stamped after, by the caller, an asking
+/// beside could miss a write made before it: the test
+/// `no_write_through_the_pool_is_lost_between_askers`.) A leaf lock.
+fn stamp_soft_written(written: &[(usize, bool, bool)]) {
+    if written.is_empty() {
+        return;
+    }
+    let pages: Vec<usize> = written.iter().map(|w| w.0 / BLOCK).collect();
+    crate::soft::stamp_now(&pages);
+}
+
+/// [`guard_soft_aliases`] as it was before [`soft_guard_quick`].
+fn guard_soft_aliases_as_before(start: usize, end: usize) -> Vec<(usize, bool, bool)> {
     // (However many views show the page: a page the title maps at many
     // addresses at once is still one page its pool writes.)
     let pairs: Vec<(usize, Vec<usize>)> = crate::inplace::shown_elsewhere_up_to(start / BLOCK * BLOCK, end, usize::MAX)
@@ -3419,23 +3556,6 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool, 
         stamp_soft_written(&written);
     }
     written
-}
-
-/// The table's pages [`guard_soft_aliases`] answers (a view of theirs
-/// opened until now, or one that cannot be guarded now) stamped, before the
-/// guards' lock and the claims of their views are let go: from the moment a
-/// view is read-only and noted so, another asking finds nothing to do for
-/// its table page (with renderer port #6, once the claim is let go) and
-/// answers from the stamps, so the stamp of what came through it while it
-/// was open must be there by then. (Stamped after, by the caller, an asking
-/// beside could miss a write made before it: the test
-/// `no_write_through_the_pool_is_lost_between_askers`.) A leaf lock.
-fn stamp_soft_written(written: &[(usize, bool, bool)]) {
-    if written.is_empty() {
-        return;
-    }
-    let pages: Vec<usize> = written.iter().map(|w| w.0 / BLOCK).collect();
-    crate::soft::stamp_now(&pages);
 }
 
 /// The runtime mapped `[at, at + len)`, a page its table showed, at a

@@ -1048,13 +1048,12 @@ mod tests {
 
     /// Threads that write the pool's pages (faulting on the guards set there
     /// on the table pages' behalf) and ask about the heap's table pages at
-    /// the same time, under renderer port #6 or not: whoever wrote a page
-    /// before asking is told of that write, by its own asking or by one that
-    /// guarded the pool again after it. (Before: an asking that found the
-    /// pool's view read-only, made so by another a moment before, answered
-    /// from stamps that other had not put in yet; two stampings of one page
-    /// could leave the older number; and a view opened by a fault between the
-    /// look at it and its claim was guarded again as if read-only all along.)
+    /// the same time, some under renderer port #6 and some not, some the
+    /// quick way (`VICTORY_SOFT_GUARD_QUICK`) and some as before: whoever
+    /// wrote a page before asking is told of that write, by its own asking
+    /// or by one that guarded the pool again after it. (The quick way takes
+    /// no claim of a view it finds guarded already; a fault opening it beside
+    /// the look must still reach the next asking.)
     #[test]
     fn no_write_through_the_pool_is_lost_between_askers() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1098,14 +1097,15 @@ mod tests {
         title_memory_soft(heap, PAGES * PAGE, true);
         crate::watch::title_memory_remapped(heap, PAGES * PAGE);
         crate::inplace::title_memory_view(heap, PAGES * PAGE, section as usize, 0);
-        for mode in 0..3u8 {
+        for mode in [2u8, 1, 0] {
             std::thread::scope(|s| {
                 for t in 0..THREADS {
                     s.spawn(move || {
-                        // 0: every other thread under renderer port #6; 1:
-                        // all of them; 2: none.
-                        crate::watch::PORT_GUARD_IN_TEST
-                            .set(mode == 1 || mode == 0 && t % 2 == 1);
+                        crate::watch::PORT_GUARD_IN_TEST.set(t % 2 == 1);
+                        // 0: all quick; 1: every other thread as before; 2:
+                        // all as before.
+                        crate::watch::SOFT_QUICK_OFF_IN_TEST
+                            .set(mode == 2 || mode == 1 && t % 4 < 2);
                         let mut last = [0u64; PAGES];
                         let mut seed = t as u64 * 7919 + u64::from(mode) * 104_729 + 1;
                         let mut next = |n: usize| {

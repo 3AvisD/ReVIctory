@@ -314,8 +314,10 @@ struct Views {
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
-    /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
+    /// (`crate::watch` guards them all). Hashed, not ordered: only looked up
+    /// one page at a time, and the refreshes' askings look up every page of
+    /// what they copy ([`shown_elsewhere_into`]), ~100,000 a frame.
+    pages: PageViews,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
@@ -325,11 +327,15 @@ struct Views {
     whole: Vec<(usize, usize)>,
 }
 
+/// [`Views::pages`]: by section and byte offset of a 64 KiB page, every
+/// address that shows it.
+type PageViews = std::collections::HashMap<(usize, u64), Vec<usize>, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
 /// Read by many threads at once (write faults, landings), changed when the
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
-    pages: BTreeMap::new(),
+    pages: PageViews::with_hasher(std::hash::BuildHasherDefault::new()),
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
@@ -448,6 +454,49 @@ pub(crate) fn shown_elsewhere_up_to(start: usize, end: usize, most: usize) -> Ve
         }
     }
     out
+}
+
+/// What [`shown_elsewhere_up_to`] says with no bound on the views, for the
+/// pages of `[start, end)` that `keep` picks (by address) and no others,
+/// into the caller's buffers (cleared first): each such page shown at other
+/// addresses too, in address order, as `(page, first, count)` in `pages`,
+/// with those addresses at `others[first..first + count]`.
+///
+/// The refreshes' askings about memory the runtime's table shows ask this of
+/// every page of what they copy (`crate::watch::guard_soft_aliases`): with
+/// a vector made for each page and an ordered map looked up for each, it was
+/// half of the refreshes' time on all threads (profile of
+/// play-20261128-012521: 31 s of 90 s, a third of it the heap's allocator).
+pub(crate) fn shown_elsewhere_into(
+    start: usize,
+    end: usize,
+    keep: impl Fn(usize) -> bool,
+    pages: &mut Vec<(usize, usize, usize)>,
+    others: &mut Vec<usize>,
+) {
+    pages.clear();
+    others.clear();
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if !keep(page) {
+                continue;
+            }
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() >= 2 {
+                let at = others.len();
+                others.extend(shown.iter().copied().filter(|&at| at != page));
+                pages.push((page, at, others.len() - at));
+            }
+        }
+    }
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
