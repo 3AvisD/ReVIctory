@@ -326,11 +326,14 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let blocks = u.bytes();
     let outside = filled.saturating_sub(u.live) + crate::tiles::given_total();
     let [buffers, bvh] = crate::shadow::vram_breakdown();
+    // (With what was measured around the swap chain and the upscaler's
+    // contexts, `crate::ledger::measured`.)
+    let measured = crate::ledger::measured_total().max(0) as u64;
     // (Saturating: counts that tests' threads move at once can wrap.)
-    let known = [targets, blocks, outside, buffers, bvh].into_iter().fold(0u64, u64::saturating_add);
+    let known = [targets, blocks, outside, buffers, bvh, measured].into_iter().fold(0u64, u64::saturating_add);
     let percent = |part: u64| (part * 100).checked_div(budget).unwrap_or(0);
     tracing::info!(
-        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB; the rest (driver, pipelines, descriptor heaps, swap chain...) {} MB; in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
+        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB; in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
         mb(budget),
         mb(line),
         target_percent(),
@@ -350,6 +353,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         mb(outside),
         mb(buffers),
         mb(bvh),
+        mb(measured),
         mb(used.saturating_sub(known)),
         since[6],
         since[7],

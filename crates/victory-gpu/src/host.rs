@@ -11349,13 +11349,18 @@ impl Host {
             };
             // FSR frame generation: FFX's swap chain in place of DXGI's
             // (said why where it is not).
-            let (framegen, swap_chain) = match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
-                Some((fg, swap_chain)) => (Some(fg), swap_chain),
-                None => (
-                    None,
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
-            };
+            // (What the swap chain takes of the card is counted in the
+            // ledger's line: `crate::ledger::measured`.)
+            let made = crate::ledger::measured("the swap chain (and frame generation's)", || {
+                Ok::<_, windows::core::Error>(match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
+                    Some((fg, swap_chain)) => (Some(fg), swap_chain),
+                    None => (
+                        None,
+                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    ),
+                })
+            });
+            let (framegen, swap_chain) = made?;
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

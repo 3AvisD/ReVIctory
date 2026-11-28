@@ -177,6 +177,56 @@ pub(crate) fn note(object: &impl Interface, slot: usize, bytes: u64, what: impl 
     }
 }
 
+/// What the system counted of the card's own memory before and after work
+/// whose objects are made elsewhere (the FidelityFX upscaler's own textures,
+/// made by its DLL; the swap chain's buffers, made by DXGI), by a name: the
+/// sum of the changes (MB can go either way: a context destroyed is
+/// measured too) and how many times. Other threads make and free memory
+/// meanwhile, so one look is an estimate; these are made once or seldom, at
+/// quiet moments (a resolution change, a menu).
+static MEASURED: Mutex<Vec<(String, i64, u64)>> = Mutex::new(Vec::new());
+
+/// Runs `f`, and counts what the card's own memory in use changed by
+/// meanwhile under `name` ([`MEASURED`]), when the ledger is on and the
+/// host has a card.
+pub(crate) fn measured<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let host = on().then(crate::host::host).flatten();
+    let before = host.and_then(|h| h.video_memory()).map(|m| m[1]);
+    let out = f();
+    if let (Some(before), Some(after)) = (before, host.and_then(|h| h.video_memory()).map(|m| m[1])) {
+        let change = after as i64 - before as i64;
+        let mut measured = lock(&MEASURED);
+        match measured.iter_mut().find(|m| m.0 == name) {
+            Some(m) => {
+                m.1 += change;
+                m.2 += 1;
+            }
+            None => measured.push((name.to_owned(), change, 1)),
+        }
+        tracing::info!(
+            what = name,
+            mb = change >> 20,
+            "the card's own memory in use changed meanwhile (VICTORY_VRAM_LEDGER: made outside the layer's own makers)"
+        );
+    }
+    out
+}
+
+/// The bytes [`measured`] counted in all (those of them still alive, as far
+/// as their destruction was measured too).
+pub(crate) fn measured_total() -> i64 {
+    lock(&MEASURED).iter().map(|m| m.1).sum()
+}
+
+/// [`MEASURED`] for the ledger's line.
+fn measured_list() -> String {
+    let measured = lock(&MEASURED);
+    if measured.is_empty() {
+        return "none".into();
+    }
+    measured.iter().map(|(name, bytes, n)| format!("{name} {} MB ({n} looks)", bytes >> 20)).collect::<Vec<_>>().join(", ")
+}
+
 /// One maker's part: its name, whether the card's own memory, objects
 /// alive, their bytes, the most bytes at once, objects made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,12 +308,13 @@ pub(crate) fn line() -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
-        "video memory by what made it (VICTORY_VRAM_LEDGER): the card's own {:.0} MB noted: {}; the PC's shared with the card {:.0} MB noted: {}; the largest alive: {}",
+        "video memory by what made it (VICTORY_VRAM_LEDGER): the card's own {:.0} MB noted: {}; the PC's shared with the card {:.0} MB noted: {}; the largest alive: {}; measured around work that makes its objects elsewhere (the card's own memory in use before and after): {}",
         mb(local),
         list(true),
         mb(shared),
         list(false),
         if big.is_empty() { "none of 16 MB or more".into() } else { big },
+        measured_list(),
     ))
 }
 

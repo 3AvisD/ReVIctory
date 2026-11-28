@@ -14,6 +14,14 @@ pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())
 }
 
+/// Runs `f` (work that makes objects on the host device outside this
+/// crate, a provider's context), and counts what the card's own memory in
+/// use changed by meanwhile under `name` in the memory ledger
+/// (`VICTORY_VRAM_LEDGER`).
+pub fn measured_card<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    crate::ledger::measured(name, f)
+}
+
 /// The active host list for one synchronous external recording call.
 pub struct Recording<'a>(&'a crate::host::HostList);
 
