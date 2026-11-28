@@ -323,6 +323,41 @@ case. Not tried: a range analysis that proves divisors away from 0 (most of
 the remaining tests), and f16 arithmetic as DXIL halves instead of rounded
 f32 (84,000 conversions, small).
 
+## Capture-3 (fourth pass, 2026-11-28)
+
+`D:\victory-captures\capture-3` (daylight, `-Fast -Stream -SoftPages`,
+precise barriers, builder off; 21 submissions, 318 lists, 29 lists not
+recorded whole), `diag` build, `--awake --loops 9`, the game closed. The
+unchanged frame: 55.3 to 57.5 ms on the card, of it
+`CS_ScreenProbes_ActivateRays` 24.6 ms (the replay's, as in the third pass);
+busy without it ~28 ms. Ours: argument clamps 0.66 ms (193), compare passes
+0.61 ms (46), 2,589 barrier calls 2.19 ms.
+
+| experiment | saving, ms | what |
+|---|---:|---|
+| `--skip-shader "(traces)"` (13 programs, 17 dispatches) | 0.09 (busy 0.15) | the trace passes with no structure to hit cost next to nothing; the picture changes (49.8 dB) as nothing writes what a miss writes. Not worth a switch: candidate H1 of `title-patch-candidates.md` (7.9 ms and more) was with the builder on |
+| `--skip-hash-passes` | 0.65 | as in the first pass |
+| `--skip-clamps` | 0.94 | upper bound (draws read arguments kept from a first run) |
+| `--merge-barriers` (624 calls joined) | 1.20 | the picture the same (83.1 dB, unchanged 82.8) |
+| `--merge-barriers` with `VICTORY_REPLAY_MERGE_QUIET=1` (293 calls) | **1.34** | what `VICTORY_JOIN_BARRIERS_MORE` joins: as much as all 624 |
+
+Of the 624 barrier calls with no work before the next one: 144 take a depth
+target from depth writes to shader reads and back with only root constants
+set between (a draw's table showing its own depth target; on this card such
+a change of a depth target is a decompression), 39 a buffer from unordered
+access to shader reads and back, 64 of other resources have a pipeline and
+root signature between, 23 root constants; 301 come right after one another
+on other resources (the host's own passes call `ResourceBarrier` directly:
+uploads, twins, clamps). `VICTORY_JOIN_BARRIERS_MORE=1` (`host/rec.rs`, with
+`VICTORY_JOIN_BARRIERS=1`; off by default, not yet measured in game) folds a
+held change of a resource with the next (`A -> B -> C` is `A -> C`; there and
+back is nothing, or a wait for unordered writes) and keeps barriers held
+while a draw sets its root signature, pipeline, heaps and constants
+(`Rec::quiet`). To measure it in game, both sides in one run (a `diag`
+build, uncapped so that a faster side shows):
+
+    scripts\play.ps1 -Fast -Stream -SoftPages -Log -Exe <exe> -More @{VICTORY_AB='20,VICTORY_JOIN_BARRIERS_MORE'; VICTORY_FRAME_INTERVAL_MS='0'}
+
 ## The hang that blocked these measurements
 
 Every replay of capture-2 lost the card while loading, before a line was
