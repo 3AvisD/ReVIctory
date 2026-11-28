@@ -72,6 +72,9 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Title pipelines the early list names (once it is read: the overlay's
+/// startup card counts [`EARLY`] against it).
+pub(crate) static EARLY_LISTED: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -855,6 +858,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        EARLY_LISTED.store(set.len() as u64, Ordering::Relaxed);
         *used = Some(set);
     }
     used

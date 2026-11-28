@@ -991,6 +991,139 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     open
 }
 
+/// What the startup card says: from the first present until the title
+/// draws its world (`host/panel.rs` decides when).
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Startup {
+    /// Seconds since the process began.
+    pub(crate) elapsed: f32,
+    /// Shaders found in the cache and translated, and how many a second
+    /// became ready lately.
+    pub(crate) shaders: (u64, u64),
+    pub(crate) shaders_per_s: f64,
+    /// Title pipelines started early, and how many the early list names.
+    pub(crate) early: (u64, u64),
+    /// Host pipelines made or loaded, those still being made, and those
+    /// compiled afresh (not from a cache).
+    pub(crate) pipelines_ready: u64,
+    pub(crate) making: u64,
+    pub(crate) compiled: u64,
+    /// Bytes the title's DirectStorage reads delivered, and lately a second.
+    pub(crate) data: u64,
+    pub(crate) data_per_s: f64,
+    /// Draws in the title's frames lately.
+    pub(crate) draws: u64,
+    /// 1 shown; down to 0 as it goes.
+    pub(crate) opacity: f32,
+}
+
+/// The step the start is at, and its progress (0..1) where a total is known.
+pub(crate) fn startup_step(s: &Startup) -> (String, Option<f32>) {
+    let mb = |b: f64| b / 1e6;
+    let pipelines_total = s.pipelines_ready + s.making;
+    if s.making > 16 || (s.making > 0 && s.compiled > 0) {
+        let progress = (pipelines_total > 0).then(|| s.pipelines_ready as f32 / pipelines_total as f32);
+        return (format!("Compiling pipelines: {} left", s.making), progress);
+    }
+    if s.shaders_per_s > 20.0 {
+        let (hits, translated) = s.shaders;
+        let progress = (s.early.1 > 0).then(|| (s.pipelines_ready as f32 / s.early.1 as f32).min(1.0));
+        let text = if s.early.1 > 0 {
+            format!("Preparing shaders: {} ready ({translated} translated) · pipelines {} of {}", hits + translated, s.pipelines_ready.min(s.early.1), s.early.1)
+        } else {
+            format!("Preparing shaders: {} ready ({translated} translated)", hits + translated)
+        };
+        return (text, progress);
+    }
+    if s.data_per_s > 1e6 {
+        return (format!("The game is loading its data: {:.0} MB read, {:.0} MB/s", mb(s.data as f64), mb(s.data_per_s)), None);
+    }
+    if s.elapsed < 1.5 && s.draws == 0 && s.shaders == (0, 0) {
+        return ("Starting the GPU".to_owned(), None);
+    }
+    if s.shaders == (0, 0) && s.pipelines_ready == 0 {
+        return ("Loading the pipeline cache".to_owned(), None);
+    }
+    ("The game is starting".to_owned(), None)
+}
+
+/// A line on the caches: warm, or a first start that takes long.
+pub(crate) fn startup_caches(s: &Startup) -> (&'static str, Color32) {
+    if s.shaders.1 > 64 || s.compiled > 32 {
+        ("First start or a new translator: shaders and pipelines are being made, this can take a few minutes.", AMBER)
+    } else if s.shaders.0 > 0 || s.pipelines_ready > 0 {
+        ("Caches warm: shaders and pipelines from earlier runs.", TEAL)
+    } else {
+        ("Reading the caches.", DIM)
+    }
+}
+
+/// The startup card, centred in the lower third.
+pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
+    let screen = ctx.content_rect();
+    let time = ctx.input(|i| i.time) as f32;
+    egui::Area::new(egui::Id::new("victory startup"))
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -screen.height() * 0.16))
+        .interactable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(s.opacity.clamp(0.0, 1.0));
+            egui::Frame::new()
+                .fill(Color32::from_rgba_premultiplied(8, 9, 18, 215))
+                .stroke(Stroke::new(1.0f32, gray_alpha(255, 18)))
+                .corner_radius(14.0)
+                .inner_margin(Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.set_width(460.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                        vertical_gradient(ui.painter(), mark, PINK, ORANGE);
+                        ui.label(RichText::new("Starting VIctory").size(16.0).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let t = s.elapsed.max(0.0) as u32;
+                            ui.label(RichText::new(format!("{}:{:02}", t / 60, t % 60)).size(14.0).color(DIM));
+                        });
+                    });
+                    let (text, progress) = startup_step(s);
+                    ui.label(RichText::new(text).size(13.5).color(TEXT));
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 2.5, gray_alpha(255, 16));
+                    match progress {
+                        Some(done) => {
+                            let fill = Rect::from_min_size(rect.min, vec2(rect.width() * done.clamp(0.0, 1.0), rect.height()));
+                            if fill.width() >= 1.0 {
+                                gradient(p, fill, PINK, ORANGE);
+                            }
+                        }
+                        None => {
+                            // A band that runs along the bar.
+                            let width = rect.width() * 0.3;
+                            let x = rect.left() - width + (time * 0.45).fract() * (rect.width() + width);
+                            let band = Rect::from_min_max(pos2(x.max(rect.left()), rect.top()), pos2((x + width).min(rect.right()), rect.bottom()));
+                            if band.width() >= 1.0 {
+                                gradient(p, band, PINK.gamma_multiply(0.3), ORANGE);
+                            }
+                        }
+                    }
+                    let (hits, translated) = s.shaders;
+                    ui.label(
+                        RichText::new(format!(
+                            "shaders {} · pipelines {} ready · data {:.1} GB read",
+                            hits + translated,
+                            s.pipelines_ready,
+                            s.data as f64 / 1e9
+                        ))
+                        .size(11.0)
+                        .color(FAINT),
+                    );
+                    let (caches, color) = startup_caches(s);
+                    ui.label(RichText::new(caches).size(11.0).color(color));
+                });
+        });
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1050,6 +1183,32 @@ pub(crate) mod tests {
         let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
         assert_eq!(lines, ["17.0 of 16.0 GiB budget", "capacity 24.0 GiB · shared 0.5 GiB"]);
         assert_eq!(video_memory_lines(None, None, Some(0))[0], "N/A of N/A GiB budget");
+    }
+
+    #[test]
+    fn the_start_says_its_step() {
+        let mut s = Startup { elapsed: 0.5, ..Default::default() };
+        assert_eq!(startup_step(&s), ("Starting the GPU".to_owned(), None));
+        s.elapsed = 3.0;
+        assert_eq!(startup_step(&s).0, "Loading the pipeline cache");
+        s.shaders = (900, 4);
+        s.shaders_per_s = 500.0;
+        s.early = (3000, 4000);
+        s.pipelines_ready = 1000;
+        let (text, progress) = startup_step(&s);
+        assert_eq!(text, "Preparing shaders: 904 ready (4 translated) · pipelines 1000 of 4000");
+        assert_eq!(progress, Some(0.25));
+        s.making = 300;
+        s.compiled = 5;
+        assert_eq!(startup_step(&s), ("Compiling pipelines: 300 left".to_owned(), Some(1000.0 / 1300.0)));
+        s.making = 0;
+        s.shaders_per_s = 0.0;
+        s.data = 2_000_000_000;
+        s.data_per_s = 300e6;
+        assert_eq!(startup_step(&s), ("The game is loading its data: 2000 MB read, 300 MB/s".to_owned(), None));
+        assert_eq!(startup_caches(&s).1, TEAL);
+        s.shaders.1 = 2000;
+        assert_eq!(startup_caches(&s).1, AMBER);
     }
 
     #[test]

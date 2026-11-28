@@ -953,6 +953,9 @@ impl Lanes {
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
         *busy += started.elapsed();
+        // The overlay's startup card says how much the title has read.
+        #[cfg(windows)]
+        victory_gpu::overlay::feed::add_data_read(u64::from(job.request.destination_size));
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();

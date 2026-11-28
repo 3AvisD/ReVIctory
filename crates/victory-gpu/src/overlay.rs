@@ -33,6 +33,13 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OVERLAY").is_none_or(|v| v != "0"))
 }
 
+/// Whether a card says what the start is doing, from the first present
+/// until the title draws its world (`VICTORY_STARTUP_CARD`, on unless `0`).
+pub(crate) fn startup_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    enabled() && *ON.get_or_init(|| std::env::var_os("VICTORY_STARTUP_CARD").is_none_or(|v| v != "0"))
+}
+
 /// The HUD is shown.
 static HUD: AtomicBool = AtomicBool::new(false);
 /// The menu is open (and has the input).

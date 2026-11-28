@@ -788,12 +788,13 @@ pub(crate) fn trim_library() {
 }
 
 /// For the overlay: host pipelines made, loaded and started early since the
-/// start, and by where they came from (count, us in all, longest us).
+/// start, and the early list's length; and by where they came from (count,
+/// us in all, longest us).
 #[cfg(windows)]
-pub(crate) fn library_counts() -> ([u64; 3], [[u64; 3]; 4]) {
+pub(crate) fn library_counts() -> ([u64; 4], [[u64; 3]; 4]) {
     use std::sync::atomic::Ordering::Relaxed;
     (
-        [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), library::EARLY.load(Relaxed)],
+        [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), library::EARLY.load(Relaxed), library::EARLY_LISTED.load(Relaxed)],
         library::PATHS.each_ref().map(|p| p.each_ref().map(|v| v.load(Relaxed))),
     )
 }
