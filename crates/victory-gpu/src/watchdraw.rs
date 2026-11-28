@@ -279,15 +279,21 @@ fn look(taken: Vec<(u64, Read)>) {
         }
         let kind = read.kind();
         let counts = &COUNTS[parity][kind];
+        // A copy's range shaders of flights not landed yet may write (an
+        // unordered view's, declared by this submission or an earlier one):
+        // looked at all the same, the card's bytes left out
+        // ([`look_written`]).
+        let mut under = false;
         let (from, n) = match &read {
             Read::Copy(shadow, address, len, _) => {
                 let Some((_, start, size)) = shadow.watch_view() else {
                     continue;
                 };
                 let (from, to) = ((*address).max(start as usize), (address + len).min((start + size) as usize));
-                if from >= to || shadow.writes_pending_in(from, to) {
+                if from >= to {
                     continue;
                 }
+                under = shadow.writes_pending_in(from, to);
                 (from, (to - from).min(1 << 20))
             }
             Read::InPlace(a, n, _) => (*a, (*n).min(1 << 20)),
@@ -299,7 +305,13 @@ fn look(taken: Vec<(u64, Read)>) {
         if let Read::Copy(_, _, _, what) | Read::InPlace(_, _, what) = &read
             && motion_on()
         {
-            note_motion(frame, what, &title);
+            note_motion(frame, what, &title, false);
+        }
+        if under {
+            if let Read::Copy(shadow, _, _, what) = &read {
+                look_written(frame, shadow, from, &title, what);
+            }
+            continue;
         }
         counts[0].fetch_add(1, Relaxed);
         if by[parity].len() < 4096 {
@@ -340,6 +352,67 @@ fn look(taken: Vec<(u64, Read)>) {
     }
     let frame = crate::frame::current();
     seen.retain(|_, v| v[0].0 + 120 > frame);
+}
+
+/// Since the last summary, by frame parity, of the watched reads of copies
+/// in ranges shaders of flights not landed yet may write (unordered views,
+/// which [`look`] once left out): ranges looked at, of them with title bytes
+/// the copy the card reads does not have, those bytes, and bytes left out as
+/// the card's (it changed them since the snapshot).
+static WRITTEN: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+static WRITTEN_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// A watched read of `shadow` at `from` (title bytes `title`, read by
+/// `what`) lies in a range shaders may write. Bytes of the title's that the
+/// copy the card reads lacks are said (`Shadow::unlike_beside_shader_writes`):
+/// a CPU write that did not reach a buffer the card reads through an
+/// unordered view, such as the face network's controls. With
+/// `VICTORY_WATCH_MOTION` the copy's values are followed too, beside the
+/// title's.
+fn look_written(frame: u64, shadow: &Arc<Shadow>, from: usize, title: &[u8], what: &What) {
+    let parity = (frame & 1) as usize;
+    let counts = &WRITTEN[parity];
+    let Some(found) = shadow.unlike_beside_shader_writes(from, title) else {
+        return;
+    };
+    let Some((data, start, _)) = shadow.watch_view() else { return };
+    // SAFETY: inside the copy's CPU side (`unlike_beside_shader_writes`
+    // checked the range).
+    let copy = unsafe { std::slice::from_raw_parts(data.add(from - start as usize), title.len()) };
+    counts[0].fetch_add(1, Relaxed);
+    counts[3].fetch_add(found.card as u64, Relaxed);
+    if motion_on() {
+        note_motion(frame, what, copy, true);
+    }
+    let Some(at) = found.first else { return };
+    counts[1].fetch_add(1, Relaxed);
+    counts[2].fetch_add(found.missing as u64, Relaxed);
+    let told = WRITTEN_TOLD.fetch_add(1, Relaxed);
+    if told >= 60 && !told.is_power_of_two() {
+        return;
+    }
+    let word = |b: &[u8]| {
+        let w = at & !3;
+        b.get(w..w + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let entry = what.entry.map_or_else(String::new, |(stage, root, dword)| format!("{stage}:{root}:{dword}"));
+    tracing::warn!(
+        frame,
+        parity,
+        view = what.kind,
+        format = what.format,
+        entry,
+        copy = shadow.id(),
+        address = format_args!("{from:#x}"),
+        bytes = title.len(),
+        missing = found.missing,
+        cards = found.card,
+        first = format_args!("+{at:#x}"),
+        title = format_args!("{:#010x}", word(title)),
+        held = format_args!("{:#010x}", word(copy)),
+        story = %shadow.stale_story(from + at),
+        "watched draw (VICTORY_WATCH_DRAW): a range it reads through a view shaders may write lacks bytes the title wrote, after the submission's refreshes (bytes the card changed are left out)"
+    );
 }
 
 /// The first 32 bytes, as hex words.
@@ -441,6 +514,12 @@ fn summary() {
         draws[0], draws[1]
     );
     tracing::info!("watched draws (VICTORY_WATCH_DRAW), places read in one parity of frames alone: {only}");
+    let written = WRITTEN.each_ref().map(|p| p.each_ref().map(|c| c.swap(0, Relaxed)));
+    tracing::info!(
+        "watched draws (VICTORY_WATCH_DRAW), copies read in ranges shaders may write (unordered views) [looked at, lacking title bytes, bytes lacking, bytes left out as the card's]: even frames {:?}, odd frames {:?}",
+        written[0],
+        written[1]
+    );
     if motion_on() {
         motion_summary(last, frame);
     }
@@ -662,20 +741,22 @@ impl Track {
     }
 }
 
-/// The views followed, by (program, stage, root parameter, dword).
-type Motions = std::collections::BTreeMap<(u32, u8, u8, u32), Motion>;
+/// The views followed, by (program, stage, root parameter, dword, and
+/// whether the values are the card's copy's rather than title memory's).
+type Motions = std::collections::BTreeMap<(u32, u8, u8, u32, bool), Motion>;
 static MOTIONS: Mutex<Motions> = Mutex::new(std::collections::BTreeMap::new());
 
 /// A watched program's table view (`what`), read by a list recorded in
-/// `frame`, holds `title` in title memory.
-fn note_motion(frame: u64, what: &What, title: &[u8]) {
+/// `frame`, holds `title` in title memory (`copy`: in the host copy the card
+/// reads, for a view shaders may write, [`look_written`]).
+fn note_motion(frame: u64, what: &What, title: &[u8], copy: bool) {
     let Some((stage, root, dword)) = what.entry else {
         return;
     };
     if title.is_empty() || title.len() > MOTION_MOST {
         return;
     }
-    let key = (what.program, stage, root, dword);
+    let key = (what.program, stage, root, dword, copy);
     let mut all = MOTIONS.lock().unwrap_or_else(|e| e.into_inner());
     if all.len() >= 512 && !all.contains_key(&key) {
         return;
@@ -693,7 +774,7 @@ fn note_motion(frame: u64, what: &What, title: &[u8]) {
 fn motion_summary(last: u64, frame: u64) {
     let all = std::mem::take(&mut *MOTIONS.lock().unwrap_or_else(|e| e.into_inner()));
     let names = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for ((program, stage, root, dword), m) in all.iter().take(64) {
+    for ((program, stage, root, dword, copy), m) in all.iter().take(96) {
         let name = names.get(*program as usize).map_or("?", String::as_str);
         for (number, track) in m.tracks.iter().enumerate() {
             let (held, moved, widest) = track.spread(MOTION_BY);
@@ -701,6 +782,7 @@ fn motion_summary(last: u64, frame: u64) {
             tracing::info!(
                 program = name,
                 entry = format_args!("{stage}:{root}:{dword}"),
+                of = if *copy { "the copy the card reads" } else { "title memory" },
                 track = number,
                 view = m.what.kind,
                 format = m.what.format,
@@ -931,7 +1013,8 @@ static STALE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 /// Since the summary: ranges looked at, of them unlike title memory, of
 /// those found stale (unlike twice in a row, title bytes unchanged), bytes
 /// compared; ranges left out (not in the table's pages nor view memory, at
-/// level 1), ranges left out under shader writes not landed yet.
+/// level 1); of those looked at, ranges under shader writes not landed yet
+/// (compared beside the bytes the card changed).
 static STALE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static STALE_TOLD: AtomicU64 = AtomicU64::new(0);
 
@@ -949,10 +1032,9 @@ fn look_stale(taken: Vec<Stale>) {
         if from >= to {
             continue;
         }
-        if s.shadow.writes_pending_in(from, to) {
-            STALE_COUNTS[5].fetch_add(1, Relaxed);
-            continue;
-        }
+        // Under shader writes not landed yet (an unordered view's range):
+        // looked at too, the bytes the card changed left out.
+        let under = s.shadow.writes_pending_in(from, to);
         let table = crate::soft::any(from, to);
         let view = crate::inplace::cover(from, to - from) != crate::inplace::Cover::None;
         if level < 2 && !table && !view {
@@ -970,8 +1052,13 @@ fn look_stale(taken: Vec<Stale>) {
         let copy = unsafe { std::slice::from_raw_parts(data.add(lo - start), n) };
         STALE_COUNTS[0].fetch_add(1, Relaxed);
         STALE_COUNTS[3].fetch_add(n as u64, Relaxed);
+        STALE_COUNTS[5].fetch_add(u64::from(under), Relaxed);
         let hash = hash(&title);
-        let found = unlike(&title, copy);
+        let found = if under {
+            s.shadow.unlike_beside_shader_writes(lo, &title).and_then(|u| u.first.map(|at| (at, u.missing)))
+        } else {
+            unlike(&title, copy)
+        };
         let row = entry.row(found.is_some(), hash, window, submission);
         *entry = StaleSeen { hash, unlike: found.is_some(), row, submission, frame: s.frame, window };
         let Some((at, bytes)) = found else { continue };
@@ -1065,7 +1152,7 @@ fn stale_summary() {
     }
     let c = STALE_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     tracing::info!(
-        "stale reads (VICTORY_STALE_DRAW), frames {last}-{frame}: {} buffer ranges looked at ({:.1} MB compared), {} unlike title memory once (the title wrote them since the refresh), {} stale (unlike twice in a row, title bytes unchanged); left out: {} not in the table's pages nor view memory, {} under shader writes not landed yet",
+        "stale reads (VICTORY_STALE_DRAW), frames {last}-{frame}: {} buffer ranges looked at ({:.1} MB compared), {} unlike title memory once (the title wrote them since the refresh), {} stale (unlike twice in a row, title bytes unchanged); left out: {} not in the table's pages nor view memory; {} of those looked at lie under shader writes not landed yet (the bytes the card changed left out)",
         c[0],
         c[3] as f64 / 1e6,
         c[1],

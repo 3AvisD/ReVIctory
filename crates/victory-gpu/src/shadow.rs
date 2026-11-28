@@ -1410,6 +1410,78 @@ mod relay_tests {
     }
 }
 
+/// What [`Shadow::unlike_beside_shader_writes`] found: the first byte (from
+/// the range's start) of the title's that is not in the copy, how many such
+/// bytes there are, and how many bytes were left out as the card's.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Unlike {
+    pub(crate) first: Option<usize>,
+    pub(crate) missing: usize,
+    pub(crate) card: usize,
+}
+
+/// `title` against `copy`, byte by byte. In `busy` (offsets: ranges shaders
+/// of flights may be writing) a byte is the card's where it differs from the
+/// copy's snapshot (`held`: offsets and the snapshot's bytes there), or where
+/// no snapshot says; any other byte unlike title memory is missing from the
+/// copy.
+#[cfg(any(test, feature = "diagnostics"))]
+fn unlike_beside(title: &[u8], copy: &[u8], busy: &[(usize, usize)], held: &[(usize, usize, &[u8])]) -> Unlike {
+    let mut out = Unlike::default();
+    for (i, (&t, &c)) in title.iter().zip(copy).enumerate() {
+        let in_busy = busy.iter().any(|&(a, e)| a <= i && i < e);
+        if in_busy {
+            let mut known = false;
+            let mut card = false;
+            for &(a, e, snap) in held {
+                if a <= i && i < e {
+                    known = true;
+                    card |= snap[i - a] != c;
+                }
+            }
+            if card || !known {
+                out.card += usize::from(card || t != c);
+                continue;
+            }
+        }
+        if t != c {
+            out.first.get_or_insert(i);
+            out.missing += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod unlike_tests {
+    use super::{Unlike, unlike_beside};
+
+    /// Where shaders may be writing, a byte the card changed since the
+    /// snapshot is the card's; one it did not change and the title did is
+    /// missing from the copy, as anywhere else.
+    #[test]
+    fn title_bytes_missing_under_declared_writes_are_told_from_the_cards() {
+        let snap = [1u8; 8];
+        // Declared: 2..8. The card wrote 3; the title wrote 5 and 0, and
+        // the copy has neither.
+        let mut copy = [1u8; 8];
+        copy[3] = 9;
+        let mut title = [1u8; 8];
+        title[3] = 1;
+        title[5] = 7;
+        title[0] = 4;
+        let u = unlike_beside(&title, &copy, &[(2, 8)], &[(2, 8, &snap[2..8])]);
+        assert_eq!(u, Unlike { first: Some(0), missing: 2, card: 1 });
+        // No snapshot to say: the declared bytes are left out.
+        let u = unlike_beside(&title, &copy, &[(2, 8)], &[]);
+        assert_eq!(u, Unlike { first: Some(0), missing: 1, card: 2 });
+        // Nothing declared: every byte is compared.
+        assert_eq!(unlike_beside(&title, &copy, &[], &[]), Unlike { first: Some(0), missing: 3, card: 0 });
+        assert_eq!(unlike_beside(&copy, &copy, &[], &[]), Unlike::default());
+    }
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -4979,6 +5051,59 @@ impl Shadow {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn watch_view(&self) -> Option<(*const u8, u64, u64)> {
         (self.place.is_none() && !self.gpu_only && !self.data.is_null()).then_some((self.data.cast_const(), self.start, self.len))
+    }
+
+    /// Diagnostics (`crate::watchdraw`): title memory from `from` on, as
+    /// just read into `title`, against the copy's CPU side, also where
+    /// shaders of flights not landed yet may be writing. There a byte the
+    /// card changed since the snapshot (a copy in the PC's memory, which
+    /// the card writes in place) is the card's and left out; any other byte
+    /// unlike title memory is one of the title's that did not reach what
+    /// the card reads. A copy in the card's memory: its CPU side holds no
+    /// shader writes until they land (into title memory too), so all of it
+    /// is compared. `None` for a copy that is no watched view
+    /// ([`Shadow::watch_view`]) or a range outside it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn unlike_beside_shader_writes(&self, from: usize, title: &[u8]) -> Option<Unlike> {
+        let (data, start, len) = self.watch_view()?;
+        let (start, end) = (start as usize, (start + len) as usize);
+        if from < start || from + title.len() > end || title.is_empty() {
+            return None;
+        }
+        let at = from - start;
+        let busy: Vec<(usize, usize)> = if self.card.is_some() {
+            Vec::new()
+        } else {
+            let to = from + title.len();
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&(a, e)| a < to && e > from)
+                .map(|&(a, e)| (a.max(from) - from, e.min(to) - from))
+                .collect()
+        };
+        // As `merge_under_writes` holds them while it puts the title's bytes
+        // into the copy and the snapshot: never seen half done.
+        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        // The snapshot's bytes of the declared ranges, the only ones it sets
+        // (`Shadow::writing`, `take_snapshots`): none without a snapshot.
+        let snapshot = before.as_ref().filter(|s| s.capacity() >= len as usize).map(|s| s.as_ptr());
+        let held: Vec<(usize, usize, &[u8])> = busy
+            .iter()
+            .filter_map(|&(a, e)| {
+                // SAFETY: the snapshot has room for the copy's length and
+                // holds the bytes of every declared range at the copy's
+                // offsets; its lock is held.
+                snapshot.map(|s| (a, e, unsafe { std::slice::from_raw_parts(s.add(at + a), e - a) }))
+            })
+            .collect();
+        // SAFETY: inside the copy's CPU side (checked above); a flight's
+        // shaders may write it meanwhile (a copy in the PC's memory), and
+        // each byte read is one it held at some moment.
+        let copy = unsafe { std::slice::from_raw_parts(data.add(at), title.len()) };
+        Some(unlike_beside(title, copy, &busy, &held))
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
