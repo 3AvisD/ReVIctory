@@ -498,6 +498,87 @@ Tests: `soft::tests::every_change_of_a_table_page_reaches_the_copies_and_the_tex
 checks each source end to end (a copy's asking, and the texture pass told).
 Keep it passing when a source is added.
 
+## Residency: the card's memory against the budget (`VICTORY_VRAM_POLICY`)
+
+**What the console does.** The title owns residency. Physical pages are
+mapped into its virtual ranges and taken out again by the title itself
+(`XMem` page mapping, and on the queue `CopyPageMappingsX` /
+`CopyPageMappingsBatchX` from a page pool and `ClearPageMappingsX`). There
+is no paging by the system and no budget that moves: what is mapped is in
+memory, and a texture whose pages are cleared is gone, contents and all.
+The only residency query in `d3d12_xs.h` is for DXGI surfaces. So a title
+texture's pages being mapped *is* the title's residency decision, and the
+layer mirrors it: a host copy of a texture the title fills is a cache of
+title memory, let go when its memory goes (`texture_slot_gone`) and
+whenever the card needs the room, and made again from title memory at its
+next use.
+
+**What the PC does.** Windows gives the process a budget of the card's
+memory (`IDXGIAdapter3::QueryVideoMemoryInfo`, local) that other programs
+shrink while the title runs: 15.4 GB at the start of the 2026-11-28
+sessions, 11.2 to 12.2 GB minutes later. Past it the system moves memory to
+the PC's and the card reads it over the bus (12-15 fps, play-20261127-233336
+at 99 %). Memory in the PC's shared with the card (non-local: upload,
+read-back and shared buffers, the windows of title memory, 6-7 GB in the
+soft-pages sessions) has a budget of its own and does not take the card's.
+
+**Where the card's memory went** (play-20261127-233336, 11,858 MB in use of
+11,875): targets, depth and textures the card writes 4,609 MB; blocks of
+textures the title fills 2,944 MB; card copies of buffers 762 MB, ray
+tracing arenas 80 MB; the rest 3,462 MB, of which the ledger noted 850 MB of
+the layer's other card buffers, leaving 2,617 MB the ledger did not note
+(the driver, 4,200 host pipelines, descriptor heaps, the swap chain, the
+upscaler's own textures). With `VICTORY_WAITING_AGAIN` making every texture
+written into a slot again, the targets were 4.3 GB in 1,170 copies against
+2.6 GB in 734 without; the saved FSR profile (4K output) added 2.1 GB.
+
+**The design.** Three classes, each with its own rule:
+
+1. *The host's own* (targets, depth, textures the card writes): their
+   contents exist on the host alone, so they are never let go while the
+   title holds them; they get the high residency priority (`keep_first`) so
+   the system moves them out last, and are made only when a pass renders or
+   copies into them, or a slot writes them. A slot that only reads one does
+   not make it (`VICTORY_WAITING_AGAIN_TARGETS=1` does): it would be empty.
+2. *Caches of title memory* (textures the title fills, in blocks): drained
+   to a line under the budget as it is now (`VICTORY_VRAM_TARGET_PERCENT`,
+   85), asked again within a tenth of a second of the system saying the
+   budget changed (`RegisterVideoMemoryBudgetChangeNotificationEvent`).
+   Over the line, copies nothing holds go, those that empty a block first,
+   then the least lately used (`vram::plan`, `drain_order`).
+3. *Everything else the layer makes*: noted by maker in the ledger
+   (`VICTORY_VRAM_LEDGER`); what is made outside the layer (the swap
+   chain, FidelityFX contexts) is measured around its call
+   (`ledger::measured`).
+
+Under pressure, in this order, and never someone else's bytes:
+
+- *Fewer levels first*: from the line a new copy of a streamed placed
+  texture gets at most 512 texels a side, from where new textures stop
+  (`resource::room`, 90 %) 256 (`resource::pressure_side`). The title writes
+  the view again as it streams levels in; once the card is back under the
+  line the textures made small are made due and get their levels
+  (`draw::regrow_small`).
+- *Made small rather than held back*: on a full card a texture the title
+  fills whose copy at those levels takes at most `VICTORY_FULL_SMALL_KB`
+  (1,024) is made all the same (64 MB a pass at most, never past the budget
+  itself): the right texture, blurrier.
+- *Evict, then refuse*: a texture held back asks the next sweep to let go of
+  as much of copies nothing holds and nothing used for half a second
+  (`VICTORY_EVICT_FOR_ROOM`, `vram::urgent`); it is looked at again when the
+  card has room.
+- *The stand-in, never another texture*: while it waits, a slot shows the
+  gray stand-in, not the texture of the same description it showed before
+  (`VICTORY_FULL_STANDIN`; `VICTORY_KEEP_SHOWN_FULL=1` brings that back).
+  Of the same description is most often another texture streamed into the
+  place: roads showed other roads' surfaces in play-20261128-011753.
+
+**What to read in the log.** The policy's line every five seconds (budget,
+the line, in use and its percentage, each class, "the rest"); the residency
+line under it (copies made and left waiting by `VICTORY_WAITING_AGAIN`,
+textures made small, sweeps for room, slots given the stand-in); with the
+ledger, what each maker holds and what was measured.
+
 ## Second sweep: every value as the compiler sees it
 
 The first audit read the headers by eye. The second compiled them: a
