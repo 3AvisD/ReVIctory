@@ -934,6 +934,11 @@ fn full_small_bytes() -> u64 {
     }) << 10
 }
 
+/// [`full_small_bytes`] in KiB, for the log.
+pub(crate) fn full_small_kb() -> u64 {
+    full_small_bytes() >> 10
+}
+
 /// What one pass may make of [`small_on_full_card`] copies in all.
 const FULL_SMALL_A_PASS: u64 = 64 << 20;
 
