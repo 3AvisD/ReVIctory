@@ -602,6 +602,18 @@ struct Flap {
     why: [u32; 5],
     last: u64,
     view: View,
+    /// The view it was written with that waited, the last time.
+    next: Option<View>,
+}
+
+/// The slot (`heap`, `index`) whose stop [`flap_note`] just counted was
+/// written with `view`, which waits.
+#[cfg(feature = "diagnostics")]
+fn flap_next(heap: usize, index: u32, view: &View) {
+    let mut flaps = FLAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = flaps.as_mut().and_then(|f| f.get_mut(&(heap, index))) {
+        f.next = Some(view.clone());
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -619,7 +631,7 @@ fn flap_note(heap: usize, index: u32, view: &View, why: Unshown) {
     let mut flaps = FLAPS.lock().unwrap_or_else(|e| e.into_inner());
     let flaps = flaps.get_or_insert_with(std::collections::HashMap::new);
     if flaps.len() < 200_000 {
-        let f = flaps.entry((heap, index)).or_insert_with(|| Flap { times: 0, two_apart: 0, why: [0; 5], last: 0, view: view.clone() });
+        let f = flaps.entry((heap, index)).or_insert_with(|| Flap { times: 0, two_apart: 0, why: [0; 5], last: 0, view: view.clone(), next: None });
         f.times += 1;
         f.two_apart += u32::from(f.last != 0 && frame == f.last + 2);
         f.why[why as usize] += 1;
@@ -638,6 +650,15 @@ fn flap_note(heap: usize, index: u32, view: &View, why: Unshown) {
         .iter()
         .take(16)
         .map(|((_, index), f)| {
+            let next = match &f.next {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => format!(
+                    "; then written with a view of texture {r:#x} (host copy {})",
+                    if crate::resource::host_waits(*r as crate::object::This) { "not made" } else { "made" }
+                ),
+                Some(View::Placed(_, _, desc)) => format!("; then written with a placed view at {:#x}", u64::from(desc[10]) | u64::from(desc[11]) << 32),
+                Some(_) => "; then written with another view".into(),
+                None => String::new(),
+            };
             let what = match &f.view {
                 View::Placed(_, resource, desc) => format!(
                     "placed {:#x} {}x{} format {}",
@@ -649,7 +670,7 @@ fn flap_note(heap: usize, index: u32, view: &View, why: Unshown) {
                 View::Shader(r, _) => format!("resource {r:#x}"),
                 _ => "other".into(),
             };
-            format!("slot {index}: {} times ({} two frames apart), why [waits, after upload, new later, away, stale] {:?}, {what}", f.times, f.two_apart, f.why)
+            format!("slot {index}: {} times ({} two frames apart), why [waits, after upload, new later, away, stale] {:?}, it showed {what}{next}", f.times, f.two_apart, f.why)
         })
         .collect();
     tracing::info!(
@@ -4260,6 +4281,9 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if later && !self.sampler {
                 self.unshown(index, shown, Unshown::Waits);
+                if flap_on() {
+                    flap_next(std::ptr::from_ref(self) as usize, index, &view);
+                }
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
