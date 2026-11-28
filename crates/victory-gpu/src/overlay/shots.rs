@@ -213,13 +213,14 @@ fn every_tab_is_drawn_and_written() {
             ui::menu(ctx, &stats, &mut state, true, &mut actions);
         };
         let rgb = render(host, (width, height), &mut [(&back, &mut draw_back), (&front, &mut draw_front)]);
-        // The menu's card colour is there, right of the middle.
+        // The centered menu's dusk-plum backdrop covers the middle of the frame
+        // (clearly darker/cooler than the bright sunset sky behind it).
         let at = |x: u32, y: u32| {
             let i = ((y * width + x) * 3) as usize;
             [rgb[i], rgb[i + 1], rgb[i + 2]]
         };
-        let menu = at(width - 300, 300);
-        assert!(menu.iter().all(|&c| c < 90), "the menu's night at {menu:?}");
+        let menu = at(width / 2, height / 2);
+        assert!(menu[0] < 180 && menu[1] < 120 && menu[2] < 160, "the menu's dusk-plum backdrop at {menu:?}");
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).unwrap();
             let path = folder.join(format!("overlay-{name}.png"));
