@@ -28,6 +28,8 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+#[cfg(windows)]
+mod minidump;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
@@ -56,6 +58,8 @@ mod windows;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+#[cfg(windows)]
+pub use minidump::{watch_for_hangs, write_dumps_to};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
