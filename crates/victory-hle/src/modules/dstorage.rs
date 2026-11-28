@@ -1983,8 +1983,11 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 }
 
 /// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called),
+/// and the GDK's gen9 header has (with the newer queue interfaces' event
+/// set and second query after them, so that a call to either logs instead
+/// of jumping past the table).
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1997,6 +2000,8 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    missing::<12> as *const (),   // 0x60 set an event
+    missing::<13> as *const (),   // 0x68 queue info, newer
 ]);
 
 pub(crate) fn module() -> HleModule {
