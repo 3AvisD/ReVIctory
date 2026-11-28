@@ -96,6 +96,34 @@
 //! (0) raises what is darker than that share of the estimate. It needs the
 //! estimate (`VICTORY_AMBIENT=<share>`, not a constant) and is off while
 //! the builder runs.
+//!
+//! Out of doors only where the title's light is the sky's
+//! (`VICTORY_REFLECT_SKYLIT`, on). Glowing eyes in cutscenes (capture-1 of
+//! D:, a dim, warm room with a window): eyes are lit in the title's tiled
+//! lighting by their own material program
+//! (`TL_PS_NoDir_PBR_MATERIAL_EYE_WETNESS`, list 200) and then
+//! `PS_SSSResolve`; the first reads, at its pixel, the reflections the
+//! lighting reads (#2335, copied from the resolve's #2930) and the diffuse
+//! light (#2345). The eye is smooth, so its reflection is a traced ray's,
+//! and without rays a miss: the resolve left (3.56, 8.44, 21.6) at the left
+//! eye, the sky, while the diffuse light there was a warm (0.13, 0.11,
+//! 0.09). The bound above did not act: the title's typical light was 0.094
+//! against a screen's slow mean of 0.245 (ratio 0.38: its screen traces find
+//! the lamp-lit room), so the view counted as out of doors. A view's own
+//! light against the screen's does not tell a lit room from out of doors;
+//! against the sky it does: out of doors the title's probes' rays that miss
+//! see the sky, so their light is a fair part of its sky probe's (the cube
+//! `CS_RayMiss` samples, at `SKY_PROBE` of the resolve's table; its robust
+//! mean over all directions). Capture-2 (street at sunset): 0.75 against a
+//! probe of 1.64, 0.46; the cutscene: 0.094 against 50.4, 0.0019. So both
+//! "out of doors" rules (sky in the view, the title's light) count only by
+//! that share (from 0.02 to 0.06: `sky_lit` in the passes). In the cutscene
+//! the eye's reflection is bounded to (0.22, 0.52, 1.34), its lit value
+//! goes from (0.30, 0.37, 0.84) to (0.11, 0.10, 0.11), and the street at
+//! sunset is as before (the replayer's `--reflect 1` and `1,2,0,1,0`). The
+//! direction's own share of sky (the window) still keeps the title's value.
+//! `0` or `off` (and the overlay's "Reflections: sky-lit test") gives the
+//! rules as before; with no probe found in the table the test is left out.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -152,6 +180,10 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// read) and where it reads the scene's depth (capture-2, list 218).
 pub(crate) const REFLECTED: [(u8, u32); 2] = [(1, 128), (1, 144)];
 pub(crate) const REFLECT_DEPTH: (u8, u32) = (0, 752);
+/// Where the reflections' resolve has the title's sky probe (a cube,
+/// R9G9B9E5; the program for the rays that miss, `CS_RayMiss`, reads it at
+/// the same place of its table): capture-1 of D:, list 189, #3156.
+pub(crate) const SKY_PROBE: (u8, u32) = (0, 832);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -295,9 +327,10 @@ mod live {
     /// button).
     pub(crate) fn reset() {
         use crate::live::{AMBIENT_AIR, AMBIENT_JUMP, AMBIENT_RADIUS, AMBIENT_SETTLE_MS};
-        use crate::live::{REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST};
+        use crate::live::{REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST, REFLECT_SKYLIT};
         AMBIENT_LEVEL.store(AMBIENT_LEVEL.start());
         AMBIENT_SHADED.store(AMBIENT_SHADED.start());
+        REFLECT_SKYLIT.store(REFLECT_SKYLIT.start());
         for v in [
             &AMBIENT_STRENGTH,
             &AMBIENT_RADIUS,
@@ -405,7 +438,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4), DescriptorTable(SRV(t1)), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -425,12 +458,22 @@ const SOURCE: &str = r#"
 // 0.40 at night, capture-1; indoors it leaves black).
 #define OUT_FROM 0.1
 #define OUT_TO 0.25
+// Where in `stats` the light of the title's sky probe is (`sky_share`: its
+// robust mean as RGB, and 1 when it was read), and the title's own light
+// against it from which on that light is the sky's, and from which on
+// altogether (`sky_lit`).
+#define PROBE_AT 208
+#define PROBE_N 256
+#define LIT_FROM 0.02
+#define LIT_TO 0.06
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt;
 };
+// (The reflections' passes have no use for `fresh`: there it is 1 when the
+// sky probe is read and the sky-lit test is on, `VICTORY_REFLECT_SKYLIT`.)
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -459,6 +502,20 @@ float title_light() {
 float outdoors() {
     float shown = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
     return smoothstep(OUT_FROM, OUT_TO, title_light() / shown);
+}
+
+// The title's own light is the sky's, as a share: a fair part of the light
+// its sky probe gives (what every ray that misses returns, scaled), as out
+// of doors, where its probes' rays that miss see the sky (0.46 at sunset,
+// capture-2). Indoors its resolve leaves black, or only what its screen
+// traces find of the room and its lamps: 0.0019 in the cutscene of
+// capture-1 (D:), whose room counted as out of doors by `outdoors()` and
+// kept the sky in its reflections (glowing blue eyes). 1 when the probe was
+// not read (the test off, or no probe found in the resolve's table).
+float sky_lit() {
+    float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
+    if (sky_probe.w <= 0.0) return 1.0;
+    return smoothstep(LIT_FROM, LIT_TO, title_light() / max(dot(sky_probe.rgb, LUMA), 1e-6));
 }
 
 // The garbage of the probes' memory on AMD: magenta.
@@ -806,6 +863,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef SKY
+// The title's sky probe (R9G9B9E5 cube): what its program for the rays that
+// miss (`CS_RayMiss`) returns, more or less.
+TextureCube<float3> sky_probe : register(t1);
+SamplerState smooth : register(s0);
+
+// Directions spread evenly over the sphere (a Fibonacci spiral).
+float3 probe_dir(uint i) {
+    float z = 1.0 - (float(i) + 0.5) * (2.0 / PROBE_N);
+    float r = sqrt(saturate(1.0 - z * z));
+    float a = float(i) * 2.399963;
+    return float3(r * cos(a), z, r * sin(a));
+}
+float3 probe_at(uint i) {
+    float3 c = max(sky_probe.SampleLevel(smooth, probe_dir(i), 0.0), 0.0);
+    return any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+}
+
 // At the 160x90 points, as `gather` weighs the cells: the share of them
 // that is sky (seen at the far plane), as a mean and a direction.
 [RootSignature(RS)]
@@ -853,6 +927,26 @@ void sky_share(uint3 at : SV_DispatchThreadID) {
             }
         }
         sky[PX * PY + band] = float4(counted > 0.0 ? clear / counted : -1.0, counted, low, high);
+    }
+    // The light of the sky probe over all directions (`sky_lit`): a mean of
+    // PROBE_N samples, none counting for more than eight times their median
+    // (the sun's disc, if the probe has it, does not make the sky bright).
+    if (band == BANDS) {
+        float4 found = 0;
+        if (fresh > 0.0) {
+            uint bins[BINS];
+            for (uint o = 0; o < BINS; o++) bins[o] = 0;
+            for (uint i = 0; i < PROBE_N; i++) bins[octave(dot(probe_at(i), LUMA))] += 1;
+            float top = 8.0 * max(quantile(bins, 0.5), 1e-6);
+            float3 sum = 0;
+            for (uint j = 0; j < PROBE_N; j++) {
+                float3 c = probe_at(j);
+                float l = dot(c, LUMA);
+                sum += l > top ? c * (top / l) : c;
+            }
+            found = float4(sum / PROBE_N, 1.0);
+        }
+        stats.Store4(PROBE_AT, asuint(found));
     }
 }
 #endif
@@ -913,11 +1007,15 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     }
     // (constant below 0: not so, for the frame replayer's comparisons: as
     // when looking down at the road, no sky in the view.)
-    if (constant >= 0.0) open = max(open, smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
+    // Either only where the title's own light is the sky's (`sky_lit`): a
+    // room with a window that shows sky, or whose lamps its screen traces
+    // find, is not out of doors.
+    float lit = sky_lit();
+    if (constant >= 0.0) open = max(open, lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
     // Out of doors by the title's own light too, which does not go when the
     // sky leaves the view (constant -2: not so either, to see what the bound
     // does indoors).
-    if (constant > -1.5) open = max(open, outdoors());
+    if (constant > -1.5) open = max(open, lit * outdoors());
     float3 was = unpack(light[p]);
     float has = dot(was, LUMA);
     // No less than `most` times the title's own typical light either.
@@ -1031,18 +1129,32 @@ pub(crate) const TITLE_AT: usize = 192;
 /// below 1 while the light rises).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) const SCALE_AT: usize = 200;
+/// Where the light of the title's sky probe is (`f32` red, green, blue, and
+/// 1 when it was read): the replayer's report.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) const PROBE_AT: usize = 208;
 
 /// The root constants of the reflections' passes: the estimate's share,
 /// the most and the least, for a picture of that size.
+#[cfg(test)]
 pub(crate) fn reflect_words(level: f32, most: f32, least: f32, size: [u32; 2]) -> [u32; 15] {
-    reflect_words_gated(level, most, least, size, 1.0)
+    reflect_words_gated(level, most, least, size, 1.0, true)
 }
 
 /// The same, and what says the view is out of doors, where the title's
 /// reflections stay: above 0 (always so in a run) sky in the view or the
 /// title's own light; 0 only the title's own light (as when looking down at
-/// the road); below 0 nothing (what the bound does indoors).
-pub(crate) fn reflect_words_gated(level: f32, most: f32, least: f32, size: [u32; 2], outdoors: f32) -> [u32; 15] {
+/// the road); below 0 nothing (what the bound does indoors). `skylit`: either
+/// counts only where the title's own light is the sky's (`sky_lit` in the
+/// passes; the sky probe must be bound at root parameter 7).
+pub(crate) fn reflect_words_gated(
+    level: f32,
+    most: f32,
+    least: f32,
+    size: [u32; 2],
+    outdoors: f32,
+    skylit: bool,
+) -> [u32; 15] {
     let mut words = [0u32; 15];
     let gate = if outdoors > 0.0 {
         0.0
@@ -1058,6 +1170,7 @@ pub(crate) fn reflect_words_gated(level: f32, most: f32, least: f32, size: [u32;
     words[7] = size[1];
     words[9] = most.to_bits();
     words[10] = least.to_bits();
+    words[13] = if skylit { 1.0f32 } else { 0.0 }.to_bits();
     words
 }
 
@@ -1133,6 +1246,9 @@ pub(crate) struct Views {
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
+    /// The title's sky probe, for [`Role::Reflect`] (the sky-lit test,
+    /// `VICTORY_REFLECT_SKYLIT`); none: the test is left out.
+    pub(crate) probe: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1187,8 +1303,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     list.keep(&pass.skies);
     let words = if role == Role::Reflect {
-        use crate::live::{REFLECT_LEAST, REFLECT_MOST};
-        reflect_words(reflect, REFLECT_MOST.get().max(0.0), REFLECT_LEAST.get().max(0.0), views.size)
+        use crate::live::{REFLECT_LEAST, REFLECT_MOST, REFLECT_SKYLIT};
+        let skylit = REFLECT_SKYLIT.get() && views.probe.is_some();
+        reflect_words_gated(reflect, REFLECT_MOST.get().max(0.0), REFLECT_LEAST.get().max(0.0), views.size, 1.0, skylit)
     } else {
         let [strength, radius] = shade();
         let floats = [level, constant, strength, radius, 0.1, 0.45];
@@ -1221,6 +1338,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(6, pass.skies.GetGPUVirtualAddress());
+        // (Read only with the sky-lit test on, which needs the probe.)
+        if role == Role::Reflect {
+            l.SetComputeRootDescriptorTable(7, views.probe.unwrap_or(views.depth));
+        }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1343,7 +1464,8 @@ mod tests {
         // past the light probe's sums, in the 256 bytes they have.
         assert!(SOURCE.contains(&format!("#define TITLE_AT {TITLE_AT}\n")));
         assert!(SOURCE.contains(&format!("#define SCALE_AT {SCALE_AT}\n")));
-        const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= SCALE_AT && SCALE_AT + 4 <= 256) };
+        assert!(SOURCE.contains(&format!("#define PROBE_AT {PROBE_AT}\n")));
+        const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= SCALE_AT && SCALE_AT + 4 <= PROBE_AT && PROBE_AT + 16 <= 256) };
     }
 
     #[test]
@@ -1357,6 +1479,9 @@ mod tests {
         assert_eq!(f32::from_bits(words[0]), 0.7);
         assert_eq!((words[6], words[7]), (2560, 1440));
         assert_eq!((f32::from_bits(words[9]), f32::from_bits(words[10])), (2.0, 0.25));
+        assert_eq!(f32::from_bits(words[13]), 1.0);
+        let old = reflect_words_gated(0.7, 2.0, 0.25, [2560, 1440], 1.0, false);
+        assert_eq!(f32::from_bits(old[13]), 0.0);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

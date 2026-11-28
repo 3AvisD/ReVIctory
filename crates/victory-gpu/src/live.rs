@@ -151,6 +151,14 @@ pub(crate) static REFLECT_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_
 pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_LEAST", || {
     env_f32("VICTORY_REFLECT_STANDIN_LEAST").filter(|v| *v >= 0.0).unwrap_or(0.0)
 });
+/// The reflections' stand-in counts a view as out of doors (where the
+/// title's reflections stay) only where the title's own diffuse light is
+/// the sky's, a fair part of what its sky probe gives (`crate::ambient`,
+/// `VICTORY_REFLECT_SKYLIT`; on, `0` or `off`: by sky in the view or the
+/// title's light against the screen's alone, as before).
+pub(crate) static REFLECT_SKYLIT: LiveBool = LiveBool::new("VICTORY_REFLECT_SKYLIT", || {
+    std::env::var("VICTORY_REFLECT_SKYLIT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
 
 #[cfg(windows)]
 fn reflect_at_start() -> f32 {
@@ -300,7 +308,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 19] = [
+    static ENTRIES: [Entry; 20] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -369,6 +377,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Reflection floor",
             description: "What is darker than this share of the light from the reflected direction is raised to it (reflections left black). 0: none.",
             kind: number(&REFLECT_LEAST, 0.0, 2.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Reflections: sky-lit test",
+            description: "A view keeps the title's sky in its reflections (as out of doors) only where the game's own diffuse light is the sky's. Off: a room whose lamps light the screen, or with a window, may count as out of doors, and smooth surfaces there (eyes, glossy floors) reflect the sky.",
+            kind: Kind::Bool(&REFLECT_SKYLIT),
             apply: None,
         },
         Entry {

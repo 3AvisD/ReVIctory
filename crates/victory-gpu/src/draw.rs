@@ -3781,7 +3781,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECT_DEPTH, REFLECTED, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECT_DEPTH, REFLECTED, Role, SKY_PROBE, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3808,11 +3808,24 @@ impl State {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        // The title's sky probe, for the reflections' sky-lit test: a cube
+        // of R9G9B9E5 (six slices) where the resolve's table has it.
+        let probe = (role == Role::Reflect)
+            .then(|| entry(ResourceType::Srv, SKY_PROBE))
+            .flatten()
+            .filter(|(p, _)| {
+                p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
+            })
+            .map(|(_, handle)| handle);
+        if role == Role::Reflect && probe.is_none() {
+            once!("no sky probe for the reflections' sky-lit test: another table");
+        }
         crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
+            probe,
         })
     }
 

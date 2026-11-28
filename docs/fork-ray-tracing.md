@@ -231,8 +231,27 @@ at sunset: 74.9 dB against the replay without it, which differs from itself by
 ~70 dB between runs); without that rule (the replay's `--reflect 1,2,0,0`, what
 it does indoors) the metal pole and the shaded truck reflect the warm street
 around instead of a pink sky (33 dB, 4.4 % of pixels). It needs the estimate
-(`VICTORY_AMBIENT=<share>`). Not yet seen indoors: a capture in a house is
-wanted.
+(`VICTORY_AMBIENT=<share>`).
+
+Indoors, the out-of-doors rules failed in a cutscene (capture-1 of D:, a dim,
+warm room with a window; characters' eyes a glowing blue-white strip, right
+with the builder on). Eyes are lit by their material's tiled-lighting program
+(`TL_PS_NoDir_PBR_MATERIAL_EYE_WETNESS`, then `PS_SSSResolve`), which reads
+the reflections image at its pixel: the eye is smooth, its reflection a traced
+ray's, and without rays a miss, the sky (3.56, 8.44, 21.6 at the left eye,
+against a warm diffuse light of 0.13, 0.11, 0.09). The bound did not act
+because the title's typical light (0.094: its screen traces find the lamp-lit
+room) was 0.38 of the screen's slow mean, so the view counted as out of doors.
+Against the title's sky probe (the cube `CS_RayMiss` samples, at (0, 832) of
+the resolve's table; its mean over all directions, no sample above eight times
+the median) the two differ by two orders: the street at sunset (capture-2) 0.75
+against 1.64, 0.46; the cutscene 0.094 against 50.4, 0.0019. Now both rules
+(sky in the view, the title's light) count only by that share, from 0.02 to
+0.06 (`VICTORY_REFLECT_SKYLIT`, on; the overlay's "Reflections: sky-lit
+test"). The eye's reflection is bounded to (0.22, 0.52, 1.34) and its lit
+value goes from (0.30, 0.37, 0.84) to (0.11, 0.10, 0.11); capture-2 is as with
+the rule before (66.0 and 65.9 dB against the unchanged replay with this
+build's `--ambient recorded`; the indoor bound alone, 37 dB).
 
 The estimate's depth was the stencil's view until 2026-11-28: at (0, 464) of
 the resolve's table the title has the stencil plane of the depth buffer
@@ -248,9 +267,10 @@ shade corners (`VICTORY_AMBIENT_SHADE`, F8 turns them off).
 | `VICTORY_REFLECT_STANDIN=<share>` | on, the estimate times `<share>` (unset, 0: the title's reflections) |
 | `VICTORY_REFLECT_STANDIN_MOST=<multiple>` | the most a pixel reflects, times the estimate for its direction (2) |
 | `VICTORY_REFLECT_STANDIN_LEAST=<multiple>` | darker than that times the estimate is raised to it (0: never) |
+| `VICTORY_REFLECT_SKYLIT` | on: a view counts as out of doors only where the title's own light is a fair part of its sky probe's; `0` or `off`: by sky in the view or the title's light against the screen's alone, as before |
 
 The frame replayer puts it into a capture recorded with `VICTORY_AMBIENT`:
-`victory replay <capture> --reflect <share>[,<most>[,<least>[,<outdoors>]]]`,
+`victory replay <capture> --reflect <share>[,<most>[,<least>[,<outdoors>[,<skylit>]]]]`,
 with `--ambient-depth 688` for captures made before the depth fix.
 
 ## Where to look
