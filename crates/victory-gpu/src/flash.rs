@@ -711,6 +711,62 @@ pub(crate) fn presented() {
     }
 }
 
+/// What a list's executions out of one host copy did: executions, of them
+/// empty, work, the least and greatest argument address.
+type ListSum = (u32, u32, u64, u64, u64);
+
+/// The executions of the pipelines in `of` summed by list and host copy of
+/// the arguments, in the lists' order.
+fn sums(frame: &FrameAgg, of: &[usize]) -> BTreeMap<(u32, u64, u8), ListSum> {
+    let mut out: BTreeMap<(u32, u64, u8), ListSum> = BTreeMap::new();
+    for (&(pipeline, at), s) in &frame.execs {
+        if of.contains(&pipeline) {
+            let e = out.entry((s.list, s.copy, s.bits)).or_insert((0, 0, 0, u64::MAX, 0));
+            e.0 += 1;
+            e.1 += u32::from(s.work == 0);
+            e.2 += s.work;
+            e.3 = e.3.min(at);
+            e.4 = e.4.max(at);
+        }
+    }
+    out
+}
+
+/// Logs where the flagged pipelines' executions of `f` and of both
+/// neighbours lie: the lists (in the order they ran in) and the host copies
+/// their arguments were read from. Empty ones all in one copy's range point
+/// at the arguments, empty ones spread alike over all of them at what the
+/// culling read. Then every pipeline's share, flagged or not, as what is
+/// left over says what kind of thing went.
+fn by_list(frames: &BTreeMap<u64, FrameAgg>, f: u64, found: &[Dropped]) {
+    let of: Vec<usize> = found.iter().map(|d| d.pipeline).collect();
+    for (which, k) in [("before", f - 1), ("lost", f), ("after", f + 1)] {
+        let frame = &frames[&k];
+        for ((list, copy, bits), (execs, empty, work, least, most)) in sums(frame, &of) {
+            let l = frame.lists.get(list as usize);
+            tracing::warn!(
+                "flash watch:   [{which} f{k}] list {list} of {} (submitted f{}, ran by f{}): {execs} executions, {empty} empty, work {work},                  arguments {least:#x}..{most:#x}, copy {copy} ({})",
+                frame.lists.len(),
+                l.map_or(0, |l| l.submitted),
+                l.map_or(0, |l| l.ran),
+                copy_text(bits),
+            );
+        }
+    }
+    let (b, n, a) = (&frames[&(f - 1)], &frames[&f], &frames[&(f + 1)]);
+    let mut all: Vec<(usize, u64, u64, u64, u32)> = n
+        .pipes
+        .iter()
+        .map(|(&p, x)| (p, b.pipes.get(&p).map_or(0, |y| y.work), x.work, a.pipes.get(&p).map_or(0, |y| y.work), x.kind))
+        .filter(|&(_, wb, _, wa, _)| wb.min(wa) >= 16)
+        .collect();
+    all.sort_by_key(|&(_, wb, ..)| std::cmp::Reverse(wb));
+    for (p, wb, wn, wa, kind) in all.into_iter().take(60) {
+        let name = label_of(p).map_or_else(|| "unnamed".into(), |l| l.0);
+        tracing::warn!("flash watch:   [all] kind {kind} {wb} / {wn} / {wa} ({:.0} %) {name}", wn as f64 * 100.0 / wb.min(wa) as f64);
+    }
+}
+
 /// Looks at frame `f` (it and both neighbours complete) and logs it if a
 /// pipeline lost its work.
 fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
@@ -729,8 +785,25 @@ fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
     if veg + veg_missing > 0 {
         COUNTS[2].fetch_add(1, Relaxed);
     }
+    // A frame that lost indirect work of two vegetation pipelines or more is
+    // what is looked for: it is told in full, whatever else was told before
+    // (the 200 told of the others are soon used up: what the title's CPU side
+    // leaves out varies from frame to frame).
     static TOLD: AtomicU64 = AtomicU64::new(0);
-    if TOLD.fetch_add(1, Relaxed) >= 200 {
+    static TOLD_VEGETATION: AtomicU64 = AtomicU64::new(0);
+    let lost = veg >= 2;
+    if lost {
+        if TOLD_VEGETATION.fetch_add(1, Relaxed) < 100 {
+            tracing::warn!(
+                "flash watch: VEGETATION LOST in frame {f} (at {:.2} s), event {}, A/B {}: {veg} vegetation pipelines of {}",
+                n.ms as f64 / 1e3,
+                TOLD_VEGETATION.load(Relaxed),
+                crate::ab::label(crate::ab::bits()),
+                found.len(),
+            );
+            by_list(frames, f, &found);
+        }
+    } else if TOLD.fetch_add(1, Relaxed) >= 200 {
         return;
     }
     if !missing.is_empty() {
@@ -789,7 +862,7 @@ fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
         a.waits[1],
     );
     let jobs = u64::from(crate::indirect::batch::Shape::current().jobs * crate::indirect::batch::SLOT);
-    for (d, (label, veg)) in found.iter().zip(&labels).take(8) {
+    for (d, (label, veg)) in found.iter().zip(&labels).take(if lost { 40 } else { 8 }) {
         tracing::warn!(
             "flash watch:   {}{label} kind {}: work {} / {} / {}, executions {} / {} / {}, empty {} / {} / {}",
             if *veg { "[veg] " } else { "" },
@@ -871,6 +944,20 @@ mod tests {
         // A drop in one neighbour alone is no flash.
         let later = pipes(&[(1, 10, 40, 300)]);
         assert!(dropped(&before, &now, &later, 0.6).is_empty());
+    }
+
+    /// Executions are summed by list and the arguments' host copy, of the
+    /// pipelines asked for alone.
+    #[test]
+    fn executions_are_summed_by_list_and_copy() {
+        let seen = |list: u32, copy: u64, work: u64| Seen { work, place: Place::Unread, copy, bits: 0, list, words: [0; 3] };
+        let mut frame = FrameAgg::default();
+        frame.execs.insert((1, 0x100), seen(0, 7, 10));
+        frame.execs.insert((1, 0x120), seen(0, 7, 0));
+        frame.execs.insert((1, 0x900), seen(2, 8, 0));
+        frame.execs.insert((2, 0x140), seen(0, 7, 99));
+        let got: Vec<_> = sums(&frame, &[1]).into_iter().collect();
+        assert_eq!(got, vec![((0, 7, 0), (2, 1, 10, 0x100, 0x120)), ((2, 8, 0), (1, 1, 0, 0x900, 0x900))]);
     }
 
     #[test]
