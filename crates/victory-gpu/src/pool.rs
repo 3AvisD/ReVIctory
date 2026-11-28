@@ -30,7 +30,13 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// buffers are always this; blocks of textures [`block`].
 const BLOCK: u64 = 64 << 20;
 
-/// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 64; 16 or 32).
+/// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 32; 16 or 64).
+///
+/// 32 since play-20261128-014226: blocks of 64 MiB held 1,564 MB of holes
+/// in 3,968 MB, 1,288 MB of them in blocks under half full, at 94 % of the
+/// budget; with 32 and the evacuation (`play.ps1 -Memory`) the same play
+/// stood at about 90 %. Textures of more than a block have memory of their
+/// own, and a dozen blocks made ahead are half the bytes.
 ///
 /// A block goes back to the system only once its last texture went. In
 /// session play-20261127-165235 78 blocks (4,992 MB) held 2,307 MB of
@@ -44,11 +50,11 @@ pub(crate) fn block() -> u64 {
     *SIZE.get_or_init(|| block_for(std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok())))
 }
 
-/// [`block`] for a setting in MiB: 16, 32 or 64, 64 for anything else.
+/// [`block`] for a setting in MiB: 16, 32 or 64, 32 for anything else.
 fn block_for(mb: Option<u64>) -> u64 {
     match mb {
         Some(mb @ (16 | 32 | 64)) => mb << 20,
-        _ => BLOCK,
+        _ => 32 << 20,
     }
 }
 
@@ -1451,11 +1457,12 @@ mod tests {
 
     #[test]
     fn the_block_size_is_one_of_three() {
-        assert_eq!(block_for(None), 64 << 20);
+        assert_eq!(block_for(None), 32 << 20);
         assert_eq!(block_for(Some(32)), 32 << 20);
         assert_eq!(block_for(Some(16)), 16 << 20);
-        assert_eq!(block_for(Some(48)), 64 << 20);
-        assert_eq!(block_for(Some(8)), 64 << 20);
+        assert_eq!(block_for(Some(64)), 64 << 20);
+        assert_eq!(block_for(Some(48)), 32 << 20);
+        assert_eq!(block_for(Some(8)), 32 << 20);
         assert_eq!(spare_kept(BLOCK), SPARE_KEPT);
         assert_eq!(spare_kept(32 << 20), 2 * SPARE_KEPT);
         // The room kept as spares is bytes: twice the blocks of half the size.

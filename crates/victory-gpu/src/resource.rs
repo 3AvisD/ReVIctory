@@ -2352,6 +2352,81 @@ fn block_census() {
     }
 }
 
+/// Moves the copies of whole sparse blocks into fuller ones
+/// (`crate::vram::repack_order`, `VICTORY_POOL_REPACK`), at most a block's
+/// bytes every half second: each such copy is replaced as one with more
+/// levels is ([`want_level`]), and its slots are made due
+/// (`descriptor::host::remapped`) so the texture pass makes the new one,
+/// fills it (from the old one on the card where title memory holds what it
+/// was filled from) and shows it once that has run. Copies the slots of a
+/// draw read through a table are made anew by that draw's list.
+#[cfg(windows)]
+fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if !crate::vram::repack_on()
+        || block == 0
+        || now < last + 500
+        || u128::from(used) * 100 < u128::from(budget) * 80
+        || sparse_holes < 4 * block
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let live = crate::pool::live_by_block();
+    let all = textures();
+    let mut copies: Vec<crate::vram::Movable> = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle` (the table's lock is held).
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, _)) = made.as_ref() else { continue };
+        let Some(b) = crate::pool::block_of(&host.texture) else { continue };
+        if !live.get(b).is_some_and(|&l| l > 0 && l < block / 2) {
+            continue;
+        }
+        let movable = r.host.placed.load(Relaxed)
+            && host.tiled.is_none()
+            && !crate::texture::host_wrote(at)
+            && host.prefill.lock().is_ok_and(|p| p.is_none());
+        copies.push(crate::vram::Movable { at, block: b, bytes: host.bytes, movable });
+    }
+    let (chosen, emptied) = crate::vram::repack_order(&copies, &live, block, budget, used, sparse_holes, block);
+    let mut moved = 0u64;
+    let mut due: Vec<(u64, u64)> = Vec::new();
+    for at in chosen {
+        // SAFETY: as above.
+        let r = unsafe { &*(at as *const Resource) };
+        // (Not one whose memory is another target's: its copy comes from
+        // that target, `alias_of`.)
+        if alias_of(at as This).is_some() {
+            continue;
+        }
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(old) = made.take() else { continue };
+        moved += old.0.bytes;
+        // Under the lock, as in `want_level`.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        *r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(&old.0));
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        drop(made);
+        due.push((r.data() as u64, footprint(&r.desc).map_or(1, |f| f.size)));
+        crate::vram::REPACKED[0].fetch_add(1, Relaxed);
+    }
+    drop(all);
+    crate::vram::REPACKED[1].fetch_add(moved, Relaxed);
+    crate::vram::REPACKED[2].fetch_add(emptied, Relaxed);
+    for (at, len) in due {
+        crate::descriptor::host::remapped(at as usize, len as usize);
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2415,6 +2490,9 @@ pub(crate) fn let_go_idle() {
             {
                 plan = evacuate;
             }
+            // (`VICTORY_POOL_REPACK`: the copies of sparse blocks that a slot
+            // or a list holds are moved into fuller ones, `repack_sparse`.)
+            repack_sparse(budget, used, pool.sparse_holes, pool.block);
             // (`VICTORY_EVICT_FOR_ROOM`: and what textures held back for want
             // of room asked for, `crate::vram::urgent`.)
             let wanted = crate::vram::take_wanted();

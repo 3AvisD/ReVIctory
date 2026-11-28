@@ -130,10 +130,90 @@ pub(crate) struct Plan {
 }
 
 /// Whether sparse blocks of textures are emptied under the line too
-/// (`VICTORY_POOL_EVACUATE=1`; off): [`evacuation`].
+/// (`VICTORY_POOL_EVACUATE`, on; `0`: off): [`evacuation`]. It lets go only
+/// of copies nothing holds and nothing used for five seconds, which come
+/// back from title memory at their next use; it was `-Memory`'s alone.
 pub(crate) fn evacuate_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_EVACUATE").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_POOL_EVACUATE")
+}
+
+/// Whether the copies in sparse blocks that a slot or a list holds are moved
+/// into fuller blocks from 80 % of the budget (`VICTORY_POOL_REPACK`, on;
+/// `0`: off): [`repack_order`].
+///
+/// In play-20261128-014226 the blocks held 3,968 MB, 1,564 MB of it holes,
+/// 1,288 MB of those in blocks under half full; the 26 sparse blocks' 339 MB
+/// of textures were all held by a slot or a list, so neither the drain nor
+/// the evacuation could empty one. Such a copy is replaced as a copy with
+/// more levels is (`resource::want_level`): the new one is cut from the
+/// fullest block with room (`pool::fullest_first`), takes the old one's
+/// levels on the card when title memory still holds what it was filled from
+/// (`VICTORY_KEEP_LEVELS`) or is filled from title memory, and the slots
+/// that show the old one show it until then. The old one goes when the last
+/// slot and list let it go, and its block with it.
+pub(crate) fn repack_on() -> bool {
+    crate::toggled!("VICTORY_POOL_REPACK")
+}
+
+/// Since the start: copies moved out of sparse blocks ([`repack_order`]),
+/// their bytes, and the blocks so emptied.
+pub(crate) static REPACKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A copy the repacking could move: its title texture, its block, its bytes,
+/// and whether it can be moved (a placed texture the title fills, that the
+/// host never copied into, not made level by level).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Movable {
+    pub(crate) at: usize,
+    pub(crate) block: usize,
+    pub(crate) bytes: u64,
+    pub(crate) movable: bool,
+}
+
+/// Which copies to move now, from 80 % of the budget with at least four
+/// blocks' worth of holes in blocks under half full (`sparse_holes`, blocks
+/// of `block` bytes; `live`: each block's live bytes): the copies of whole
+/// blocks under half full every live byte of which can be moved, the block
+/// with the fewest live bytes first, up to `most` bytes moved; and how many
+/// blocks that empties. Moving costs a copy on the card and the old one's
+/// memory until its slots show the new one, so a look moves a little.
+pub(crate) fn repack_order(
+    copies: &[Movable],
+    live: &[u64],
+    block: u64,
+    budget: u64,
+    used: u64,
+    sparse_holes: u64,
+    most: u64,
+) -> (Vec<usize>, u64) {
+    if budget == 0 || u128::from(used) * 100 < u128::from(budget) * 80 || sparse_holes < 4 * block {
+        return (Vec::new(), 0);
+    }
+    let mut movable = vec![0u64; live.len()];
+    let mut fixed = vec![false; live.len()];
+    for c in copies {
+        if c.block < live.len() {
+            if c.movable {
+                movable[c.block] += c.bytes;
+            } else {
+                fixed[c.block] = true;
+            }
+        }
+    }
+    let mut blocks: Vec<usize> = (0..live.len())
+        .filter(|&b| live[b] > 0 && live[b] < block / 2 && !fixed[b] && movable[b] >= live[b])
+        .collect();
+    blocks.sort_unstable_by_key(|&b| (live[b], b));
+    let (mut moved, mut emptied, mut chosen) = (0u64, 0u64, Vec::new());
+    for b in blocks {
+        if moved > 0 && moved + live[b] > most {
+            break;
+        }
+        moved += live[b];
+        emptied += 1;
+        chosen.extend(copies.iter().filter(|c| c.block == b && c.movable).map(|c| c.at));
+    }
+    (chosen, emptied)
 }
 
 /// Under the line, from 80 % of the budget, with at least four blocks'
@@ -423,13 +503,19 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let again = crate::descriptor::AGAIN_KINDS.each_ref().map(|a| a.load(Relaxed));
     let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
-        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets a slot writes {} MB, left waiting {} targets slots only read (their copy would hold nothing; VICTORY_WAITING_AGAIN_TARGETS=1 makes them) {} MB of title memory; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN)",
+        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN)",
         again[0],
         mb(again[1]),
         again[2],
         mb(again[3]),
         again[4],
         mb(again[5]),
+        again[6],
+        mb(again[7]),
+        again[8],
+        REPACKED[0].load(Relaxed),
+        mb(REPACKED[1].load(Relaxed)),
+        REPACKED[2].load(Relaxed),
         small[0],
         mb(small[1]),
         small[2],
@@ -590,6 +676,36 @@ mod tests {
         // Evacuating sparse blocks: replaced by the drain for what was asked.
         let evacuate = Plan { idle_ms: 5_000, most: 256 * MB, drain: true, empties_only: true };
         assert_eq!(urgent(evacuate, 40 * MB), Plan { idle_ms: URGENT_IDLE_MS, most: 40 * MB, drain: true, empties_only: false });
+    }
+
+    #[test]
+    fn whole_sparse_blocks_are_moved_the_emptiest_first_from_80_percent() {
+        const BLOCK: u64 = 32 * MB;
+        let m = |at, block, bytes, movable| Movable { at, block, bytes, movable };
+        // Block 0: 10 MB live, all movable. Block 1: 4 MB, movable. Block 2:
+        // 6 MB, one copy that cannot move. Block 3: 20 MB (over half full).
+        // Block 4: 8 MB, of which only 5 MB is among the copies (a texture
+        // the title does not fill holds the rest).
+        let live = [10 * MB, 4 * MB, 6 * MB, 20 * MB, 8 * MB];
+        let copies = [
+            m(1, 0, 6 * MB, true),
+            m(2, 0, 4 * MB, true),
+            m(3, 1, 4 * MB, true),
+            m(4, 2, 5 * MB, true),
+            m(5, 2, MB, false),
+            m(6, 3, 20 * MB, true),
+            m(7, 4, 5 * MB, true),
+        ];
+        let budget = 11_768 * MB;
+        let used = budget / 100 * 94;
+        let (order, emptied) = repack_order(&copies, &live, BLOCK, budget, used, 1_288 * MB, 64 * MB);
+        assert_eq!((order, emptied), (vec![3, 1, 2], 2));
+        // Up to `most`: the first block always, then what fits.
+        let (order, emptied) = repack_order(&copies, &live, BLOCK, budget, used, 1_288 * MB, 8 * MB);
+        assert_eq!((order, emptied), (vec![3], 1));
+        // Under 80 %, or few holes: nothing.
+        assert_eq!(repack_order(&copies, &live, BLOCK, budget, budget / 100 * 79, 1_288 * MB, 64 * MB).0, Vec::<usize>::new());
+        assert_eq!(repack_order(&copies, &live, BLOCK, budget, used, 3 * BLOCK, 64 * MB).0, Vec::<usize>::new());
     }
 
     #[test]

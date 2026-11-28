@@ -71,8 +71,10 @@
 #               1024 changes, 256 new textures a frame; the 64 lists were used up while moving). The
 #               log's "title streaming" line says "at most N in flight" and how many lists wait.
 #               docs/title-patch-candidates.md has the evidence.
-# -Memory       less of the card's memory in holes of the blocks of textures (not measured in a run
-#               yet, so not in -Fast): blocks of 32 MiB instead of 64 (VICTORY_POOL_BLOCK_MB=32: a
+# -Memory       now the default (play-20261128-014526: 94 % of the budget down to 90 %), kept so
+#               old command lines work; VICTORY_POOL_BLOCK_MB=64 and VICTORY_POOL_EVACUATE=0 undo it.
+#               Sparse blocks whose textures a slot holds are also moved into fuller blocks from 80 %
+#               of the budget (VICTORY_POOL_REPACK, on). Before: blocks of 32 MiB instead of 64 (a
 #               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
 #               card for the same textures) and, from 80 % of the budget up to the policy's line,
 #               blocks under half full emptied of the textures nothing holds and nothing used for 5 s
