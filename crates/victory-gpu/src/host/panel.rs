@@ -354,9 +354,33 @@ pub(super) struct Panel {
     actions: Vec<Action>,
     /// The startup card's state, while it is shown (`None` once gone).
     startup: Option<StartupState>,
+    /// Frame generation's rates, from the presenter (`crate::framegen`).
+    generation: Option<ui::Generation>,
 }
 
 impl Panel {
+    /// Frame generation's rates now (`None` without its swap chain).
+    pub(super) fn set_generation(&mut self, generation: Option<ui::Generation>) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.stats.generation = generation;
+            self.fresh = true;
+        }
+    }
+
+    /// Whether anything of the overlay is to be drawn this frame (the
+    /// startup card that is done goes; nothing shown, the last meshes go).
+    pub(super) fn showing(&mut self) -> bool {
+        if self.startup.as_ref().is_some_and(|s| !s.shown()) {
+            self.startup = None;
+        }
+        let shown = overlay::menu_open() || overlay::hud_shown() || self.startup.is_some();
+        if !shown {
+            self.primitives.clear();
+        }
+        shown
+    }
+
     pub(super) fn new() -> Panel {
         let now = Instant::now();
         Panel {
@@ -380,6 +404,7 @@ impl Panel {
             menu: MenuState::default(),
             actions: Vec::new(),
             startup: overlay::startup_card().then(|| StartupState::new(now)),
+            generation: None,
         }
     }
 
@@ -630,21 +655,37 @@ impl Panel {
         slot: usize,
         list: &HostList,
         back: &ID3D12Resource,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        self.draw_onto(host, slot, list, back, size, format, D3D12_RESOURCE_STATE_COPY_DEST, false);
+    }
+
+    /// Records the overlay onto `target` (of that size and format, in state
+    /// `held`, and left in it), cleared to transparent first if `clear` (a
+    /// texture of its own: FSR frame generation lays it over each presented
+    /// frame). Whether anything was drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_onto(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &HostList,
+        target: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        held: D3D12_RESOURCE_STATES,
+        clear: bool,
+    ) -> bool {
+        let back = target;
         self.last_size = (width, height);
         let (menu, hud) = (overlay::menu_open(), overlay::hud_shown());
-        if self.startup.as_ref().is_some_and(|s| !s.shown()) {
-            self.startup = None;
+        if !self.showing() {
+            return false;
         }
         let startup = self.startup.is_some();
-        if !menu && !hud && !startup {
-            self.primitives.clear();
-            return;
-        }
         if self.failed {
-            return;
+            return false;
         }
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
@@ -655,7 +696,7 @@ impl Panel {
                 Err(e) => {
                     tracing::warn!(error = %e, "overlay: no painter; the HUD and menu are not shown");
                     self.failed = true;
-                    return;
+                    return false;
                 }
             }
         }
@@ -677,12 +718,14 @@ impl Panel {
         for action in std::mem::take(&mut self.actions) {
             self.act(host, action);
         }
-        let Some(painter) = self.painter.as_mut() else { return };
+        let Some(painter) = self.painter.as_mut() else { return false };
         let l = &list.list;
-        // SAFETY: an open list; the swap chain's buffer is in the copy
-        // state and goes back to it.
+        // SAFETY: an open list; the target is in `held` and goes back to it.
         unsafe {
-            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            l.ResourceBarrier(&[transition(back, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if clear {
+                l.ClearRenderTargetView(host.rtv(Some(back), None), &[0.0; 4], None);
+            }
         }
         if let Err(e) =
             painter.paint(host, slot, list, back, format, (width, height), pixels_per_point, &self.primitives)
@@ -692,8 +735,9 @@ impl Panel {
         }
         // SAFETY: as above.
         unsafe {
-            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]);
         }
+        !self.failed
     }
 
     /// Does what the menu asked for.

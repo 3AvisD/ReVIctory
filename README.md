@@ -128,13 +128,52 @@ set `VICTORY_FSR_4K` to the preset name and `VICTORY_FSR_VERSION` to `3` or
 `4`. Where the version asked for is not offered (3.1, or for 4 neither 4.1.2
 nor 3.1), the run stops before the title starts and names the versions that
 were offered; set no `-Fsr3`/`-Fsr4K` to play with the title's own
-upscaling. Only upscaling runs on the PC upscaler: frame generation is
-refused. The log lists the versions offered and the one selected ("selected
+upscaling. The title's own requests for frame generation are refused (see
+below for ours). The log lists the versions offered and the one selected ("selected
 PC upscaler"), the provider at context creation and the actual input and
 output sizes at the first successful temporal dispatch; the menu's Stats tab
 (F1) shows the same under Upscaler. The portable files take the same as
 `victory-play.cmd fsr3 [balanced|performance]` (`fsr4` for FSR 4), with the
-DLL's folder named in `victory-settings.cmd`.
+DLL's folder named in `victory-settings.cmd`. The menu's Game settings tab
+picks a profile and version for the next start (the profile sets the
+title's render size when it loads, so it cannot change while it runs); a
+profile named at launch takes precedence.
+
+**Frame generation.** `-FrameGen` with `-Fsr3`/`-Fsr4K` (`VICTORY_FSR_FRAMEGEN=1`; portable:
+`victory-play.cmd fsr3 framegen`) adds AMD's FSR frame generation: a frame
+made between each two of the title's, from the depth, motion vectors,
+jitter and camera values of the PC upscaler's dispatch. It is off by
+default and needs `amd_fidelityfx_framegeneration_dx12.dll` from the same
+SDK release next to the upscaler's DLL: from AMD FSR SDK 2.4.0, the file
+`Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll`. Without
+it the log says which file to copy and the run upscales only. With it the
+swap chain is FFX's frame-interpolation one, made at the start, and the
+menu's Game settings tab turns generation on and off from one frame to the
+next; started without it, the switch applies on restart. The choice made in
+the menu is remembered for runs that do not name it (`VICTORY_FSR_FRAMEGEN=0`
+or `1` at launch takes precedence).
+
+- The newest FSR 3.1 frame generation the DLL offers is used: FSR 4's wants
+  the camera's position and axes, which the title's upscaling does not pass.
+- Frames are generated only for presents whose frame went through the
+  upscaler; the title's menus and loading screens are shown as they are.
+- The title's HUD is drawn into its picture after upscaling, and no picture
+  without it exists, so it is interpolated with the scene: text and markers
+  over moving backgrounds can smear or wobble on generated frames. Our
+  overlay (HUD, menu) is laid over every presented frame by FFX, not
+  interpolated.
+- Pacing is FFX's swap chain's own, on its own thread. The title's frame
+  clock (`VICTORY_FRAME_INTERVAL_MS`, the menu's frame rate cap) paces the
+  title's frames; presented frames are about twice that. For an even
+  picture cap the title at half the display's refresh (16.667 ms for 120 Hz).
+  The swap chain is made without tearing, so presents keep to the display's
+  refresh through the desktop compositor (variable refresh as the compositor
+  allows).
+- Latency grows by about one of the title's frames (a real frame waits for
+  the generated one before it). Anti-Lag is not used.
+- The overlay's FPS shows presented frames and, under it, the title's
+  ("real"); the Stats tab shows both and the share of frames generated for.
+  The window caption and the log's frame-rate line count the title's frames.
 
 The title renders and presents 16:9 (3840×2160 on a Series X). On a wider
 screen (5120×2160) its window keeps 16:9 inside the work area (3754×2112

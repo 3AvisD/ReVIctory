@@ -10193,6 +10193,9 @@ struct Presenter {
     /// buffer to clear the black around the picture with (read as the list
     /// is recorded, so one serves every buffer).
     clear_view: Option<ID3D12DescriptorHeap>,
+    /// The swap chain is FFX's frame-interpolation one
+    /// (`VICTORY_FSR_FRAMEGEN`, [`crate::framegen`]).
+    framegen: Option<crate::framegen::Swap>,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -10750,6 +10753,9 @@ impl Host {
         if (p.width, p.height, p.format) != (buffer_width, buffer_height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(fg) = p.framegen.as_mut() {
+                fg.resizing();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
@@ -10766,6 +10772,9 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (buffer_width, buffer_height, format);
+                    if let Some(fg) = p.framegen.as_mut() {
+                        fg.resized(&p.swap_chain, (buffer_width, buffer_height), format);
+                    }
                     tracing::info!(
                         width = buffer_width,
                         height = buffer_height,
@@ -10970,7 +10979,35 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, slot.map_or(0, |i| i + 1), copy, &back, (buffer_width, buffer_height), format);
+            let panel_slot = slot.map_or(0, |i| i + 1);
+            let buffer_size = (buffer_width, buffer_height);
+            // FSR frame generation: this present's configuration (the
+            // picture's rectangle in the buffer, borderless or not), and
+            // whether a frame is generated before it.
+            let generated = p.framegen.as_mut().is_some_and(|fg| {
+                let (x, y) = boxed.map_or((0, 0), |(_, at)| at);
+                let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
+                fg.before_present(frame, (x, y, w, h), || settle_now(WHY_SYNC))
+            });
+            match p.framegen.as_mut() {
+                // Generating: the overlay in a texture of its own that FFX
+                // lays over each presented frame, not interpolated.
+                Some(fg) if generated => {
+                    let panel = &mut p.panel;
+                    let showing = panel.showing();
+                    fg.overlay(&self.device, buffer_size, format, showing, |ui| {
+                        copy.keep(ui);
+                        let held = crate::framegen::Swap::OVERLAY_STATE;
+                        panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true)
+                    });
+                }
+                fg => {
+                    if let Some(fg) = fg {
+                        fg.no_overlay();
+                    }
+                    p.panel.draw(self, panel_slot, copy, &back, buffer_size, format);
+                }
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11019,6 +11056,10 @@ impl Host {
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
+                if let Some(fg) = p.framegen.as_mut() {
+                    fg.after_present(&p.swap_chain, generated);
+                    p.panel.set_generation(fg.rate());
+                }
                 p.panel.frame(p.meter.line_due());
             }
             let presented = p.meter.record_present(p.hwnd, status);
@@ -11058,9 +11099,15 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // FSR frame generation: FFX's swap chain in place of DXGI's
+            // (said why where it is not).
+            let (framegen, swap_chain) = match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
+                Some((fg, swap_chain)) => (Some(fg), swap_chain),
+                None => (
+                    None,
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                ),
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -11077,6 +11124,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 clear_view: None,
+                framegen,
             })
         }
     }

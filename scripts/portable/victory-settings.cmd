@@ -10,6 +10,8 @@ rem Kits\FidelityFX\signedbin), for "victory-play.cmd fsr3": a "fidelityfx"
 rem folder next to these files if there is one; or name yours here, e.g.
 rem   set "VICTORY_FIDELITYFX_DIR=C:\victory-data\fidelityfx-2.4.0"
 rem (else [paths].fidelityfx_dir in a victory.toml next to these files).
+rem For "victory-play.cmd fsr3 framegen" the same folder also holds
+rem amd_fidelityfx_framegeneration_dx12.dll from the same SDK release.
 if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0fidelityfx\amd_fidelityfx_upscaler_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0fidelityfx"
 
 rem Base settings.
