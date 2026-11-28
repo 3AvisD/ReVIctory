@@ -714,6 +714,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && !s.gpu_only && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
+    // (A window under several keys once, `window_reuse`.)
+    all.dedup_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
     let mut done = 0;
@@ -3314,8 +3316,9 @@ pub(crate) fn windows() -> [u64; 4] {
     let asked: u64 = {
         let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
-            .values()
-            .map(|s| {
+            .iter()
+            .filter(|(key, s)| own_key(key, s))
+            .map(|(_, s)| {
                 let low = s.asked[0].load(Ordering::Relaxed);
                 let high = s.asked[1].load(Ordering::Relaxed);
                 high.saturating_sub(low)
@@ -3337,7 +3340,9 @@ pub(crate) fn windows() -> [u64; 4] {
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    for s in loose.values() {
+    // Each window once, under its own key; held when more than its keys
+    // hold it (`window_reuse`).
+    for (_, s) in loose.iter().filter(|(key, s)| own_key(key, s)) {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -3345,7 +3350,7 @@ pub(crate) fn window_use() -> [u64; 8] {
             out[1] += 1;
             out[2] += s.len;
         }
-        if Arc::strong_count(s) > 1 {
+        if Arc::strong_count(s) > keys_of(&loose, s).len() {
             out[3] += 1;
             out[4] += s.len;
         }
@@ -3367,7 +3372,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 pub(crate) fn window_trim() -> [u64; 4] {
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut out = [0u64; 4];
-    for (&(start, len), s) in loose.iter() {
+    for (&(start, len), s) in loose.iter().filter(|(key, s)| own_key(key, s)) {
         out[0] += 1;
         out[1] += len;
         let (low, end) = (s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed));
@@ -3490,13 +3495,15 @@ pub(crate) fn let_go_idle() {
     // First check under a shared read lock whether any window is even
     // eligible to be let go; in steady state none is, so avoiding
     // `LOOSE.write()` prevents stalling concurrent list translation threads.
+    // (A window stands under its own key and its aliases, `window_reuse`:
+    // looked at under its own, held by the map alone when only its keys
+    // hold it, and taken out under all of them.)
+    let idle = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64), s: &Arc<Shadow>| {
+        crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES) && held_by_map_alone(map, key, s)
+    };
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if !map.values().any(|s| {
-            Arc::strong_count(s) == 1
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                && crate::host::references(&s.buffer) == 1
-        }) {
+        if !map.iter().any(|(key, s)| idle(&map, key, s)) {
             return;
         }
     }
@@ -3509,11 +3516,7 @@ pub(crate) fn let_go_idle() {
         }
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
+            .filter(|(key, s)| idle(&map, key, s))
             .map(|(&key, s)| {
                 (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
             })
@@ -3532,7 +3535,23 @@ pub(crate) fn let_go_idle() {
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
         }
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        let mut gone = Vec::with_capacity(victims.len());
+        for i in victims {
+            let key = eligible[i].1;
+            let keys = match map.get(&key) {
+                Some(shadow) if window_reuse() => keys_of(&map, shadow),
+                Some(_) => vec![key],
+                None => continue,
+            };
+            let mut removed = None;
+            for k in keys {
+                if let Some(s) = map.remove(&k) {
+                    removed.get_or_insert(s);
+                }
+            }
+            gone.extend(removed);
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -6151,16 +6170,27 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
-            .map(|(key, _)| *key)
+        // Every window over the range, however long, by its own key; then
+        // under all its keys (its aliases, `window_reuse`, lie at its start).
+        let reach = LONGEST_WINDOW.load(Ordering::Relaxed).max(WINDOW);
+        let hit: Vec<&Arc<Shadow>> = map
+            .range((at.saturating_sub(reach), 0)..(end, 0))
+            .filter(|(key, shadow)| shadow.place.is_some() && own_key(key, shadow) && key.0 + key.1 > at)
+            .map(|(_, shadow)| shadow)
             .collect();
+        let keys: Vec<(u64, u64)> = hit.into_iter().flat_map(|shadow| keys_of(&map, shadow)).collect();
         if !keys.is_empty() {
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
         }
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        let mut seen = std::collections::HashSet::new();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key)
+                && seen.insert(Arc::as_ptr(&shadow) as usize)
+            {
+                gone.push(shadow);
+            }
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -6190,7 +6220,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    spans.extend(loose.iter().filter(|(key, s)| own_key(key, s)).map(|(&(start, len), _)| (start, len, true)));
     spans
 }
 
@@ -6517,7 +6547,7 @@ fn fine() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    cover(loose.keys().copied())
+    cover(loose.iter().filter(|(key, s)| own_key(key, s)).map(|(key, _)| *key))
 }
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
@@ -6630,8 +6660,130 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Copies of title memory outside buffers, by (start, length).
+/// Copies of title memory outside buffers, by (start, length). A window
+/// stands under its own (start, length) and, with [`window_reuse`], under
+/// the keys of shorter asks from the same start that it holds (aliases).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// Whether an ask whose window is not there takes a longer window from the
+/// same start that holds it, under its own key from then on, and a new
+/// window lets go at once of the shorter ones from its start that nothing
+/// holds (`VICTORY_WINDOW_REUSE`, on; `0`: every ask its own window, as
+/// before). After Dolberth's neptune-dolberth-nvidia-8gb 99b231f ("Loose
+/// window key aliasing and superseded reclamation", GPL-3.0-or-later), after
+/// MKmajster 6aeb3733.
+///
+/// An ask across a 4 MiB line makes a window of 8 MiB; an ask inside the
+/// first cell then made one of 4 MiB of the same memory, copied and
+/// refreshed apart: 5,592 MB of windows lay over 4,732 MB of title memory
+/// in play-20261128-034429, 3,204 over 2,860 in play-20261128-120507, and
+/// every byte of it is the PC's memory (and its commit). Only windows from
+/// the same start are shared: a view's offset in its window is then the
+/// same as in a window of its own, so a structured view whose stride does
+/// not divide 4 MiB stays on its elements (one in a window that starts 4
+/// MiB lower would not, `exact`). The key is kept with the window so that
+/// an ask finds the same window every time while it lives, as a descriptor
+/// slot and the pass that brings it up to date need ([`find`]).
+fn window_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// The longest window made so far, for looking back far enough for windows
+/// over an address.
+static LONGEST_WINDOW: AtomicU64 = AtomicU64::new(WINDOW);
+
+/// Since the start ([`window_reuse`]): asks that took a longer window and
+/// the bytes their own would have had; shorter windows let go when a longer
+/// one was made, and their bytes.
+static WINDOW_REUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the memory line: [`WINDOW_REUSED`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_reused() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| WINDOW_REUSED[i].load(Ordering::Relaxed))
+}
+
+/// Whether `key` is the window's own key in [`LOOSE`] (not an alias).
+fn own_key(key: &(u64, u64), shadow: &Shadow) -> bool {
+    *key == (shadow.start, shadow.len)
+}
+
+/// The keys `shadow` stands under in `map`: its own and its aliases, all at
+/// its start ([`window_reuse`]).
+fn keys_of(map: &BTreeMap<(u64, u64), Arc<Shadow>>, shadow: &Arc<Shadow>) -> Vec<(u64, u64)> {
+    map.range((shadow.start, 0)..=(shadow.start, u64::MAX)).filter(|(_, s)| Arc::ptr_eq(s, shadow)).map(|(k, _)| *k).collect()
+}
+
+/// Whether nothing but `map` holds the window under its own key `key`: no
+/// list, pass or thread holds the copy, and no descriptor slot its buffer.
+fn held_by_map_alone(map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64), shadow: &Arc<Shadow>) -> bool {
+    let keys = if window_reuse() { keys_of(map, shadow).len() } else { 1 };
+    own_key(key, shadow) && Arc::strong_count(shadow) == keys && crate::host::references(&shadow.buffer) == 1
+}
+
+/// Of the windows from `start` (their own keys, `lens`), the longest that
+/// holds `len` bytes, if longer: what an ask of `(start, len)` takes.
+fn longer_from(lens: impl Iterator<Item = u64>, len: u64) -> Option<u64> {
+    lens.filter(|&l| l > len).max()
+}
+
+/// The shorter windows from `start` that a new window of `len` bytes
+/// supersedes: their own keys (`keys`, all from `start`) shorter than it.
+fn superseded(keys: impl Iterator<Item = (u64, u64)>, start: u64, len: u64) -> Vec<(u64, u64)> {
+    keys.filter(|&(s, l)| s == start && l < len).collect()
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::{WINDOW, longer_from, superseded};
+
+    /// An ask of one cell takes the window of two cells from its start; of
+    /// two windows that hold it, the longest; none that is not longer.
+    #[test]
+    fn an_ask_takes_the_longest_window_from_its_start() {
+        assert_eq!(longer_from([2 * WINDOW].into_iter(), WINDOW), Some(2 * WINDOW));
+        assert_eq!(longer_from([2 * WINDOW, 3 * WINDOW].into_iter(), WINDOW), Some(3 * WINDOW));
+        assert_eq!(longer_from([WINDOW].into_iter(), WINDOW), None);
+        assert_eq!(longer_from(std::iter::empty(), WINDOW), None);
+    }
+
+    /// A new window supersedes the shorter ones from its start only.
+    #[test]
+    fn a_longer_window_supersedes_the_shorter_ones_from_its_start() {
+        let s = 0x1_0000_0000;
+        let keys = [(s, WINDOW), (s, 2 * WINDOW), (s, 3 * WINDOW), (s + WINDOW, WINDOW)];
+        assert_eq!(superseded(keys.into_iter(), s, 2 * WINDOW), vec![(s, WINDOW)]);
+        assert_eq!(superseded(keys.into_iter(), s, 3 * WINDOW), vec![(s, WINDOW), (s, 2 * WINDOW)]);
+        assert!(superseded(keys.into_iter(), s, WINDOW).is_empty());
+    }
+}
+
+/// Takes out of `map` the windows a new window `(start, len)` supersedes
+/// ([`superseded`]) that nothing but the map holds, with their aliases.
+/// Under [`LOOSE`]'s write lock; the caller retires what comes back.
+fn let_go_superseded(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, start: u64, len: u64) -> Vec<Arc<Shadow>> {
+    let own = map.range((start, 0)..=(start, u64::MAX)).filter(|(k, s)| own_key(k, s)).map(|(k, _)| *k);
+    let mut gone = Vec::new();
+    for key in superseded(own, start, len) {
+        let keys = match map.get(&key) {
+            Some(shadow) if held_by_map_alone(map, &key, shadow) => keys_of(map, shadow),
+            _ => continue,
+        };
+        let mut removed = None;
+        for k in keys {
+            if let Some(s) = map.remove(&k) {
+                removed.get_or_insert(s);
+            }
+        }
+        gone.extend(removed);
+    }
+    if !gone.is_empty() {
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+    }
+    gone
+}
 
 /// What [`loose`] notes of a window it hands out for an ask of `[address,
 /// end)`: when it was asked for (what [`let_go_idle`] goes by), the range
@@ -6704,6 +6856,27 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
         key
     };
+    // A longer window from the same start holds the ask: taken, and found
+    // under the ask's key from now on ([`window_reuse`]).
+    let reuse = window_reuse() && (start, len) == named;
+    if reuse {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        let own = map.range((start, 0)..=(start, u64::MAX)).filter(|(k, s)| own_key(k, s)).map(|(k, _)| k.1);
+        if let Some(longer) = longer_from(own, len)
+            && let Some(shadow) = map.get(&(start, longer)).cloned()
+        {
+            note(&shadow);
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            map.insert((start, len), shadow.clone());
+            WINDOW_REUSED[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REUSED[1].fetch_add(len, Ordering::Relaxed);
+            return Some(shadow);
+        }
+    }
     // Build the host buffer OUTSIDE `LOOSE.write()` so D3D12 resource creation
     // and residency waits (1-3 ms) never block concurrent list translation
     // threads looking up existing windows. If another thread races to insert
@@ -6760,7 +6933,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             }
         }
     };
-    let winner = {
+    let (winner, superseded) = {
         let mut map = match LOOSE.try_write() {
             Ok(map) => map,
             Err(_) => {
@@ -6775,9 +6948,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
         note(&made);
         LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        LONGEST_WINDOW.fetch_max(len, Ordering::Relaxed);
         map.insert((start, len), made.clone());
-        made
+        // The shorter windows from this start that nothing holds: every ask
+        // of theirs takes this one from now on.
+        let superseded = if reuse { let_go_superseded(&mut map, start, len) } else { Vec::new() };
+        (made, superseded)
     };
+    for shadow in superseded {
+        WINDOW_REUSED[2].fetch_add(1, Ordering::Relaxed);
+        WINDOW_REUSED[3].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::host::retire(shadow);
+    }
     if winner.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&winner));
     }
