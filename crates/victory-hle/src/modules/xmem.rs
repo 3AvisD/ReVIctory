@@ -1024,8 +1024,14 @@ enum Call {
     Commit = 13,
 }
 
+/// The system calls that change a mapping since the copier's last line, by
+/// [`Call`] (unmap, split or join, map, commit; every other slot), always
+/// counted: the copier's line says them per page.
+static CALLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    CALLS[call as usize - Call::Unmap as usize].fetch_add(1, Ordering::Relaxed);
     if !super::dstorage::stream_log::on() {
         return f();
     }
@@ -1583,6 +1589,21 @@ fn title_waits_line() {
     let c: [u64; 14] = std::array::from_fn(|i| COPIER[i].swap(0, Ordering::Relaxed));
     let [waiting, aside, superseded, tickets] = victory_gpu::texback_waiting();
     let ms = |us: u64| us as f64 / 1000.0;
+    let runs: [u64; 3] = std::array::from_fn(|i| RUNS[i].swap(0, Ordering::Relaxed));
+    let calls: [u64; 4] = [0, 2, 4, 6].map(|i| CALLS[i].swap(0, Ordering::Relaxed));
+    let pages = c[1].max(1) as f64;
+    tracing::info!(
+        "page-mapping system calls of ours per second (VICTORY_MAP_RUNS): {:.0} unmappings, {:.0} cuts and joins of placeholders, {:.0} mappings, {:.0} commits, \
+         {:.2} a page copied; runs of pages mapped as one view {:.1} ({:.0} pages), done page by page after all {:.1}",
+        calls[0] as f64 / secs,
+        calls[1] as f64 / secs,
+        calls[2] as f64 / secs,
+        calls[3] as f64 / secs,
+        calls.iter().sum::<u64>() as f64 / pages,
+        runs[0] as f64 / secs,
+        runs[1] as f64 / secs,
+        runs[2] as f64 / secs
+    );
     tracing::info!(
         "page-mapping copies beside the title (VICTORY_ASYNC_ALIAS) per second: {:.1} copies of {:.0} pages, the copier busy {:.0} ms with them \
          ({:.0} ms changing pages, {:.1} ms waiting for the page lock, {:.1} ms for the mapping lock); the longest copy {:.0} ms ({} pages), \
@@ -1917,11 +1938,185 @@ impl Op {
     }
 }
 
+/// Whether pages side by side that show slices side by side of one section
+/// are mapped as one view (`VICTORY_MAP_RUNS`, on; `0`: a view per page, as
+/// before): [`change_runs`].
+///
+/// Every page was an unmapping, often a cut of its placeholder, a mapping
+/// and maybe a commit, each a system call that waits for the process's
+/// address-space lock behind our guards' protection changes and the write
+/// watch: 0.14 ms a page in the longest copy of play-20261127-175338 (2,316
+/// pages in 314 ms), and the copy's status entries and the title's
+/// page-lock waits (up to 87 ms at once) waited for all of them. The title's
+/// page-mapping copies move runs of consecutive pages from runs of
+/// consecutive slices.
+fn map_runs() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_RUNS").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Since the copier's last line: runs mapped as one view, their pages, and
+/// runs done page by page after all (what was there was not known well
+/// enough, or the host refused the joined placeholder or the view).
+static RUNS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether `b` maps the page after `a`'s with the slice after `a`'s.
+fn continues(a: &Op, b: &Op) -> bool {
+    b.at == a.at + PAGE
+        && match (&a.slice, &b.slice) {
+            (Some(x), Some(y)) => Arc::ptr_eq(&x.section, &y.section) && y.index == x.index + 1,
+            _ => false,
+        }
+}
+
+/// Maps the runs of `ops` (two or more pages side by side showing slices
+/// side by side, at most [`SHORT`] pages: a longer view would be noted in
+/// [`Shown::long`], which lookups go through whole) each as one view, and
+/// returns the ops left to do page by page: those in no run, and those of a
+/// run that could not be done whole.
+fn change_runs(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
+    let mut ops: Vec<Option<Op>> = ops.into_iter().map(Some).collect();
+    let mut left = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        let mut j = i + 1;
+        while j < ops.len()
+            && j - i < SHORT
+            && ops[j - 1].as_ref().zip(ops[j].as_ref()).is_some_and(|(a, b)| continues(a, b))
+        {
+            j += 1;
+        }
+        let run: Vec<Op> = (i..j).filter_map(|k| ops[k].take()).collect();
+        if run.len() >= 2 {
+            let pages = run.len() as u64;
+            match map_run(physical, run) {
+                Ok(()) => {
+                    RUNS[0].fetch_add(1, Ordering::Relaxed);
+                    RUNS[1].fetch_add(pages, Ordering::Relaxed);
+                }
+                Err(run) => {
+                    RUNS[2].fetch_add(1, Ordering::Relaxed);
+                    left.extend(run);
+                }
+            }
+        } else {
+            left.extend(run);
+        }
+        i = j;
+    }
+    left
+}
+
+/// Maps `run` (see [`change_runs`]) as one view over `[base, end)`:
+/// - what is there must be known: views and placeholders of ours
+///   ([`Physical::holes`]) that lie inside it and fill it, or nothing of
+///   ours at all (a placeholder of the title's, cut to the run as the page
+///   by page way cuts each page);
+/// - the views are unmapped, each leaving its placeholder; those are joined
+///   into one (`MEM_COALESCE_PLACEHOLDERS`) and the view mapped over it.
+///
+/// `Err` gives the run back, to be done page by page; what was changed by
+/// then is noted (views gone, placeholders as they are), as the page by page
+/// way expects.
+fn map_run(physical: &mut Physical, run: Vec<Op>) -> Result<(), Vec<Op>> {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    let base = run[0].at;
+    let len = run.len() * PAGE;
+    let end = base + len;
+    let Some(slice) = run[0].slice.clone() else {
+        return Err(run);
+    };
+    // A view that begins before the run and reaches into it.
+    if physical.views.range(..base).next_back().is_some_and(|(at, (size, _))| at + size > base) {
+        return Err(run);
+    }
+    // The views and our placeholders that fill the run, if they do.
+    let mut pieces: Vec<(usize, usize, bool)> = Vec::new();
+    let mut p = base;
+    while p < end {
+        if let Some(size) = physical.views.get(&p).map(|v| v.0) {
+            if p + size > end {
+                return Err(run);
+            }
+            pieces.push((p, size, true));
+            p += size;
+        } else if let Some(&size) = physical.holes.get(&p)
+            && p + size <= end
+            && physical.views.range(p..p + size).next().is_none()
+        {
+            pieces.push((p, size, false));
+            p += size;
+        } else {
+            break;
+        }
+    }
+    let carve = p < end;
+    if carve {
+        // Not filled: only if nothing of ours is there at all.
+        if !pieces.is_empty() || physical.views.range(base..end).next().is_some() || (base..end).step_by(PAGE).any(|a| physical.holes.contains_key(&a)) {
+            return Err(run);
+        }
+    }
+    for &(at, size, view) in &pieces {
+        if !view {
+            physical.holes.remove(&at);
+            continue;
+        }
+        if let Some((size, shown)) = physical.views.remove(&at) {
+            shown_mut().forget(at, size, &shown);
+        }
+        victory_gpu::title_memory_unmapping(at, size);
+        // SAFETY: a view we mapped; it becomes a placeholder again.
+        let gone = counted(Call::Unmap, || unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+        });
+        if gone == 0 {
+            // As the page by page way leaves such a page: nothing noted.
+            // The pieces before it are placeholders of ours again (views
+            // unmapped, placeholders taken out of the notes); those after it
+            // are as they were. The run is done page by page.
+            for &(before, size, _) in pieces.iter().filter(|piece| piece.0 < at) {
+                physical.holes.insert(before, size);
+            }
+            return Err(run);
+        }
+    }
+    let joined = if carve {
+        // Cut out of the placeholder it lies in (as `split` cuts a page).
+        split(base, len);
+        true
+    } else if pieces.len() > 1 {
+        // SAFETY: joins placeholders of ours side by side, exactly the run.
+        counted(Call::Split, || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) }) != 0
+    } else {
+        true
+    };
+    if !joined {
+        for &(at, size, _) in &pieces {
+            physical.holes.insert(at, size);
+        }
+        return Err(run);
+    }
+    if !show(base, len, &slice, true) {
+        if !carve {
+            physical.holes.insert(base, len);
+        }
+        return Err(run);
+    }
+    // As in `map`.
+    shown_mut().note(base, len, &slice);
+    victory_gpu::title_memory_remapped(base, len);
+    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    physical.views.insert(base, (len, slice));
+    Ok(())
+}
+
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
+    let mut ops = if map_runs() { change_runs(physical, ops) } else { ops };
     for op in &mut ops {
         let there = physical
             .views
@@ -2781,6 +2976,85 @@ mod tests {
         assert!(defer_aliases(&[(at(N) as u64, 0, (2 * N * PAGE) as u64)]));
         wait_aliases();
         assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), N, std::ptr::null()), 1);
+        assert_eq!(XMemFreePhysicalPages(2 * N, pages.as_ptr()), 1);
+    }
+
+    /// Page-mapping copies of runs of pages map each run as one view (cut out
+    /// of the title's placeholder the first time, joined from the pieces of
+    /// earlier views after), show what their sources showed, and leave pages
+    /// changed one by one later right, the rest of the view included.
+    #[test]
+    fn copies_of_runs_of_pages_are_one_view_each() {
+        const N: usize = 12;
+        let pages = allocate(2 * N);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let at = |k: usize| (a + k * PAGE) as *mut c_void;
+        let first = |k: usize| at(k).cast::<u64>();
+        let views_in = |from: usize, to: usize| physical().views.range(a + from * PAGE..a + to * PAGE).count();
+        // (With VICTORY_MAP_RUNS=0 a view per page: only what the pages show is
+        // looked at.)
+        let runs_on = map_runs();
+        // The pool (0..2N) shows pages 0..2N, each marked.
+        let to: Vec<*mut c_void> = (0..2 * N).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), 2 * N, pages.as_ptr()), 1);
+        for i in 0..2 * N {
+            // SAFETY: mapped read-write.
+            unsafe { first(i).write(100 + i as u64) };
+        }
+        let runs = RUNS[0].load(Ordering::Relaxed);
+        // Pool pages 0..N copied to 2N..3N: one view, cut out of the
+        // reservation's placeholder.
+        assert!(defer_aliases(&[(at(2 * N) as u64, a as u64, (N * PAGE) as u64)]));
+        wait_aliases();
+        assert!(!runs_on || views_in(2 * N, 3 * N) == 1);
+        assert!(!runs_on || RUNS[0].load(Ordering::Relaxed) > runs);
+        for i in 0..N {
+            // SAFETY: mapped by the copy.
+            assert_eq!(unsafe { first(2 * N + i).read() }, 100 + i as u64);
+        }
+        // Pages N..2N copied over the same addresses: the view goes, its
+        // placeholder takes the new one (an unmapping and a mapping, maybe a
+        // commit, where page by page took two calls a page or more).
+        let calls = || CALLS.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>();
+        let before = calls();
+        assert!(defer_aliases(&[(at(2 * N) as u64, at(N) as u64, (N * PAGE) as u64)]));
+        wait_aliases();
+        assert!(!runs_on || views_in(2 * N, 3 * N) == 1);
+        // (Other tests map side by side: a bound, not an exact count.)
+        let made = calls() - before;
+        assert!(!runs_on || made < N as u64, "{made} calls for {N} pages");
+        for i in 0..N {
+            // SAFETY: as above.
+            assert_eq!(unsafe { first(2 * N + i).read() }, 100 + (N + i) as u64);
+        }
+        // One page in the middle from elsewhere: the view is cut around it.
+        assert!(defer_aliases(&[(at(2 * N + 5) as u64, a as u64, PAGE as u64)]));
+        wait_aliases();
+        for i in 0..N {
+            let want = if i == 5 { 100 } else { 100 + (N + i) as u64 };
+            // SAFETY: as above.
+            assert_eq!(unsafe { first(2 * N + i).read() }, want, "page {i}");
+        }
+        // Half the run again, over the cut pieces: joined into one view.
+        assert!(defer_aliases(&[(at(2 * N) as u64, a as u64, (N / 2 * PAGE) as u64)]));
+        wait_aliases();
+        for i in 0..N / 2 {
+            // SAFETY: as above.
+            assert_eq!(unsafe { first(2 * N + i).read() }, 100 + i as u64);
+        }
+        assert!(!runs_on || physical().views.get(&(a + 2 * N * PAGE)).map(|v| v.0) == Some(N / 2 * PAGE));
+        // A write through the copy shows at the source.
+        // SAFETY: as above.
+        unsafe {
+            first(2 * N + 1).write(55);
+            assert_eq!(first(1).read(), 55);
+        }
+        // All unmapped.
+        assert!(defer_aliases(&[(at(2 * N) as u64, 0, (N * PAGE) as u64)]));
+        wait_aliases();
+        assert!((2 * N..3 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
+        assert_eq!(views_in(2 * N, 3 * N), 0);
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), 2 * N, std::ptr::null()), 1);
         assert_eq!(XMemFreePhysicalPages(2 * N, pages.as_ptr()), 1);
     }
 
