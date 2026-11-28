@@ -306,10 +306,12 @@ other way round.
 
 **Frame captures** for the replayer ([docs/replay.md](docs/replay.md)):
 
-1. Delete any old `D:\victory-captures\go`.
+1. Delete any old `D:\victory-captures\go`. Clear out old `capture-<n>` folders now, not
+   while the game runs: each run makes its folder at launch and records shaders into it.
 2. Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`.
 3. When the moment is on screen, run `New-Item D:\victory-captures\go`. The game pauses
-   a few seconds while it writes about 7 GB.
+   a few seconds while it writes about 7 GB. In a cutscene it can take about 3 s longer to
+   start (it waits up to 100 frames for one whose lists were all recorded).
 
 `victory replay <folder> --pixel x,y` then traces any pixel back through every draw.
 This found the car-lamp flicker and the black walls.
