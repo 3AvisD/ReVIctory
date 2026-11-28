@@ -162,6 +162,11 @@ static SOFT: Bits = Bits::new();
 //   claim). At an asking T counts as written (the copies take it again, as
 //   the guards count a block they cannot cover); it stays in [`PENDING`], and
 //   the texture pass is told of it once a frame until the view is guarded.
+// What the guards' askings answer (`Seen::Done` for a view they found open
+// and made read-only, `Seen::Open` for one they cannot) is stamped by the
+// asking itself before it lets go of the guards' lock and the views' claims
+// ([`note_stamped`], `crate::watch::guard_soft_aliases`): from then on another
+// asking finds the view guarded and answers from the stamps alone.
 
 /// The last change of each page the table shows, by the guards' askings
 /// (`crate::watch`'s numbers): what [`writes`] answers with. A page has one
@@ -217,29 +222,48 @@ enum Seen {
 /// The one way in: table `pages` (page numbers, in order) changed as `seen`
 /// says (see the comment above [`STAMPS`]).
 fn note(pages: &[usize], seen: Seen) {
+    note_as(pages, seen, false);
+}
+
+/// [`note`] of pages the guards' asking stamped already, before it let go of
+/// the guards (see the comment above [`STAMPS`]): all of it but the stamp.
+fn note_stamped(pages: &[usize], seen: Seen) {
+    note_as(pages, seen, true);
+}
+
+fn note_as(pages: &[usize], seen: Seen, stamped: bool) {
     if pages.is_empty() {
         return;
     }
     match seen {
         Seen::Done => {
-            stamp(pages);
+            if !stamped {
+                stamp(pages);
+            }
             tell_textures(pages);
         }
         Seen::Opening => pending(pages),
         Seen::Open => {
-            stamp(pages);
+            if !stamped {
+                stamp(pages);
+            }
             pending(pages);
         }
     }
 }
 
-/// Stamps `pages` (page numbers) changed as of now.
+/// Stamps `pages` (page numbers) changed as of now. A stamp only grows: two
+/// threads stamping the same page take their numbers and the lock in either
+/// order, and the older number put in last would hide the newer one from an
+/// asking that took its own number between the two (it would find nothing
+/// new of a page written before it).
 fn stamp(pages: &[usize]) {
     let now = crate::watch::next_asking();
     {
         let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
         for &page in pages {
-            stamps.insert(page, now);
+            let at = stamps.entry(page).or_insert(now);
+            *at = (*at).max(now);
         }
     }
     let frame = crate::frame::current();
@@ -247,6 +271,14 @@ fn stamp(pages: &[usize]) {
     for &page in pages {
         frames.insert(page, frame);
     }
+}
+
+/// [`stamp`], for the guards' askings, which stamp the table pages they
+/// answer before they let go of the guards' lock
+/// (`crate::watch::guard_soft_aliases`); [`guard_views`] and [`look_again`]
+/// then note them as stamped ([`note_stamped`]).
+pub(crate) fn stamp_now(pages: &[usize]) {
+    stamp(pages);
 }
 
 /// Textures placed in the table's `pages` (page numbers, in order) that
@@ -461,7 +493,8 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
 /// (`crate::watch::guard_soft_aliases`), and each table page answered: one a
 /// view of which was open until now is [`Seen::Done`] (unless `told` is
 /// false: stamped, the texture pass not told), one a view of which cannot
-/// be guarded now is [`Seen::Open`].
+/// be guarded now is [`Seen::Open`]. (Both stamped already, by the asking,
+/// before it let go of the guards: only what [`note`] does besides is left.)
 fn guard_views(start: usize, end: usize, told: bool) {
     let (mut done, mut open) = (Vec::new(), Vec::new());
     for (page, opened, covered) in crate::watch::guard_soft_aliases(start, end) {
@@ -473,11 +506,9 @@ fn guard_views(start: usize, end: usize, told: bool) {
         }
     }
     if told {
-        note(&done, Seen::Done);
-    } else if !done.is_empty() {
-        stamp(&done);
+        note_stamped(&done, Seen::Done);
     }
-    note(&open, Seen::Open);
+    note_stamped(&open, Seen::Open);
 }
 
 /// Before an answer about `[start, end)` ([`writes`], [`before_merge`]):
@@ -542,7 +573,7 @@ fn look_again() {
             }
         }
     }
-    note(&done, Seen::Done);
+    note_stamped(&done, Seen::Done);
     pending(&still);
 }
 
@@ -711,6 +742,12 @@ mod tests {
         assert!(writes(base + PAGE, base + 3 * PAGE).is_none());
     }
 
+    /// Held by the tests that look at [`PENDING`] and call [`look_again`],
+    /// which takes every page out of the set and puts back those it cannot
+    /// guard yet: run beside each other, one test's page was out of the set,
+    /// or guarded and told by the other test's look, when it asserted.
+    static LOOKS_AGAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A table of our own: the page's bytes by its address.
     static FAKE: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<u8>>>> =
         std::sync::Mutex::new(None);
@@ -871,6 +908,7 @@ mod tests {
     /// play-20261127-214907).
     #[test]
     fn writes_through_the_pool_are_changes_of_the_table_pages_that_show_its_pages() {
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
@@ -1035,6 +1073,117 @@ mod tests {
         }
     }
 
+    /// Threads that write the pool's pages (faulting on the guards set there
+    /// on the table pages' behalf) and ask about the heap's table pages at
+    /// the same time, some under renderer port #6 and some not, some the
+    /// quick way (`VICTORY_SOFT_GUARD_QUICK`) and some as before: whoever
+    /// wrote a page before asking is told of that write, by its own asking
+    /// or by one that guarded the pool again after it. (The quick way takes
+    /// no claim of a view it finds guarded already; a fault opening it beside
+    /// the look must still reach the next asking.)
+    #[test]
+    fn no_write_through_the_pool_is_lost_between_askers() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        const PAGES: usize = 8;
+        const THREADS: usize = 8;
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // SAFETY: a pagefile-backed section of our own, a view of all of it
+        // (the pool) and a reservation (the heap the table shows it at).
+        let (section, pool, heap) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (PAGES * PAGE) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let pool = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE).Value as usize;
+            let heap =
+                VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(pool != 0 && heap != 0);
+            (section, pool, heap)
+        };
+        crate::inplace::title_memory_view(pool, PAGES * PAGE, section as usize, 0);
+        for k in 0..PAGES {
+            FAKE.lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(heap + k * PAGE, vec![0; PAGE]);
+        }
+        crate::watch::title_memory_unmapping(heap, PAGES * PAGE);
+        title_memory_soft(heap, PAGES * PAGE, true);
+        crate::watch::title_memory_remapped(heap, PAGES * PAGE);
+        crate::inplace::title_memory_view(heap, PAGES * PAGE, section as usize, 0);
+        for mode in [2u8, 1, 0] {
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    s.spawn(move || {
+                        crate::watch::PORT_GUARD_IN_TEST.set(t % 2 == 1);
+                        // 0: all quick; 1: every other thread as before; 2:
+                        // all as before.
+                        crate::watch::SOFT_QUICK_OFF_IN_TEST
+                            .set(mode == 2 || mode == 1 && t % 4 < 2);
+                        let mut last = [0u64; PAGES];
+                        let mut seed = t as u64 * 7919 + u64::from(mode) * 104_729 + 1;
+                        let mut next = |n: usize| {
+                            seed = seed
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            (seed >> 33) as usize % n
+                        };
+                        for _ in 0..400 {
+                            let page = next(PAGES);
+                            let from = page - next(page.min(3) + 1);
+                            let to = page + 1 + next((PAGES - page).min(3));
+                            // SAFETY: the pool is mapped read-write (read-only
+                            // by a guard of ours at times, which the fault
+                            // opens); each thread its own word.
+                            unsafe {
+                                ((pool + page * PAGE + t * 8) as *mut u64).write_volatile(1)
+                            };
+                            let (now, written) =
+                                crate::watch::writes(heap + from * PAGE, heap + to * PAGE, true)
+                                    .expect("the table's");
+                            let number = written
+                                .iter()
+                                .find(|w| w.0 == heap / PAGE + page)
+                                .map_or(0, |w| w.1);
+                            assert!(
+                                number > last[page],
+                                "mode {mode}, page {page}: {number} is not after {}",
+                                last[page]
+                            );
+                            for l in &mut last[from..to] {
+                                *l = now;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        crate::watch::title_memory_unmapping(heap, PAGES * PAGE);
+        title_memory_soft(heap, PAGES * PAGE, false);
+        crate::watch::title_memory_unmapping(pool, PAGES * PAGE);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool as *mut _,
+            });
+            CloseHandle(section);
+            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     /// The invariant (above [`STAMPS`]), source by source: after each way
     /// the bytes a table page shows can change, the next asking of a copy of
     /// it answers the page as written since the asking before (copies take
@@ -1042,6 +1191,7 @@ mod tests {
     /// the next frame's look ([`each_frame`]).
     #[test]
     fn every_change_of_a_table_page_reaches_the_copies_and_the_texture_pass() {
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
