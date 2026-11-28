@@ -569,6 +569,8 @@ fn forget_aliases(v: &Views, base: usize, bytes: usize, section: usize, offset: 
         if let Some(slot) = ALIASES.slot(at / K64, false) {
             slot.store(0, Ordering::Release);
         }
+        // (After the slot: who notes a page quiet reads it under that lock.)
+        crate::soft::quiet_lost_of(at / K64);
     };
     for k in 0..bytes.div_ceil(K64) {
         forget(base + k * K64);
@@ -616,6 +618,17 @@ pub(crate) fn alias_of(page: usize) -> Alias {
     // (Holding the census shared: a change of it clears the entry after.)
     let _ = slot.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire);
     decode(found)
+}
+
+/// What [`alias_of`] would say of `page`, if it is known with no lock.
+pub(crate) fn alias_known(page: usize) -> Option<Alias> {
+    let slot = ALIASES.slot(page / K64, false)?;
+    match slot.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        1 => Some(Alias::Alone),
+        2 => Some(Alias::Many),
+        n => Some(Alias::One((n as usize - 3) * K64)),
+    }
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
