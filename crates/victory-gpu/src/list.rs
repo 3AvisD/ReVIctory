@@ -1483,8 +1483,17 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// resolved. Counted by type: the first of each is logged, so a run says
+/// whether the title asks queries it never resolves through
+/// `ResolveQueryData` (and reads some other way, which nothing answers).
+extern "system" fn query_mark(_: This, _heap: This, kind: u32, index: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static MARKS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+    let n = MARKS[kind.min(15) as usize].fetch_add(1, Relaxed);
+    if n == 0 || n == 999 || n == 99_999 {
+        tracing::info!(kind, index, marks = n + 1, "queries: begun or ended, of this type (resolves are counted apart)");
+    }
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1493,6 +1502,15 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 /// by a query.
 /// shortcut: no query runs on the host GPU; results are plausible values,
 /// not measured ones (time spans come out as the submission's length).
+///
+/// The answers that do not depend on when the list ran (all but timestamps)
+/// are also written at once, when the resolve is recorded
+/// ([`early_answers`]): written only once the list has run, a title that
+/// reads its results a frame or two later (light coronas and glows faded by
+/// how much of them passed the depth test) can read the slot before the
+/// card behind it has got there, and find what stood there (zero, if it
+/// clears its slots). The census ([`query_census`]) says what the title
+/// asks for.
 extern "system" fn resolve_queries(
     this: This,
     _heap: This,
@@ -1507,6 +1525,7 @@ extern "system" fn resolve_queries(
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+        query_census(kind, count, None, 0, 0);
         return;
     };
     let (what, bytes) = match kind {
@@ -1516,20 +1535,90 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
-        return;
-    };
-    if end > size {
+    if offset.checked_add(u64::from(count) * bytes).is_none_or(|end| end > size) {
+        query_census(kind, count, None, 0, 0);
         return;
     }
+    let early = !matches!(what, Written::GpuTimestamp) && early_answers();
+    let (mut zero, mut other) = (0u32, 0u32);
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
             let what = if piece == 0 { what } else { Written::Value(0) };
+            if piece == 0 && let Written::Value(answer) = what {
+                // SAFETY: as above; title memory the title resolves into.
+                let held = unsafe { at.cast::<u64>().read_unaligned() };
+                if held == 0 && answer != 0 {
+                    zero += 1;
+                } else if held != answer {
+                    other += 1;
+                }
+            }
+            if early {
+                what.write(at, 8);
+            }
             defer_write(this, at as u64, what, 8);
         }
+    }
+    query_census(kind, count, Some(data as u64 + offset), zero, other);
+}
+
+/// Whether the answers of queries that do not depend on time are written
+/// when the resolve is recorded as well as once the list has run
+/// (`VICTORY_QUERY_EARLY=0`: only then, as before).
+fn early_answers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUERY_EARLY").is_none_or(|v| v != "0"))
+}
+
+/// Since the start, by query type (0-14; 15: any other): resolves, queries,
+/// resolves dropped (the buffer is not title memory, or too small: the title
+/// reads whatever stood there), queries whose slot held zero before the
+/// answer, queries whose slot held another value than the answer.
+static QUERIES: [[std::sync::atomic::AtomicU64; 5]; 16] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 16];
+
+/// Counts a resolve of `count` queries of type `kind` into title memory at
+/// `at` (`None`: dropped), `zero` of whose slots held zero and `other`
+/// another value than the answer. The first resolve of each type is logged
+/// with its place, and the census at every power of two of resolves.
+fn query_census(kind: u32, count: u32, at: Option<u64>, zero: u32, other: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let row = &QUERIES[kind.min(15) as usize];
+    let first = row[0].fetch_add(1, Relaxed) == 0;
+    row[1].fetch_add(u64::from(count), Relaxed);
+    row[2].fetch_add(u64::from(at.is_none()), Relaxed);
+    row[3].fetch_add(u64::from(zero), Relaxed);
+    row[4].fetch_add(u64::from(other), Relaxed);
+    if first {
+        tracing::info!(
+            kind,
+            count,
+            at = format_args!("{:#x}", at.unwrap_or(0)),
+            dropped = at.is_none(),
+            early = early_answers(),
+            "queries: the title resolves queries of this type (0 occlusion, 1 binary occlusion, 2 timestamps, 3 pipeline statistics; VICTORY_QUERY_EARLY)"
+        );
+    }
+    let n = ALL.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() && n >= 16 {
+        let rows: Vec<String> = QUERIES
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r[0].load(Relaxed) > 0)
+            .map(|(k, r)| {
+                let [calls, queries, dropped, zero, other] = r.each_ref().map(|c| c.load(Relaxed));
+                format!("type {k}: {calls} resolves of {queries} queries, {dropped} dropped, slots found zero {zero}, another value {other}")
+            })
+            .collect();
+        tracing::info!(
+            "queries resolved since the start (answers written when recorded too: {}; a slot found zero again and again is one the title clears after reading it): {}",
+            early_answers(),
+            rows.join("; ")
+        );
     }
 }
 
