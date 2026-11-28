@@ -3736,8 +3736,12 @@ impl State {
                 self.host_args[1].forget(param);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let rt = self.rt_begin(list, p);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        list.rt_end(rt);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3750,6 +3754,28 @@ impl State {
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+    }
+
+    /// With `VICTORY_RT_STAMPS`, a timestamp ahead of a dispatch of `p` if
+    /// it is a stage of the structure builder or reads title memory by
+    /// address (`crate::host::rtstamps`); the place for the one behind it.
+    #[cfg(feature = "diagnostics")]
+    fn rt_begin(&self, list: &HostList, p: &HostPipeline) -> Option<u32> {
+        use crate::host::rtstamps::{Kind, name_of, on};
+        if !on() || !p.compute {
+            return None;
+        }
+        let stage = p.stages.first()?;
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        if !builder && !stage.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            return None;
+        }
+        let kind = if builder { Kind::Builder } else { Kind::Traces };
+        let name = name_of(p.pso.as_raw() as usize, || match stage.shader.program_name() {
+            n if n == "unnamed" => p.name.clone(),
+            n => n,
+        });
+        list.rt_begin(kind, name)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5443,6 +5469,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        #[cfg(feature = "diagnostics")]
+        let rt = if kind == DISPATCH { self.rt_begin(list, p) } else { None };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -5455,6 +5483,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        list.rt_end(rt);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

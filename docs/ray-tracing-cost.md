@@ -214,3 +214,137 @@ reads, or the host's builds would replace them), and RDNA4's ray accelerator
 already does the node test the title's code emulates. Measure the split first
 (run 3); if the traces are most of it, the single-copy change of point 3 is
 the cheaper try.
+
+## Second look (2026-11-28): the runs 033118 (rays) and 032748 (none)
+
+`play-20261128-033118-fast-softpages.log` (`-Fast -Stream -SoftPages
+-RayTracing`, diag, 30 fps cap), its CPU profile (44 s), and
+`play-20261128-032748-fast-softpages.log` / `032500` without rays, same
+session. Means over 09:32:05-09:33:00 and 09:28:30-09:30:25.
+
+| | without rays | rays |
+|---|---:|---:|
+| frame | 33.3 ms (the 30 fps cap) | 62-74 ms (13.6-16.1 fps) |
+| card busy (share of the card's clock line) | 85% = **~28 ms** | 87% = **~57 ms** |
+| card idle behind the submitting thread | 4.8 ms | 8.3 ms |
+| submitting thread waiting for the card ("title memory read") | 0-0.7 ms | 40-57 ms |
+| asking the write watch (submitting thread) | 4.7 ms | 10.3 ms |
+| the lists' steps / their refreshes | 12.8 / 7.7 ms | 14.9 / 9.3 ms |
+| taking pages in refresh flushes (threads' sum) | 11.8 ms | 25.6 ms |
+| uploads (frame line "copies") | 9-10 ms, 45 MB | 10-12 ms, 77-84 MB |
+| lists submitted before translated (lateness summed) | 36 ms | 576 ms |
+| card memory | | 95-96% of an 11.4 GB budget; arenas 1,105 MB, growing ~64 MB per 10 s; 2,100-3,500 textures let go per 5 s; at the end 64 MB of arenas in the PC's memory |
+| per frame, memory line | | 172-325 builder dispatches, 48-113 that read by address, 1,150-1,800 pages looked at, 1.0-1.8 MB changed, 3.3-4.2 ms; the fault cap (2,048) reached |
+
+So rays add **~29 ms of the card a frame**, and 3.5 ms more of it idle.
+The card is what the frame waits for: the submitting thread waits 40-57 ms
+for it and works ~30% of the time (13 s of 44 in the profile). The CPU's
+extra work (write watch +5.6 ms, refreshes +1.6 ms, page taking +14 ms over
+threads, `memory::ready` ~5 s of the list threads' 76 s, its lock no longer
+the 11 s of the 183100 profile) can shorten the frame only by what the card
+stands idle behind it (8 ms at most). The card's memory is at the edge: at
+97% the arenas go to the PC's memory, and over the budget passes get 20-30
+times slower (above); `VICTORY_MEMORY_CARD_SHARE=90` is worth a run.
+
+**Which of the builder and the traces holds the 29 ms is still not
+measured** on the current build (the timing run light-13, before the
+builder's bounds: `CopyForBVHUpdate` 13.3 ms in 63 dispatches, traces
+24 ms). No capture with rays exists, and replaying one is a risk (the
+2026-11-25 ones hung the card). Hence two counters that need only an
+ordinary run:
+
+- `VICTORY_RT_STAMPS=1` (diagnostics): two timestamps around each dispatch
+  of a builder stage or of a program that reads title memory by address,
+  read when its list is reset. Every 5 s: "ray tracing on the card per
+  frame: the structure builder N ms in M dispatches, programs reading
+  structures by address N ms in M; costliest: ..." (program names from
+  their containers). A dispatch counts from the end of the work before it
+  to its own end. Cost: two bottom-of-pipe timestamps per such dispatch
+  (some 400 a frame); nothing with it off.
+- `VICTORY_BVH_PROBE` (on with the builder): the title's three imports of
+  `XboxBvhBuilder.dll` (`BuildRaytracingAccelerationStructureBatched2X`,
+  `CopyRaytracingAccelerationStructure`, `Rehydrate...Batched2X`) go
+  through wrappers that count what each call asks and call the DLL as
+  before. Every 5 s: "structure builder calls per frame: ... bottom levels
+  N built and N refitted, top levels ..., triangles (of them refitted), the
+  largest level, instances, build flags, sizes asked, copies by mode,
+  rehydrations"; each new vertex and index format once. That is how often
+  the title rebuilds and refits.
+
+### What the console's own traversal says (GDK 261000, reference only)
+
+The title's trace programs carry the SDK's standalone traversal
+(`XDXRStandaloneTraverse*.hlsli`): a short stack of 16 entries per lane in
+group-shared memory plus a few in registers, one node test per loop
+iteration, the test asked for every node kind with box sorting always on,
+the leaf's metadata read with a second load, an optional iteration limit,
+`ACCEPT_FIRST_HIT_AND_END_SEARCH` honoured by the loop. So:
+
+- ray flags, masks and early outs are the title's code and run as written;
+  nothing the node test ignores would end rays sooner;
+- our emulation does the console's work plus, per node, a look in the
+  directory, a view picked from the heap per lane (on AMD a loop over the
+  distinct copies the wave's lanes touch) and plain loads instead of the
+  texture unit's fetch. For a 128-byte box node the directory and the view
+  were taken twice; now once unless the node crosses a 64 KiB page
+  (`VICTORY_BVH_PAGE_REUSE`, on; the same bytes; tested on the card with a
+  node across two pages);
+- AMD's AGS 6.3.1 has no intrinsic for the hardware node test (its only
+  ray item is DXR's hit token): the RX 9070 XT's ray accelerators cannot
+  take the instruction outside DXR.
+
+### The title's quality presets for its GI (Ghidra)
+
+`globalIlluminationQuality` (live 1 on Series X, per the settings probe)
+indexes a table of four 256-byte presets at title+0x6b4d760 (getter
+title+0x5451e10, live level at title+0x6b4def4). Preset 0 halves two counts
+of preset 1 (+0x4: 2 against 4, +0x40: 12 against 24), switches off five
+feature bytes (+0xbc..+0xc0; title+0x3598fe0 runs its pass only where their
+bits match the frame), and lowers +0xf8 from 5 to 3 (buffer sizes in the GI
+listener, title+0xcd3b40). It is the title's own cheaper GI, a picture
+change, so not a default; A/B with
+`-More @{VICTORY_TITLE_QUALITY='globalIlluminationQuality=0'}`.
+`reflectionQuality` is already 0. Nothing found changes the rays per pixel
+or the rebuild rate without changing the picture.
+
+### Host ray tracing (DXR), revised
+
+The section above was wrong on one point: the dynamic structures' inputs
+are an API we see. The title calls its builder DLL with the standard D3D12
+build descriptions (geometries with vertex and index buffers by address,
+formats, transforms; instance descriptions by address; build flags), which
+the probe now reads. Host bottom levels for the dynamic structures could be
+built from them at the same place in the list (vertex data from our copies
+of title memory), and a top level from the instance descriptions with each
+console bottom-level address rewritten to the host one (a small pass). What
+stays hard:
+
+- the static world (3,000 packed structures in the opening; `Rehydrate`
+  gets the packed blob only): triangles would have to be read out of the
+  console's leaf nodes after rehydration to build host ones, and every
+  structure would be held twice on a card already at 95%;
+- the traversal: in each trace program the SDK's loop would have to be
+  found and replaced by an inline ray query, and what the title reads after
+  a hit (the committed leaf node, from which it loads the geometry index
+  and primitive; the instance node) made up from the host's hit (a
+  per-structure table from geometry and primitive to leaf node).
+
+Scope: four to eight weeks for the dynamic structures and one program
+family's traces, more for the static world; it gains at most the
+traversal's share of the 29 ms, not measured yet. First step: the
+`VICTORY_RT_STAMPS` run (is it the traces?) and the probe's line (how many
+dynamic levels and triangles a frame: is a host build per frame
+affordable?). If the traces dominate, a prototype for one program
+(`CS_RaytraceVBuffer_*`) tracing the dynamic structures through a host top
+level beside the title's own, compared hit by hit in a debug pass.
+
+### What to run
+
+    scripts\play.ps1 -Fast -Stream -Shaders -Exe <your copy>
+    scripts\play.ps1 -Fast -Stream -SoftPages -RayTracing -Log -Exe <your copy> -More @{ VICTORY_RT_STAMPS='1' }
+
+(the first once: the node test's translation changed). In the log: "ray
+tracing on the card per frame" and "structure builder calls per frame"
+beside the frame line. Then, as A/B in the same place,
+`VICTORY_MEMORY_CARD_SHARE='90'` and
+`VICTORY_TITLE_QUALITY='globalIlluminationQuality=0'`.

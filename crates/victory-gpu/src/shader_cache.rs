@@ -143,6 +143,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // The node test's second half looked up again (`VICTORY_BVH_PAGE_REUSE=0`),
+        // likewise only when set.
+        if !victory_shader::emit::bvh_page_reuse() {
+            bytes.extend_from_slice(b"VICTORY_BVH_PAGE_REUSE=0");
+        }
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.
         if let Some(form) = victory_shader::emit::legacy_mul_key() {
