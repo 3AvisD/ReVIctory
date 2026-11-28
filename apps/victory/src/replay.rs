@@ -138,6 +138,13 @@ pub(crate) struct Replay {
     /// The system's breadcrumbs after every command (VICTORY_D3D12_DRED=light).
     #[arg(long)]
     breadcrumbs: bool,
+    /// Put bytes over a buffer wherever the capture's copies bring them (its
+    /// contents at the start and what the CPU wrote between submissions):
+    /// `<resource>:<offset>:<bytes>`, offset and bytes in hexadecimal, the
+    /// bytes in memory order (`3c00` is the half 0x003c); `*<n>` after the
+    /// bytes repeats them (repeatable).
+    #[arg(long)]
+    poke: Vec<String>,
     /// Run only these lists, by their place in the frame (`3..7`, or `5`);
     /// of the others only barriers.
     #[arg(long)]
@@ -343,6 +350,28 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
+/// `--poke <resource>:<offset>:<bytes>[*<n>]` (offset and bytes in
+/// hexadecimal, bytes in memory order).
+fn poke(text: &str) -> Option<play::Poke> {
+    let mut parts = text.splitn(3, ':');
+    let res = parts.next()?.trim().trim_start_matches('#').parse().ok()?;
+    let at = u64::from_str_radix(parts.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+    let rest = parts.next()?;
+    let (hex, times) = match rest.split_once('*') {
+        Some((hex, n)) => (hex, n.trim().parse::<usize>().ok()?),
+        None => (rest, 1),
+    };
+    let hex = hex.trim();
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    let one: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    Some(play::Poke { res, at, bytes: one.repeat(times) })
+}
+
 pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
@@ -419,6 +448,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
+        pokes: r
+            .poke
+            .iter()
+            .map(|text| poke(text).with_context(|| format!("--poke {text}: not <resource>:<offset>:<bytes>[*<n>]")))
+            .collect::<Result<_>>()?,
     };
     if r.load_only {
         let player = play::Player::load(&r.folder, &options)?;
@@ -728,5 +762,16 @@ mod tests {
         assert_eq!(super::program_name(b"x PS_Clear_Wrapped y"), "PS_Clear");
         assert_eq!(super::program_name(b"nothing here"), "unnamed");
         assert!(!super::traces_rays(b"not a container"));
+    }
+
+    #[test]
+    fn pokes() {
+        use super::play::Poke;
+        let p = super::poke("56405:1a:003c*3").unwrap();
+        assert_eq!(p, Poke { res: 56405, at: 0x1a, bytes: vec![0, 0x3c, 0, 0x3c, 0, 0x3c] });
+        assert_eq!(super::poke("#7:0x10:ff").unwrap(), Poke { res: 7, at: 0x10, bytes: vec![0xff] });
+        assert_eq!(super::poke("7:10:f"), None, "half a byte");
+        assert_eq!(super::poke("7:10"), None, "no bytes");
+        assert_eq!(super::poke("x:10:ff"), None);
     }
 }
