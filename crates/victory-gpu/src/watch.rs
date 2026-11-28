@@ -398,7 +398,7 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn next_asking() -> u64 {
+pub(crate) fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
@@ -1346,6 +1346,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    // Shown by the runtime's table alone (`crate::soft`): no view to ask
+    // about; its changes are the runtime's notices.
+    if let Some(known) = crate::soft::writes(start, end) {
+        return Some(known);
+    }
     // Only the GPU uses it: watched, and never written by the title. (No
     // guard is set, nor the kernel asked.)
     if gpu_only(start, end) {
@@ -3258,6 +3263,11 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         // Another changes it now (a fault opens it): not covered.
         return false;
     }
+    // Shown by the runtime's table and not mapped (`crate::soft`): nothing
+    // writes it in place without a fault, which tells of it.
+    if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
+        return true;
+    }
     g.aliased.insert(block);
     if g.protected.contains(block) {
         return true;
@@ -3457,6 +3467,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::soft::changed(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3570,6 +3581,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
+        crate::soft::changed(at, len);
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
     } else {
@@ -4011,6 +4023,15 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // A page the runtime's table shows and nothing maps yet
+        // (`crate::soft`): mapped now, and the access made again.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] <= WRITE
+            && crate::soft::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE, r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
