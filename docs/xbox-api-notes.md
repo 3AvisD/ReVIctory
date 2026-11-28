@@ -542,14 +542,24 @@ written into a slot again, the targets were 4.3 GB in 1,170 copies against
    contents exist on the host alone, so they are never let go while the
    title holds them; they get the high residency priority (`keep_first`) so
    the system moves them out last, and are made only when a pass renders or
-   copies into them, or a slot writes them. A slot that only reads one does
-   not make it (`VICTORY_WAITING_AGAIN_TARGETS=1` does): it would be empty.
+   copies into them in a recorded command (a draw or dispatch through a
+   table, a clear, a copy). A slot that reads or could write one does not
+   make it (`VICTORY_WAITING_AGAIN_TARGETS=1`, `VICTORY_WAITING_AGAIN_WRITES=1`
+   do): it would be empty, and 856 such copies took 2.6 GB in
+   play-20261128-014226.
 2. *Caches of title memory* (textures the title fills, in blocks): drained
    to a line under the budget as it is now (`VICTORY_VRAM_TARGET_PERCENT`,
    85), asked again within a tenth of a second of the system saying the
    budget changed (`RegisterVideoMemoryBudgetChangeNotificationEvent`).
    Over the line, copies nothing holds go, those that empty a block first,
-   then the least lately used (`vram::plan`, `drain_order`).
+   then the least lately used (`vram::plan`, `drain_order`). Blocks are
+   32 MiB (`VICTORY_POOL_BLOCK_MB`), and holes are worked out of them: from
+   80 % of the budget to the line, whole sparse blocks are emptied of what
+   nothing holds (`VICTORY_POOL_EVACUATE`); from 80 % on, the copies of
+   whole sparse blocks that slots hold are replaced by copies cut from the
+   fullest block with room, filled from the old one on the card, the slots
+   moving to them once filled (`VICTORY_POOL_REPACK`, `vram::repack_order`,
+   a block's bytes every half second).
 3. *Everything else the layer makes*: noted by maker in the ledger
    (`VICTORY_VRAM_LEDGER`); what is made outside the layer (the swap
    chain, FidelityFX contexts) is measured around its call

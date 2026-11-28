@@ -1444,29 +1444,51 @@ fn waiting_again() -> bool {
 /// and the card stood at 93 % of its budget against 87 %. The lamp glass the
 /// switch is for is a texture the title fills; a target is made, and its
 /// waiting slots with it (`make_waiting`), by the first pass that renders or
-/// copies into it, and a slot that writes it (an unordered access view)
-/// still makes it here.
+/// copies into it.
 #[cfg(windows)]
 fn waiting_again_targets() -> bool {
     crate::switch::on("VICTORY_WAITING_AGAIN_TARGETS")
 }
 
+/// Whether a target whose unordered access view is written into a slot
+/// again is made then too (`VICTORY_WAITING_AGAIN_WRITES=1`; off: it waits,
+/// as one a slot only reads, for the first recorded command that binds it
+/// for writing: a draw or dispatch through a table, a clear, a copy).
+///
+/// A slot holding a view that could write a texture is no sign that a
+/// dispatch writes it: with them made, play-20261128-014226 held 856 such
+/// copies of 2,593 MB, the targets 3,619 MB in all against some 2,600 MB
+/// with `VICTORY_WAITING_AGAIN=0`, and the card stood at 94 % of its budget.
+/// How many of those left waiting a pass makes later is counted
+/// ([`AGAIN_KINDS`]).
+#[cfg(windows)]
+fn waiting_again_writes() -> bool {
+    crate::switch::on("VICTORY_WAITING_AGAIN_WRITES")
+}
+
 /// Whether a texture whose view was written into a slot again in a later
-/// frame is given its host copy now ([`waiting_again`] on): one the title
-/// fills, or one the slot writes (`writes`: an unordered access view), or
-/// with `targets` ([`waiting_again_targets`]) any.
+/// frame (or into many slots) is given its host copy now: one the title
+/// fills; one the slot writes (`writes`: an unordered access view) with
+/// `make_writes` ([`waiting_again_writes`]); with `targets`
+/// ([`waiting_again_targets`]) any.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn made_again(title_fills: bool, writes: bool, targets: bool) -> bool {
-    title_fills || writes || targets
+fn made_again(title_fills: bool, writes: bool, targets: bool, make_writes: bool) -> bool {
+    title_fills || (writes && make_writes) || targets
 }
 
 /// Since the start, of the textures [`waiting_again`] looked at: made, the
-/// title fills them (count, host bytes); made, targets (the slot writes
-/// them, or [`waiting_again_targets`]); left
-/// waiting, a slot only reads a target nothing has written ([`made_again`]),
-/// and the bytes of title memory those would have taken.
+/// title fills them (count, host bytes); made, targets
+/// ([`waiting_again_writes`], [`waiting_again_targets`]); left waiting,
+/// targets slots only read (count, bytes of title memory); left waiting,
+/// targets a slot writes (count, bytes of title memory); of the targets left
+/// waiting, those a recorded command made later.
 #[cfg(windows)]
-pub(crate) static AGAIN_KINDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static AGAIN_KINDS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// The targets left waiting ([`made_again`]), until made or released.
+#[cfg(windows)]
+static LEFT_WAITING: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Slot `handle` was written with a view of a texture whose waiting slots
 /// are `slots` (each with the frame it was last written in), in `frame`:
@@ -1502,6 +1524,9 @@ static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
+    if LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource) {
+        AGAIN_KINDS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     MADE_LATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1524,17 +1549,24 @@ fn wait_for(resource: usize, handle: u64, writes: bool) {
         let again = note_waiting(slots, handle, frame);
         (slots.len() > MOST, again && waiting_again())
     };
-    // (`VICTORY_WAITING_AGAIN_TARGETS`: only those whose copy holds or will
-    // hold something, `made_again`.)
+    // (`VICTORY_WAITING_AGAIN_TARGETS`, `VICTORY_WAITING_AGAIN_WRITES`: only
+    // those whose copy holds or will hold something, `made_again`; for many
+    // slots as for one written again: a target's copy made early is as
+    // empty.)
     let fills = crate::resource::title_fills(resource as This);
-    let again = again && {
-        let made = made_again(fills, writes, waiting_again_targets());
+    let make = (many || again) && {
+        let made = made_again(fills, writes, waiting_again_targets(), waiting_again_writes());
         if !made {
-            AGAIN_KINDS[4].fetch_add(1, Relaxed);
-            AGAIN_KINDS[5].fetch_add(crate::resource::title_texture_bytes(resource as This), Relaxed);
+            let kind = if writes { 6 } else { 4 };
+            let first = LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(resource);
+            if first {
+                AGAIN_KINDS[kind].fetch_add(1, Relaxed);
+                AGAIN_KINDS[kind + 1].fetch_add(crate::resource::title_texture_bytes(resource as This), Relaxed);
+            }
         }
         made
     };
+    let (many, again) = (many && make, again && make);
     if many || again {
         // Makes it, and notes it made.
         let began = std::time::Instant::now();
@@ -1631,6 +1663,8 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    #[cfg(windows)]
+    LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -2139,15 +2173,22 @@ mod tests {
         assert_eq!(slots, vec![(0x100, 12), (0x200, 13)]);
     }
 
-    /// Written again, a texture the title fills is made, and a target a
-    /// slot writes; a target a slot only reads waits for the pass that
-    /// renders it, unless `VICTORY_WAITING_AGAIN_TARGETS=1`.
+    /// Written again, a texture the title fills is made; a target, whether
+    /// a slot reads or writes it, waits for the recorded command that
+    /// renders, dispatches into, clears or copies into it, unless switched.
     #[test]
     fn only_textures_whose_copy_holds_something_are_made_when_written_again() {
-        assert!(made_again(true, false, false));
-        assert!(made_again(false, true, false));
-        assert!(!made_again(false, false, false));
-        assert!(made_again(false, false, true));
+        // The title fills it: made.
+        assert!(made_again(true, false, false, false));
+        assert!(made_again(true, true, false, false));
+        // A target a slot reads, or writes: it waits for a recorded command.
+        assert!(!made_again(false, false, false, false));
+        assert!(!made_again(false, true, false, false));
+        // `VICTORY_WAITING_AGAIN_WRITES=1`: the one a slot writes is made.
+        assert!(made_again(false, true, false, true));
+        assert!(!made_again(false, false, false, true));
+        // `VICTORY_WAITING_AGAIN_TARGETS=1`: any.
+        assert!(made_again(false, false, true, false));
     }
 
     /// What newer titles pass; tests use it throughout, so that reading the

@@ -79,8 +79,10 @@
 #               of a submission prepared together sent in one call with a full wait between them
 #               (VICTORY_JOIN_SEND=1; the log's "parts of submissions sent in the call" line). The
 #               log's first xmem line says which path runs.
-# -Memory       less of the card's memory in holes of the blocks of textures (not measured in a run
-#               yet, so not in -Fast): blocks of 32 MiB instead of 64 (VICTORY_POOL_BLOCK_MB=32: a
+# -Memory       now the default (play-20261128-014526: 94 % of the budget down to 90 %), kept so
+#               old command lines work; VICTORY_POOL_BLOCK_MB=64 and VICTORY_POOL_EVACUATE=0 undo it.
+#               Sparse blocks whose textures a slot holds are also moved into fuller blocks from 80 %
+#               of the budget (VICTORY_POOL_REPACK, on). Before: blocks of 32 MiB instead of 64 (a
 #               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
 #               card for the same textures) and, from 80 % of the budget up to the policy's line,
 #               blocks under half full emptied of the textures nothing holds and nothing used for 5 s
