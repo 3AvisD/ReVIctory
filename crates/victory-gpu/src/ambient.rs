@@ -153,8 +153,10 @@ fn reflect_parse(set: Option<&str>) -> f32 {
     }
 }
 
-/// The reflections' stand-in when `VICTORY_REFLECT_STANDIN` is not set.
-const REFLECT_DEFAULT: f32 = 0.0;
+/// The reflections' stand-in when `VICTORY_REFLECT_STANDIN` is not set: on
+/// (the user's runs with it at 1 looked right indoors; `0` or `off` turns
+/// it off). It acts only while the title's own rays find nothing ([`on`]).
+const REFLECT_DEFAULT: f32 = 1.0;
 
 /// Whether the reflections' stand-in acts now: the estimate is on and the
 /// menu's level is above 0.
