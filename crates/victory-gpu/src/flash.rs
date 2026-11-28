@@ -274,6 +274,14 @@ pub(crate) fn executed(
         }
         bits
     };
+    let exec = Exec { pipeline, kind, stride, arguments, copy: args.id(), bits, place: Place::Unread };
+    note(list, exec, max, (scratch, at), batched);
+}
+
+/// [`executed`] once the pipeline and the copy are told by `exec` (its
+/// place to be found here).
+fn note(list: &HostList, mut exec: Exec, max: u32, (scratch, at): (&ID3D12Resource, u64), batched: bool) {
+    let stride = exec.stride;
     let mut inner = list.flash.0.lock().unwrap_or_else(|e| e.into_inner());
     if inner.frame.is_none() {
         let frame = crate::frame::current();
@@ -319,7 +327,8 @@ pub(crate) fn executed(
             None => Place::Unread,
         }
     };
-    inner.execs.push(Exec { pipeline, kind, stride, arguments, copy: args.id(), bits, place });
+    exec.place = place;
+    inner.execs.push(exec);
 }
 
 /// Before `list` closes (before its batch buffers go back to the common
@@ -876,6 +885,45 @@ mod tests {
         // A frame the CPU side split elsewhere (far fewer calls) says nothing.
         let split = frame(400, &[(2, 0, 5, 49_000)]);
         assert!(not_issued(&before, &split, &after, 0.6).is_empty());
+    }
+
+    /// On the host (when the tests have one): records clamped in a batch and
+    /// one clamped alone come back as they ran once the list has run, summed
+    /// into their frame by pipeline and by execution.
+    #[test]
+    fn clamped_records_are_read_back_once_the_list_ran() {
+        let Some(host) = host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        let _ = host.log_messages();
+        let Some((src, ptr)) = host.shared_buffer(64) else { return };
+        // A dispatch of 5 x 2 x 1 groups, an empty one, a mesh dispatch of 7.
+        let words: [u32; 9] = [5, 2, 1, 0, 1, 1, 7, 1, 1];
+        // SAFETY: a mapped buffer of 64 bytes; nothing runs yet.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, 36) };
+        let id = 0xf1a5_0000_0000;
+        let (pipe, mesh) = (0xf1a5_0001usize, 0xf1a5_0002usize);
+        let exec = |pipeline, kind, arguments| Exec { pipeline, kind, stride: 12, arguments, copy: id, bits: 0, place: Place::Unread };
+        let (mut table, scratch) = crate::indirect::open_batch(&list, (id, &src), &[]).expect("a batch");
+        let a = table.place(id, 0, 2).expect("room");
+        let b = table.place(id, 12, 2).expect("room");
+        note(&list, exec(pipe, 2, 0x1000), 1, (&scratch, a), true);
+        note(&list, exec(pipe, 2, 0x100c), 1, (&scratch, b), true);
+        let alone = crate::indirect::bound(&list, (&src, 24), None, (10, 12, 1)).expect("a clamp");
+        note(&list, exec(mesh, 10, 0x1018), 1, (&alone, 0), false);
+        submitted(&[&list]);
+        closing(&list);
+        list.close();
+        assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        host.execute(&[&list]);
+        ran(&list);
+        list.reset();
+        let frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let f = frames.values().find(|f| f.pipes.contains_key(&pipe)).expect("the frame of the executions");
+        assert_eq!(f.pipes[&pipe], PipeAgg { kind: 2, execs: 2, empty: 1, work: 10 });
+        assert_eq!(f.pipes[&mesh], PipeAgg { kind: 10, execs: 1, empty: 0, work: 7 });
+        assert_eq!((f.execs[&(pipe, 0x1000)].words, f.execs[&(pipe, 0x100c)].work), ([5, 2, 1], 0));
+        assert!(matches!(f.execs[&(pipe, 0x1000)].place, Place::Batch { .. }));
+        assert!(matches!(f.execs[&(mesh, 0x1018)].place, Place::Copied { .. }));
     }
 
     #[test]
