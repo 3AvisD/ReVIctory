@@ -3534,13 +3534,23 @@ fn joins_asked() -> (usize, usize) {
     (parts, lists)
 }
 
+/// Why a part could not be prepared together with those before it
+/// ([`joinable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinRefused {
+    /// It has a title buffer copy or a step of ours done on the CPU.
+    CpuStep,
+    /// Something done on the CPU for it reads what those before it write.
+    Reads,
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> Result<(), JoinRefused> {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
-        return false;
+        return Err(JoinRefused::CpuStep);
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -3551,7 +3561,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    if blocked_by(&joined, next, false).is_some() { Err(JoinRefused::Reads) } else { Ok(()) }
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -3680,14 +3690,57 @@ pub(crate) fn settle_for_fence() {
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    let began = std::time::Instant::now();
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
         line.landed.drain(..n).collect()
     };
+    let lists = landed.iter().map(|(lists, _)| lists.len() as u64).sum::<u64>();
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
+    if lists > 0 {
+        let at = if LANDS_FOR_SUBMIT.get() { 2 } else { 0 };
+        LANDED_RESET[at].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LANDED_RESET[at + 1].fetch_add(lists, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// Set while the thread that prepares submissions calls [`land`] after
+    /// one ([`LANDED_RESET`]).
+    static LANDS_FOR_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the last frame line, for the relay's line: nanoseconds of [`land`]
+/// and the lists it reset, by the other threads (the late helper's, the send
+/// stage's), and by the thread that prepares submissions after one.
+static LANDED_RESET: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether, with the relay, the thread that prepares submissions leaves the
+/// reset of the landed flights' lists to the late helper
+/// (`VICTORY_LAND_HELPER=1`; off by default): it resets them after each
+/// submission, while the helper is woken after every landing to do the same
+/// ([`Host::relay_land`] sets `poke`), and they took turns at whatever was
+/// there.
+///
+/// That thread is the frame's limit (31 of 34 ms a frame in the runs of
+/// 2026-11-27). A reset drops the list's descriptor slots and upload memory
+/// and resets its host list ([`crate::list::recycle`]). Nothing waits for
+/// it but the pool of idle lists, and the helper runs [`land`] after every
+/// landing whatever this says. (Not on the relay's own thread: the resets
+/// take locks a thread waiting for a landing may hold.)
+fn land_by_helper() -> bool {
+    if !relay() || send_stage::on() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LAND_HELPER") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_HELPER"))
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -4065,6 +4118,17 @@ fn late_line(frames: f64) {
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+        );
+        let l: Vec<f64> = LANDED_RESET.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "landed flights' lists reset per frame: {:.0} lists in {:.2} ms by the thread that prepares submissions, after them, \
+             {:.0} lists in {:.2} ms by other threads (the late helper, woken after each landing; the send stage) \
+             (VICTORY_LAND_HELPER={}: the preparing thread leaves them to the helper)",
+            l[3],
+            l[2] / 1e6,
+            l[1],
+            l[0] / 1e6,
+            u8::from(land_by_helper()),
         );
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -5812,10 +5876,13 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        // (With the send stage its thread does it, after each send.)
-        if !send_stage::on() {
+        // (With the send stage its thread does it, after each send; with
+        // `VICTORY_LAND_HELPER` the late helper, after each landing.)
+        if !send_stage::on() && !land_by_helper() {
             let _landing = crate::timeline::span("landed lists reset and given back");
+            LANDS_FOR_SUBMIT.set(true);
             land();
+            LANDS_FOR_SUBMIT.set(false);
         }
     }
 
@@ -6248,6 +6315,10 @@ impl Host {
                 folded = Some(plan.take(runs));
             }
             let whole = folded.as_deref().map(join_whole);
+            #[cfg(feature = "diagnostics")]
+            if let (Some(fronts), Some(whole)) = (folded.as_deref(), whole.as_deref()) {
+                note_ask_cover(fronts, whole);
+            }
             let ranges: Vec<(usize, usize)> = match &whole {
                 Some(whole) => whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)).collect(),
                 None => {
@@ -8440,6 +8511,56 @@ static SPLIT: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Diagnostics, since the last frame-rate line: the shape of the flushes of
+/// refreshes spread over the kept threads ([`refresh_each`]), which the
+/// submitting thread waits for (the frame line's "refreshes", 11 ms a frame
+/// in ~30 flushes in the runs of 2026-11-27, against some 22 ms of copying
+/// on all threads): flushes; nanoseconds from each one's start to its end;
+/// the refreshes' own nanoseconds, all threads; the longest refresh of each
+/// flush, summed; from each flush's start to the start of its last refresh,
+/// summed (after that the flush only waits for the refreshes under way);
+/// refreshes.
+///
+/// A flush as long as its longest refresh waits for one copy; one as long as
+/// the refreshes' sum over the threads is bound by their work; one longer
+/// than both waits for something else (locks, the threads waking).
+#[cfg(feature = "diagnostics")]
+static FLUSH_SHAPE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`crate::shadow::wide_each`] for a flush of refreshes; in diagnostics
+/// builds each refresh timed for [`FLUSH_SHAPE`].
+fn refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::AtomicU64;
+        if n == 0 {
+            return;
+        }
+        let began = std::time::Instant::now();
+        // Own nanoseconds summed, the longest, the latest start (from `began`).
+        let shape: std::sync::Arc<[AtomicU64; 3]> = std::sync::Arc::new([const { AtomicU64::new(0) }; 3]);
+        let seen = shape.clone();
+        crate::shadow::wide_each(n, move |i| {
+            let start = std::time::Instant::now();
+            work(i);
+            let own = start.elapsed().as_nanos() as u64;
+            seen[0].fetch_add(own, Ordering::Relaxed);
+            seen[1].fetch_max(own, Ordering::Relaxed);
+            seen[2].fetch_max((start - began).as_nanos() as u64, Ordering::Relaxed);
+        });
+        let wall = began.elapsed().as_nanos() as u64;
+        let add = |i: usize, v: u64| FLUSH_SHAPE[i].fetch_add(v, Ordering::Relaxed);
+        add(0, 1);
+        add(1, wall);
+        add(2, shape[0].load(Ordering::Relaxed));
+        add(3, shape[1].load(Ordering::Relaxed));
+        add(4, shape[2].load(Ordering::Relaxed));
+        add(5, n as u64);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    crate::shadow::wide_each(n, work);
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -8521,6 +8642,38 @@ fn split_line(frames: f64) {
         p[1],
         p[2],
         p[3] / 1e6,
+    );
+    let cover: Vec<u64> = ASK_COVER.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    if cover[2] > 0 {
+        let mb = |b: u64| b as f64 / cover[2] as f64 / 1048576.0;
+        tracing::info!(
+            "a submission's asking of the write watch, on average over {} sampled: {:.1} MB of title memory from each copy's first \
+             refreshed byte to its last, of which the lists refresh {:.1} MB ({:.0}%)",
+            cover[2],
+            mb(cover[0]),
+            mb(cover[1]),
+            100.0 * cover[1] as f64 / cover[0].max(1) as f64,
+        );
+    }
+    let shape: Vec<f64> = FLUSH_SHAPE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let u = crate::shadow::update_split();
+    tracing::info!(
+        "refresh flushes spread over threads per frame ({} kept threads and the submitting one): {:.1} flushes of {:.0} \
+         refreshes, {:.2} ms from their starts to their ends (what the submitting thread waits), {:.2} ms the refreshes' own time \
+         on all threads ({:.2} ms a thread), {:.2} ms the longest refresh of each flush, {:.2} ms to the start of each one's last \
+         refresh (the rest: waiting for the refreshes under way); of the refreshes that asked, on all threads, {:.2} ms asking \
+         what was written in {:.0} askings, {:.2} ms taking the pages found stale",
+        crate::shadow::kept_threads(),
+        shape[0],
+        shape[5],
+        shape[1] / 1e6,
+        shape[2] / 1e6,
+        shape[2] / 1e6 / (crate::shadow::kept_threads() + 1) as f64,
+        shape[3] / 1e6,
+        shape[4] / 1e6,
+        u[0] as f64 / 1e6 / frames,
+        u[2] as f64 / frames,
+        u[1] as f64 / 1e6 / frames,
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -8748,6 +8901,62 @@ struct ListFront {
     whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// The textures to bring up to date, in order.
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Diagnostics ([`ASK_COVER`]): the title ranges of its refreshes of
+    /// copies asked about ahead, those that touch the one before joined.
+    #[cfg(feature = "diagnostics")]
+    exact: Vec<(usize, usize)>,
+}
+
+/// Diagnostics, since the last frame-rate line, of one submission in eight
+/// (the submitting thread does it): the title memory the submission's asking
+/// covers, per copy from its first refreshed byte to its last ([`join_whole`]),
+/// all copies joined; the bytes of that the lists really refresh; samples.
+/// An asking walks every page of its range (some 6 ns a page: 2.1 GB a
+/// frame, 3.2-3.6 ms, in the runs of 2026-11-27), whatever was written.
+#[cfg(feature = "diagnostics")]
+static ASK_COVER: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The bytes `ranges` (from, to) cover, overlaps once.
+#[cfg(feature = "diagnostics")]
+fn covered(mut ranges: Vec<(usize, usize)>) -> u64 {
+    ranges.sort_unstable();
+    let (mut bytes, mut end) = (0u64, 0usize);
+    for (from, to) in ranges {
+        let from = from.max(end);
+        if to > from {
+            bytes += (to - from) as u64;
+            end = to;
+        }
+    }
+    bytes
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod cover_tests {
+    use super::covered;
+
+    #[test]
+    fn overlapping_and_touching_ranges_count_once() {
+        assert_eq!(covered(Vec::new()), 0);
+        assert_eq!(covered(vec![(10, 20)]), 10);
+        assert_eq!(covered(vec![(30, 40), (10, 20), (15, 35)]), 30);
+        assert_eq!(covered(vec![(0, 10), (10, 20), (5, 6), (100, 101)]), 21);
+        assert_eq!(covered(vec![(5, 5), (0, 100), (20, 30)]), 100);
+    }
+}
+
+/// Notes a sampled submission in [`ASK_COVER`].
+#[cfg(feature = "diagnostics")]
+fn note_ask_cover(fronts: &[ListFront], whole: &[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(8) {
+        return;
+    }
+    let spans = covered(whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)).collect());
+    let exact = covered(fronts.iter().flat_map(|f| f.exact.iter().copied()).collect());
+    ASK_COVER[0].fetch_add(spans, Ordering::Relaxed);
+    ASK_COVER[1].fetch_add(exact, Ordering::Relaxed);
+    ASK_COVER[2].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A list's steps as [`front_spans`] takes them, folded per copy
@@ -8757,8 +8966,17 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut refreshed: ByCopy<usize> = ByCopy::default();
     let mut last = usize::MAX;
+    #[cfg(feature = "diagnostics")]
+    let mut exact: Vec<(usize, usize)> = Vec::new();
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
+            #[cfg(feature = "diagnostics")]
+            if shadow.asked_ahead() {
+                match exact.last_mut() {
+                    Some(r) if *from <= r.1 && r.0 <= *from + *len => (r.0, r.1) = (r.0.min(*from), r.1.max(*from + *len)),
+                    _ => exact.push((*from, *from + *len)),
+                }
+            }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             // (Most come several times on end.)
             let i = if whole.get(last).is_some_and(|w| std::sync::Arc::as_ptr(&w.0) as usize == key) {
@@ -8782,7 +9000,13 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
         _ => None,
     });
     let copies = fold_touches(touches);
-    ListFront { copies, whole, textures: staged }
+    ListFront {
+        copies,
+        whole,
+        textures: staged,
+        #[cfg(feature = "diagnostics")]
+        exact,
+    }
 }
 
 /// Per copy the span of everything `fronts` refresh, in the order of the
@@ -9431,7 +9655,7 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         longest_first(&mut spans);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        refresh_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -9493,7 +9717,7 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
+        refresh_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
@@ -9615,7 +9839,7 @@ impl Batch {
                 // A number to a free thread, not a job to each copy.
                 let mut refreshes = std::mem::take(&mut self.refreshes);
                 longest_first(&mut refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                refresh_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]

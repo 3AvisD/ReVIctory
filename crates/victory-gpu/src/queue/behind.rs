@@ -82,6 +82,10 @@ pub(super) trait Work: Send {
     {
         Err(next)
     }
+    /// Taking along behind a submission ended before [`Work::take_along`]
+    /// was asked: its queue had nothing more in the line (`untranslated`
+    /// false), or what came next was lists still being translated.
+    fn along_ended(_untranslated: bool) {}
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
     /// Renderer port #7 (`crate::port_journal`, from renderer patch #4): a mark taken when an entry is
@@ -425,6 +429,7 @@ impl<W: Work> Lane<W> {
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
+                W::along_ended(false);
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -436,6 +441,8 @@ impl<W: Work> Lane<W> {
                     continue;
                 }
                 state.items.insert(at, next);
+                drop(state);
+                W::along_ended(true);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -595,6 +602,12 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
+    fn along_ended(untranslated: bool) {
+        if crate::host::joins().0 >= 2 {
+            JOIN_ENDS[if untranslated { END_UNTRANSLATED } else { END_EMPTY }].fetch_add(1, Relaxed);
+        }
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
@@ -607,28 +620,41 @@ impl Work for Job {
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        let refused = |why: usize, next: Job| {
+            JOIN_ENDS[why].fetch_add(1, Relaxed);
+            Err(next)
+        };
         match &next {
             Job::Value(wait) => {
                 let met = wait.met()
                     || crate::host::late_met_known(wait) == Some(true)
                     || hosts().any(|list| crate::host::will_meet(list, wait));
                 if !met {
-                    return Err(next);
+                    return refused(END_VALUE, next);
                 }
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    return Err(next);
+                    return refused(END_FENCE, next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
-                    return Err(next);
+                if count >= most {
+                    return refused(END_PARTS, next);
+                }
+                if lists.1.len() + runs.len() > most_lists {
+                    return refused(END_LISTS, next);
+                }
+                match crate::host::joinable(hosts(), &runs) {
+                    Ok(()) => {}
+                    Err(crate::host::JoinRefused::CpuStep) => return refused(END_CPU_STEP, next),
+                    Err(crate::host::JoinRefused::Reads) => return refused(END_READS, next),
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Present(..) => return refused(END_PRESENT, next),
+            Job::Joined(..) | Job::Lists(..) => return refused(END_OTHER, next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -762,6 +788,33 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+
+/// Since the last frame-rate line, with [`crate::host::joins`]: what ended
+/// the taking along behind a submission (each prepared pass ends at one).
+/// Every pass of the preparing thread asks the write watch, flushes its
+/// refreshes, snapshots and sends once: 17.6 passes a frame for 38
+/// submissions in the runs of 2026-11-27.
+static JOIN_ENDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Its queue had nothing more in the line.
+const END_EMPTY: usize = 0;
+/// Lists still being translated came next.
+const END_UNTRANSLATED: usize = 1;
+/// A wait for a memory value not met, nor met by the parts taken.
+const END_VALUE: usize = 2;
+/// A fence wait not met, nor signalled by the parts taken.
+const END_FENCE: usize = 3;
+/// `VICTORY_JOIN_PARTS` parts taken.
+const END_PARTS: usize = 4;
+/// `VICTORY_JOIN_LISTS` lists taken.
+const END_LISTS: usize = 5;
+/// The next part has a title buffer copy or a step of ours on the CPU.
+const END_CPU_STEP: usize = 6;
+/// The next part reads on the CPU what those taken write.
+const END_READS: usize = 7;
+/// A present.
+const END_PRESENT: usize = 8;
+/// Anything else.
+const END_OTHER: usize = 9;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1002,6 +1055,26 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    if crate::host::joins().0 >= 2 {
+        let e: Vec<f64> = JOIN_ENDS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+        let (most, most_lists) = crate::host::joins();
+        tracing::info!(
+            "what ended the parts prepared together, per frame: nothing more of the queue in the line {:.1}, lists not \
+             translated yet {:.1}, a wait for a memory value not met {:.1}, a fence wait not met {:.1}, {most} parts \
+             (VICTORY_JOIN_PARTS) {:.1}, {most_lists} lists (VICTORY_JOIN_LISTS) {:.1}, a buffer copy or a step of ours on the CPU \
+             {:.1}, CPU reads of what the parts before write {:.1}, a present {:.1}, other {:.1}",
+            e[END_EMPTY],
+            e[END_UNTRANSLATED],
+            e[END_VALUE],
+            e[END_FENCE],
+            e[END_PARTS],
+            e[END_LISTS],
+            e[END_CPU_STEP],
+            e[END_READS],
+            e[END_PRESENT],
+            e[END_OTHER],
+        );
+    }
     let stood: Vec<f64> = STOOD.iter().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
     tracing::info!(
         "the line's thread stood with nothing free to run, per frame: {:.1} ms with nothing in the line (the title had not \

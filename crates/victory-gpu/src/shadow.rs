@@ -1560,6 +1560,20 @@ fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
     }
 }
 
+/// Diagnostics, since the last frame line: of the refreshes of copies that
+/// ask what was written ([`Shadow::update_free`]), on all threads, the
+/// nanoseconds of the asking (`crate::watch::writes`: the journal, the
+/// runtime's table, the guards, the kernel), the nanoseconds of taking the
+/// pages found stale, and how many askings.
+#[cfg(feature = "diagnostics")]
+static UPDATE_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`UPDATE_NS`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn update_split() -> [u64; 3] {
+    std::array::from_fn(|i| UPDATE_NS[i].swap(0, Ordering::Relaxed))
+}
+
 /// Copies `len` bytes, on several threads if they are many: a snapshot of
 /// the world's big heap is 100-170 MB per submission, 2-4 GB a frame, and
 /// one thread copies some 8 GB/s.
@@ -1655,9 +1669,32 @@ fn spin(there: impl Fn() -> bool) {
     SPINNING.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the logical
+/// processors, 2 to 6 (6 on a 16-core part with SMT), or
+/// `VICTORY_WIDE_THREADS=<n>` (1 to 31). They are shared by a submission's
+/// refreshes, the plan made beside it, the snapshots and the compares after
+/// the card, and are kept on the fast cores with the submitting thread.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        wide_threads_for(
+            std::env::var("VICTORY_WIDE_THREADS").ok().as_deref(),
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        )
+    })
+}
+
+/// [`wide_threads`], for the frame lines.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kept_threads() -> usize {
+    wide_threads()
+}
+
+fn wide_threads_for(setting: Option<&str>, logical: Option<usize>) -> usize {
+    match setting.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        Some(n) => n.min(31),
+        None => logical.map_or(4, |n| n / 4).clamp(2, 6),
+    }
 }
 
 fn workers() -> &'static Workers {
@@ -2072,9 +2109,24 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_of, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_of, find_pieces, wide, wide_threads_for};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A quarter of the processors, 2 to 6, unless `VICTORY_WIDE_THREADS`
+    /// gives a number (at most 31; 0 and words are ignored).
+    #[test]
+    fn helpers_are_a_quarter_of_the_processors_or_as_asked() {
+        assert_eq!(wide_threads_for(None, Some(32)), 6);
+        assert_eq!(wide_threads_for(None, Some(16)), 4);
+        assert_eq!(wide_threads_for(None, Some(4)), 2);
+        assert_eq!(wide_threads_for(None, None), 4);
+        assert_eq!(wide_threads_for(Some("12"), Some(32)), 12);
+        assert_eq!(wide_threads_for(Some(" 10 "), Some(32)), 10);
+        assert_eq!(wide_threads_for(Some("64"), Some(32)), 31);
+        assert_eq!(wide_threads_for(Some("0"), Some(32)), 6);
+        assert_eq!(wide_threads_for(Some("many"), Some(32)), 6);
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -4441,11 +4493,23 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let answer = crate::watch::writes(from, to, true);
+            #[cfg(feature = "diagnostics")]
+            let taking = {
+                let now = std::time::Instant::now();
+                UPDATE_NS[0].fetch_add((now - asking).as_nanos() as u64, Ordering::Relaxed);
+                UPDATE_NS[2].fetch_add(1, Ordering::Relaxed);
+                now
+            };
+            if let Some((now, written)) = answer {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                #[cfg(feature = "diagnostics")]
+                UPDATE_NS[1].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 self.refresh_check(from, to, now, &written);
                 #[cfg(feature = "diagnostics")]
                 {
