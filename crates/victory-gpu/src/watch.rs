@@ -143,14 +143,41 @@ fn quick_clean() -> bool {
     crate::toggled!("VICTORY_QUICK_CLEAN")
 }
 
+/// Counters of the frame lines alone, a set for each of some threads: the
+/// refreshing threads count some 10,000 times a frame, and one set for all of
+/// them had every count wait for the line of memory the others wrote.
+struct Counts<const N: usize>([CountsOf<N>; 16]);
+
+/// A thread's set, in lines of the processor's memory of its own.
+#[repr(align(64))]
+struct CountsOf<const N: usize>([std::sync::atomic::AtomicU64; N]);
+
+impl<const N: usize> Counts<N> {
+    const fn new() -> Counts<N> {
+        Counts([const { CountsOf([const { std::sync::atomic::AtomicU64::new(0) }; N]) }; 16])
+    }
+
+    fn add(&self, what: usize, n: u64) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local!(static MINE: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16);
+        let mine = MINE.try_with(|mine| *mine).unwrap_or(0);
+        self.0[mine].0[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Each, all sets together, from now on 0.
+    fn take(&self) -> [u64; N] {
+        std::array::from_fn(|i| self.0.iter().map(|set| set.0[i].swap(0, std::sync::atomic::Ordering::Relaxed)).sum())
+    }
+}
+
 /// Since the last frame line: refreshes [`nothing_new`] answered from
 /// [`NEWEST`], and those it walked.
-static QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static QUICK: Counts<2> = Counts::new();
 
 /// [`QUICK`], taken: (answered quickly, walked).
 pub(crate) fn quick_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (QUICK[0].swap(0, Relaxed), QUICK[1].swap(0, Relaxed))
+    let [quick, walked] = QUICK.take();
+    (quick, walked)
 }
 
 /// The quick half of [`nothing_new`], before the copy's notes are looked
@@ -159,12 +186,13 @@ pub(crate) fn quick_counts() -> (u64, u64) {
 /// the submission's asking or the blocks' bits know; `Some(false)` if
 /// something would have to be asked; `None` if the pages must be walked.
 pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option<bool> {
-    // Shown by the runtime's table: its changes are known to [`writes`]
-    // alone (`crate::soft`), not to the bits and the journal.
-    if crate::soft::involved(start, end) {
-        return Some(false);
-    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // Shown by the runtime's table: its changes are known to [`writes`]
+    // alone (`crate::soft`), not to the bits and the journal; unless all of
+    // the range is known to have none ([`soft_known`]).
+    if crate::soft::involved(start, end) {
+        return Some(ranged != 0 && soft_known() && nothing_new_soft(first, last, ranged));
+    }
     let known = published(start, end);
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
@@ -175,12 +203,83 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
     }
     match newest_in(first, last) {
         Some(newest) if newest <= ranged => {
-            QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            QUICK.add(0, 1);
             Some(true)
         }
         _ => None,
     }
 }
+
+/// Whether a range that the runtime's table shows in part or whole is said
+/// to have nothing new from its bits (`VICTORY_SOFT_KNOWN=0`: asked, as
+/// before; A/B-able by that name).
+///
+/// A range with a table page was asked about in full at every refresh
+/// ([`writes`]: the guards, the kernel's marks, the journal and the
+/// stamps), ~3,300 times a frame, though 99.4% of what they looked at had
+/// nothing new (the "checked / unchanged" of the copies' line): 33 ms a frame
+/// of the refreshing threads' time (run play-20261128-124847). Now first:
+/// every table page of it is noted quiet and none waits
+/// (`crate::soft::settled_word`), so that asking would do nothing to them; the
+/// other blocks are known by their bits, as for a range without them; and
+/// neither the newest note of a page nor the newest stamp is after the
+/// asking that took the range whole. An asking then would find nothing.
+fn soft_known() -> bool {
+    #[cfg(test)]
+    if SOFT_QUIET_OFF_IN_TEST.get() {
+        return false;
+    }
+    crate::toggled!("VICTORY_SOFT_KNOWN")
+}
+
+/// Since the last frame line: ranges the table shows in part answered by
+/// their bits ([`soft_known`]), and those that were not, by what was the
+/// matter first: too long a range, a table page not settled (a view of it not
+/// known guarded, or it waits), another block not known by its bit, a note
+/// after the asking that took the range, a stamp after it.
+static SOFT_KNOWN: Counts<6> = Counts::new();
+
+/// [`nothing_new_quick`] for a range the table shows in part or whole, pages
+/// `[first, last)`: whether nothing was written after asking `ranged`, as the
+/// bits alone know it.
+fn nothing_new_soft(first: usize, last: usize, ranged: u64) -> bool {
+    // The blocks first, then what was noted or stamped of them (what opens a
+    // view clears its bit before it can be written, and stamps after; a
+    // block known clean by its bit changes only through a fault that clears
+    // it before).
+    let mut matter = if last - first > STAMP_MOST || !light() { 1 } else { 0 };
+    if matter == 0 {
+        for word in first / 64..last.div_ceil(64) {
+            let of = in_word(word * 64, first, last);
+            let settled = crate::soft::settled_word(word);
+            if of & crate::soft::table_word(word) & !settled != 0 {
+                matter = 2;
+                break;
+            }
+            // (As `published` asks: the one bit, then what was put in beside
+            // the guard.)
+            let known = PUBLISHED.word(word);
+            if of & !(settled | known & !BESIDE.word(word)) != 0 {
+                matter = 3;
+                break;
+            }
+        }
+    }
+    if matter == 0 && newest_in(first, last).is_none_or(|newest| newest > ranged) {
+        matter = 4;
+    }
+    if matter == 0 && crate::soft::newest_in(first, last).is_none_or(|newest| newest > ranged) {
+        matter = 5;
+    }
+    SOFT_KNOWN.add(matter, 1);
+    if matter == 0 {
+        QUICK.add(0, 1);
+    }
+    matter == 0
+}
+
+/// The pages of a range [`nothing_new_soft`] looks at, at most.
+const STAMP_MOST: usize = 1 << 12;
 
 /// The pages of a part of the journal ([`Notes`]): pieces of
 /// `1 << SHARD_SHIFT` pages (64 MiB), every [`SHARDS`]th piece in one part.
@@ -1514,7 +1613,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    QUICK.add(1, 1);
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
@@ -1683,6 +1782,8 @@ thread_local! {
     pub(crate) static SOFT_QUICK_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`soft_guard_free`] off, for what this thread does.
     pub(crate) static SOFT_FREE_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`soft_quiet`] off for what this thread asks.
+    pub(crate) static SOFT_QUIET_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -1765,20 +1866,30 @@ fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// [`SOFT_KNOWN`], taken (for the frame line "copies by kind").
+pub(crate) fn soft_known_counts() -> [u64; 6] {
+    SOFT_KNOWN.take()
+}
+
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     tracing::info!("guards per frame: {}", guard_classes_line(frames));
-    let looks: Vec<f64> = SOFT_ALIAS_LOOKS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    let looks = SOFT_ALIAS_LOOKS.take().map(|n| n as f64 / frames);
+    let quiet = SOFT_QUIET_COUNTS.take().map(|n| n as f64 / frames);
     if looks[0] != 0.0 {
         tracing::info!(
             "the table's pages' other views guarded at askings, per frame (VICTORY_SOFT_GUARD_QUICK=1): {:.0} askings, {:.0} table pages \
              shown elsewhere looked at, {:.0} of them with every other view guarded already (no claim taken, nothing changed), \
-             {:.0} of those seen so with no lock (VICTORY_SOFT_GUARD_FREE={})",
+             {:.0} of those seen so with no lock (VICTORY_SOFT_GUARD_FREE={}); {:.0} skipped by their bits, a word at a time, {:.0} noted so              (VICTORY_SOFT_QUIET={}){}",
             looks[0],
             looks[1],
             looks[2],
             looks[3],
             u8::from(soft_guard_free()),
+            quiet[0],
+            quiet[1],
+            u8::from(soft_quiet()),
+            if quiet_check() { format!("; skipped wrongly: {:.0} (VICTORY_SOFT_QUIET_CHECK=1)", quiet[2] * frames) } else { String::new() },
         );
     }
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
@@ -2553,6 +2664,14 @@ impl Blocks {
         }
     }
 
+    /// How many of blocks `[first, last)` are there, a word of 64 at a time.
+    fn count_in(&self, first: usize, last: usize) -> usize {
+        if first >= last {
+            return 0;
+        }
+        (first / 64..=(last - 1) / 64).map(|word| (self.word(word) & in_word(word * 64, first, last)).count_ones() as usize).sum()
+    }
+
     /// Those of `range`, in order.
     fn range(&self, range: impl RangeBounds<usize>) -> impl Iterator<Item = usize> + '_ {
         let first = match range.start_bound() {
@@ -3102,7 +3221,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.count_in(first, last) == last - first && !BESIDE.any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
@@ -3541,7 +3660,7 @@ pub(crate) fn soft_guard_quick() -> bool {
 /// Since the last frame line: [`guard_soft_aliases`] calls the quick way,
 /// the table's pages they looked at that are shown elsewhere too, and of
 /// those the pages all of whose other views were guarded already.
-static SOFT_ALIAS_LOOKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static SOFT_ALIAS_LOOKS: Counts<4> = Counts::new();
 
 /// Whether [`guard_soft_aliases`] looks first with no lock
 /// (`VICTORY_SOFT_GUARD_FREE=0`: under the guards' lock and the census's, as
@@ -3567,69 +3686,181 @@ pub(crate) fn soft_guard_free() -> bool {
     crate::toggled!("VICTORY_SOFT_GUARD_FREE")
 }
 
+/// Whether the table pages found guarded at every other view are remembered
+/// as quiet ([`crate::soft::QUIET`]'s bits) and the next askings skip them a
+/// word at a time (`VICTORY_SOFT_QUIET=0`: each looked at again, as
+/// [`soft_guard_free`] alone; A/B-able by that name).
+///
+/// What it was (profile of play-20261128-124847, driving at 25 fps): looking
+/// at the ~63,000 table pages a frame of which 99% had nothing to do, each
+/// with five reads of memory far apart (the table's bit, the remembered
+/// address, the other view's three bits), was 17 ms of the 64 ms a frame of
+/// the refreshing threads' time (the submitting thread and six others wait
+/// 10.5 ms a frame for the flushes of refreshes). A quiet page is a bit of a
+/// word; what opens or changes a view clears it.
+pub(crate) fn soft_quiet() -> bool {
+    #[cfg(test)]
+    if SOFT_QUIET_OFF_IN_TEST.get() {
+        return false;
+    }
+    crate::toggled!("VICTORY_SOFT_QUIET")
+}
+
+/// Since the last frame line: table pages skipped as quiet, pages noted
+/// quiet, and (diagnostic, [`quiet_check`]) pages found skipped wrongly.
+static SOFT_QUIET_COUNTS: Counts<3> = Counts::new();
+/// [`quiet_check`]'s, for what is said of it.
+static QUIET_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostic (`VICTORY_SOFT_QUIET_CHECK=1`; off by default): every page an
+/// asking skips as quiet is looked at as without [`soft_quiet`], and said if
+/// it is not guarded (and not a moment later either: an opening beside it
+/// is seen between its steps). The count stays 0 if the bits are right.
+fn quiet_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SOFT_QUIET_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// The other view at `other` of a table page's physical page: read-only by
+/// our hand, aliased, claimed by nobody, or a page of the table itself. (In
+/// this order, the claim last: who guards a view stamps its table pages
+/// before letting go of the claim, `stamp_soft_written`.)
+fn guarded_for_table(other: usize) -> bool {
+    let block = other / BLOCK;
+    if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
+        return true;
+    }
+    let set = PROTECTED_BLOCKS.contains(block) && ALIASED_BLOCKS.contains(block);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    set && !BUSY.any(block, block + 1)
+}
+
+/// [`quiet_check`] of the table pages `skipped` (a bit each) of word `word`.
+fn check_quiet(word: usize, skipped: u64) {
+    let guarded = |page: usize| crate::inplace::pages_of(page * BLOCK).into_iter().filter(|&at| at != page * BLOCK).all(guarded_for_table);
+    for bit in BitsOf(skipped) {
+        let page = word * 64 + bit;
+        let mut quiet = true;
+        for _ in 0..4 {
+            if guarded(page) {
+                quiet = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            if crate::soft::quiet_word(word) >> bit & 1 == 0 || !crate::soft::any(page * BLOCK, page * BLOCK + 1) {
+                quiet = false;
+                break;
+            }
+        }
+        if quiet {
+            SOFT_QUIET_COUNTS.add(2, 1);
+            let n = QUIET_WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    page = format_args!("{:#x}", page * BLOCK),
+                    views = ?crate::inplace::pages_of(page * BLOCK).into_iter().map(|at| format!("{at:#x}:{}", block_state(at))).collect::<Vec<_>>(),
+                    "a table page was skipped as quiet though a view of its physical page is not guarded (VICTORY_SOFT_QUIET_CHECK=1)"
+                );
+            }
+        }
+    }
+}
+
 /// [`soft_guard_free`]'s look at the table pages of `[start, end)` (whole
 /// blocks): those whose other views may need guarding (or telling) go into
 /// `pages` and `others` as [`crate::inplace::shown_elsewhere_into`] gives
 /// them, for the look under the lock; how many were left out.
 fn table_pages_unguarded(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> u64 {
-    use std::sync::atomic::Ordering::{Acquire, SeqCst};
-    // Read-only by our hand, aliased, claimed by nobody: in this order, the
-    // claim last (who guards a view stamps its table pages before letting go
-    // of the claim, `stamp_soft_written`).
-    let guarded_already = |other: usize| {
-        let block = other / BLOCK;
-        if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
-            return true;
-        }
-        let set = PROTECTED_BLOCKS.contains(block) && ALIASED_BLOCKS.contains(block);
-        std::sync::atomic::fence(Acquire);
-        set && !BUSY.any(block, block + 1)
-    };
+    use std::sync::atomic::Ordering::SeqCst;
+    let guarded_already = guarded_for_table;
+    let by_bits = soft_quiet();
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let (mut noted, mut skipped) = (0u64, 0u64);
     for free in [true, false] {
         pages.clear();
         others.clear();
         let before = GUARDS_ALONE.load(SeqCst);
         let free = free && before.is_multiple_of(2);
         let mut quiet = 0u64;
-        for page in (start..end).step_by(BLOCK) {
-            if !crate::soft::any(page, page + BLOCK) {
+        for word in first / 64..last.div_ceil(64) {
+            let table = crate::soft::table_word(word) & in_word(word * 64, first, last);
+            if table == 0 {
                 continue;
             }
-            let at = others.len();
-            match crate::inplace::alias_of(page) {
-                crate::inplace::Alias::Alone => continue,
-                crate::inplace::Alias::One(other) => {
-                    if free && guarded_already(other) {
-                        quiet += 1;
-                        continue;
-                    }
-                    others.push(other);
-                }
-                crate::inplace::Alias::Many => {
-                    // The census is read for this page alone: a read guard
-                    // kept across the loop deadlocked (2026-11-28, hang at
-                    // loading). `alias_of` above takes the same lock again
-                    // for the next page. A writer waiting meanwhile (the
-                    // title unmapping, `title_memory_changed`) holds back
-                    // that second read: std's RwLock lets no new reader in
-                    // ahead of a waiting writer. So the writer waited for
-                    // our first guard, and every reader of the census waited
-                    // for the writer.
-                    crate::inplace::ViewsCursor::open().other_pages_into(page, others);
-                    if others.len() == at {
-                        continue;
-                    }
-                    if free && others[at..].iter().all(|&other| guarded_already(other)) {
-                        others.truncate(at);
-                        quiet += 1;
-                        continue;
-                    }
+            // (Set and cleared by who holds the page's lock, a moment each:
+            // a page found set here was guarded at that moment. The bits
+            // before anything else is read.)
+            let skip = if by_bits { table & crate::soft::quiet_word(word) } else { 0 };
+            if skip != 0 {
+                quiet += u64::from(skip.count_ones());
+                skipped += u64::from(skip.count_ones());
+                if quiet_check() {
+                    check_quiet(word, skip);
                 }
             }
-            pages.push((page, at, others.len() - at));
+            for bit in BitsOf(table & !skip) {
+                let page = (word * 64 + bit) * BLOCK;
+                let at = others.len();
+                match crate::inplace::alias_of(page) {
+                    crate::inplace::Alias::Alone => {
+                        if by_bits {
+                            crate::soft::note_quiet(page / BLOCK, || crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Alone));
+                        }
+                        continue;
+                    }
+                    crate::inplace::Alias::One(other) => {
+                        if free && guarded_already(other) {
+                            quiet += 1;
+                            if by_bits {
+                                noted += 1;
+                                crate::soft::note_quiet(page / BLOCK, || {
+                                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other)) && guarded_already(other)
+                                });
+                            }
+                            continue;
+                        }
+                        others.push(other);
+                    }
+                    crate::inplace::Alias::Many => {
+                        // The census is read for this page alone: a read guard
+                        // kept across the loop deadlocked (2026-11-28, hang at
+                        // loading). `alias_of` above takes the same lock again
+                        // for the next page. A writer waiting meanwhile (the
+                        // title unmapping, `title_memory_changed`) holds back
+                        // that second read: std's RwLock lets no new reader in
+                        // ahead of a waiting writer. So the writer waited for
+                        // our first guard, and every reader of the census
+                        // waited for the writer.
+                        let mut census = crate::inplace::ViewsCursor::open();
+                        census.other_pages_into(page, others);
+                        if others.len() == at {
+                            continue;
+                        }
+                        if free && others[at..].iter().all(|&other| guarded_already(other)) {
+                            if by_bits {
+                                noted += 1;
+                                // (With the census held: the views stay the
+                                // ones found, until the bit is set.)
+                                crate::soft::note_quiet(page / BLOCK, || others[at..].iter().all(|&other| guarded_already(other)));
+                            }
+                            drop(census);
+                            others.truncate(at);
+                            quiet += 1;
+                            continue;
+                        }
+                    }
+                }
+                pages.push((page, at, others.len() - at));
+            }
         }
         std::sync::atomic::fence(SeqCst);
         if !free || GUARDS_ALONE.load(SeqCst) == before {
+            if noted != 0 {
+                SOFT_QUIET_COUNTS.add(1, noted);
+            }
+            if skipped != 0 {
+                SOFT_QUIET_COUNTS.add(0, skipped);
+            }
             return quiet;
         }
         // Someone held the guards alone meanwhile: all of it under the lock.
@@ -3639,7 +3870,6 @@ fn table_pages_unguarded(start: usize, end: usize, pages: &mut Vec<(usize, usize
 
 /// [`guard_soft_aliases`] the quick way ([`soft_guard_quick`]).
 fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> Vec<(usize, bool, bool)> {
-    use std::sync::atomic::Ordering::Relaxed;
     // (However many views show the page: a page the title maps at many
     // addresses at once is still one page its pool writes.)
     let mut quiet = 0u64;
@@ -3648,11 +3878,11 @@ fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize
     } else {
         crate::inplace::shown_elsewhere_into(start / BLOCK * BLOCK, end, |page| crate::soft::any(page, page + BLOCK), pages, others);
     }
-    SOFT_ALIAS_LOOKS[0].fetch_add(1, Relaxed);
-    SOFT_ALIAS_LOOKS[1].fetch_add(pages.len() as u64 + quiet, Relaxed);
-    SOFT_ALIAS_LOOKS[3].fetch_add(quiet, Relaxed);
+    SOFT_ALIAS_LOOKS.add(0, 1);
+    SOFT_ALIAS_LOOKS.add(1, pages.len() as u64 + quiet);
+    SOFT_ALIAS_LOOKS.add(3, quiet);
     if pages.is_empty() {
-        SOFT_ALIAS_LOOKS[2].fetch_add(quiet, Relaxed);
+        SOFT_ALIAS_LOOKS.add(2, quiet);
         return Vec::new();
     }
     install();
@@ -3695,7 +3925,7 @@ fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize
         each(&g, None);
         stamp_soft_written(&written);
     }
-    SOFT_ALIAS_LOOKS[2].fetch_add(quiet, Relaxed);
+    SOFT_ALIAS_LOOKS.add(2, quiet);
     written
 }
 
@@ -3955,6 +4185,11 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        // (What opened it through `open_given` told the table's pages of the
+        // view it took out of `aliased`.)
+        if g.aliased.contains(block) {
+            crate::soft::guard_opened(block);
+        }
     }
     for &block in blocks {
         let mut old = 0;
@@ -4801,6 +5036,7 @@ impl OneTest {
         PORT_GUARD_IN_TEST.set(false);
         SOFT_QUICK_OFF_IN_TEST.set(false);
         SOFT_FREE_OFF_IN_TEST.set(false);
+        SOFT_QUIET_OFF_IN_TEST.set(false);
         PORT_JOURNAL_IN_TEST.set(false);
         crate::titlewrite::ON_IN_TEST.set(false);
     }
@@ -4875,6 +5111,63 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A range the table shows in part is known to have nothing new only if
+    /// every table page of it is quiet and waits for nothing, every other
+    /// block is known by its bit with nothing put in beside its guard, and no
+    /// note or stamp is after the asking that took the range.
+    #[test]
+    fn ranges_of_table_pages_are_known_by_their_bits_alone() {
+        let _one = one_test_at_a_time();
+        // Far from any real memory. Pages 1 and 2 are the table's, 3 is not.
+        let base = 0x7b40_0000_0000usize;
+        let at = |k: usize| base + k * PAGE;
+        crate::soft::title_memory_soft(at(1), 2 * PAGE, true);
+        let known = |from: usize, to: usize, ranged| nothing_new_quick(at(from), at(to), ranged) == Some(true);
+        let ranged = next_asking();
+        // (Table pages that are known holes have this bit set too, and it
+        // says nothing of what they show.)
+        PUBLISHED.set(at(1) / BLOCK);
+        PUBLISHED.set(at(2) / BLOCK);
+        PUBLISHED.set(at(3) / BLOCK);
+        assert!(!known(1, 2, ranged), "not quiet");
+        crate::soft::note_quiet(at(1) / PAGE, || true);
+        assert!(known(1, 2, ranged) && !known(1, 2, 0));
+        assert!(!known(1, 3, ranged), "page 2 is not quiet");
+        crate::soft::note_quiet(at(2) / PAGE, || true);
+        assert!(known(1, 3, ranged) && known(1, 4, ranged), "and the block of no table's page is known");
+        crate::soft::quiet_lost(&[at(2) / PAGE]);
+        assert!(!known(1, 3, ranged), "not any more");
+        crate::soft::note_quiet(at(2) / PAGE, || true);
+        // Another block of the range.
+        PUBLISHED.clear(at(3) / BLOCK);
+        assert!(!known(1, 4, ranged) && known(1, 3, ranged));
+        PUBLISHED.set(at(3) / BLOCK);
+        BESIDE.set(at(3) / BLOCK);
+        assert!(!known(1, 4, ranged), "put in beside its guard");
+        BESIDE.clear(at(3) / BLOCK);
+        assert!(known(1, 4, ranged));
+        // A note and a stamp, each after the asking.
+        let note = {
+            let mut j = journal_mut();
+            let now = next_asking();
+            j.notes.note(at(3) / PAGE, WHOLE, now);
+            now
+        };
+        assert!(!known(1, 4, ranged) && known(1, 4, note));
+        crate::soft::stamp_now(&[at(1) / PAGE]);
+        let stamped = next_asking();
+        assert!(!known(1, 4, note) && known(1, 4, stamped));
+        // A view of a table page is opened (no census of it here: told).
+        crate::soft::view_opened(at(1), PAGE);
+        assert!(!known(1, 2, stamped), "a view of it was opened");
+        crate::soft::note_quiet(at(1) / PAGE, || true);
+        assert!(!known(1, 2, stamped), "noted quiet again: it waits for a look at its views all the same");
+        for k in 1..4 {
+            PUBLISHED.clear(at(k) / BLOCK);
+        }
+        crate::soft::title_memory_soft(at(1), 2 * PAGE, false);
+    }
 
     /// The quick bound of a range's notes is never below one of them, and a
     /// range too long for it is left to the walk.
