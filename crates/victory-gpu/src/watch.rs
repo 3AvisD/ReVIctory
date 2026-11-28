@@ -2408,17 +2408,36 @@ fn open_one_shared(g: &Guards, block: usize) -> usize {
 /// Opens all guarded blocks of `[start, end)` while holding [`GUARDS`] shared
 /// (renderer port #6): each protected block is opened under its own (and its
 /// aliases') claims, avoiding an exclusive lock on [`GUARDS`].
+///
+/// The blocks by their bits of [`PROTECTED`], not by [`Guards::protected`]: a
+/// block has its bit from before it is made read-only until after it is
+/// writable again, and is in the set for less than that at both ends. One
+/// that another thread is guarding is not in it yet, and one that another is
+/// opening is in it no more, read-only still. The claim of such a block is
+/// waited for: then it is open, or opened here. (By the set, the kernel's
+/// write into it met a read-only page: "os error 998" of the title's reads.)
 fn open_range_shared(g: &Guards, start: usize, end: usize) -> usize {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
     }
-    let blocks: Vec<usize> = g.protected.range(first..last).collect();
     let mut opened = 0;
-    for block in blocks {
+    for block in PROTECTED.set_in(first, last) {
         opened += open_one_shared(g, block);
     }
     opened
+}
+
+/// Waits, holding [`GUARDS`] shared, for who is guarding blocks of
+/// `[first, last)` now (renderer port #6) and has not noted yet what came of
+/// it, be it that a block is not there: what is noted of them after this was
+/// found after this was called, or is there to be seen.
+fn guards_settled(g: &Guards, first: usize, last: usize) {
+    for block in PROTECTED.set_in(first, last) {
+        if !g.protected.contains(block) {
+            drop(Claims::wait_for(&[block]));
+        }
+    }
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
@@ -2516,8 +2535,12 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    if guards_shared().held.range(range.clone()).next().is_none() {
-        return;
+    {
+        let g = guards_shared();
+        guards_settled(&g, range.start, range.end);
+        if g.held.range(range.clone()).next().is_none() {
+            return;
+        }
     }
     let g = guards();
     let blocks: Vec<usize> = g.held.range(range).collect();
@@ -2846,8 +2869,17 @@ impl Opened {
 static KERNEL_WRITES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 static KERNEL_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether the kernel writes `block` now ([`kernel_writing`]).
+///
+/// Who is about to guard the block asks with its bit of [`PROTECTED`] set
+/// (or with [`GUARDS`] held alone); who notes a write looks at those bits
+/// after noting it. Both in the one order of `SeqCst`: either the guard finds
+/// the write here and leaves the block open, or the write finds the bit and
+/// waits for the guard's claim, then opens the block. Asked with the bit not
+/// set yet, the answer may be of before the write was noted, and the write
+/// not find the guard.
 fn kernel_left_alone(block: usize) -> bool {
-    if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return false;
     }
     KERNEL_WRITES
@@ -2855,6 +2887,23 @@ fn kernel_left_alone(block: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|&(first, last)| (first..last).contains(&block))
+}
+
+/// The parts of `[from, to)` the kernel writes now, in order
+/// ([`kernel_left_alone`]).
+fn kernel_left_alone_in(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return Vec::new();
+    }
+    let mut parts: Vec<(usize, usize)> = KERNEL_WRITES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(first, last)| (first.max(from), last.min(to)))
+        .filter(|&(first, last)| first < last)
+        .collect();
+    parts.sort_unstable();
+    parts
 }
 
 impl Guards {
@@ -3399,6 +3448,8 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
+    #[cfg(test)]
+    in_flight(Step::Found);
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
@@ -3562,8 +3613,17 @@ fn protect_alias_was(g: &Guards, block: usize, claims: Option<&mut Claims>) -> (
     if g.left_alone(block) || g.rests(block, rest()) {
         return (false, false);
     }
+    #[cfg(test)]
+    in_flight(Step::AliasFound);
     // Ahead of the protection.
     PROTECTED.set(block);
+    #[cfg(test)]
+    in_flight(Step::AliasNoted);
+    // (Again, with the bit set: [`kernel_left_alone`].)
+    if kernel_left_alone(block) {
+        PROTECTED.clear(block);
+        return (false, false);
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -3576,6 +3636,8 @@ fn protect_alias_was(g: &Guards, block: usize, claims: Option<&mut Claims>) -> (
         tally(8, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        #[cfg(test)]
+        in_flight(Step::AliasReadOnly);
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -3995,7 +4057,12 @@ fn guard_soft_aliases_as_before(start: usize, end: usize) -> Vec<(usize, bool, b
 /// any view.
 pub(crate) fn soft_page_mapped(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    if guards_shared().absent.range(first..last).next().is_some() {
+    let absent = {
+        let g = guards_shared();
+        guards_settled(&g, first, last);
+        g.absent.range(first..last).next().is_some()
+    };
+    if absent {
         let g = guards();
         let absent: Vec<usize> = g.absent.range(first..last).collect();
         for block in absent {
@@ -4077,12 +4144,44 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
+    let run = |from: usize, to: usize| {
+        if set(from, to) {
+            #[cfg(test)]
+            in_flight(Step::ReadOnly);
+            note(g, from, to);
+            return;
+        }
+        protect_each(g, from, to, &set, &note);
+    };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
-    if set(from, to) {
-        note(g, from, to);
-        return;
+    #[cfg(test)]
+    in_flight(Step::Noted);
+    // What the kernel has begun to write since the caller looked is left
+    // open ([`kernel_left_alone`]: looked at with the bits set).
+    let mut at = from;
+    for (first, last) in kernel_left_alone_in(from, to) {
+        if at < first {
+            run(at, first);
+        }
+        for block in first.max(at)..last {
+            // (Unless it is read-only by now: guarded as another view's block
+            // between the caller's look at it and its claim. It is not ours
+            // to take the bit of; the write finds it, and opens the block.)
+            if !g.protected.contains(block) {
+                PROTECTED.clear(block);
+            }
+        }
+        at = at.max(last);
     }
+    if at < to {
+        run(at, to);
+    }
+}
+
+/// [`protect_here`] block by block, of a run that could not be made read-only
+/// as one; the blocks' bits are set.
+fn protect_each(g: &Guards, from: usize, to: usize, set: &impl Fn(usize, usize) -> bool, note: &impl Fn(&Guards, usize, usize)) {
     let mut uncommitted_until = from;
     for block in from..to {
         // (Not one question a block of a region that is not there.)
@@ -4090,18 +4189,22 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             note(g, block, block + 1);
             continue;
         }
-        PROTECTED.clear(block);
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
         if block < uncommitted_until {
+            let hole = known_holes() && placeholder(block);
+            #[cfg(test)]
+            in_flight(Step::Absent);
             g.absent.insert(block);
-            if known_holes() && placeholder(block) {
+            if hole {
                 g.held.insert(block);
             }
         }
+        // (After what was found is noted: [`guards_settled`].)
+        PROTECTED.clear(block);
     }
 }
 
@@ -4191,6 +4294,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             crate::soft::guard_opened(block);
         }
     }
+    #[cfg(test)]
+    in_flight(Step::Opening);
     for &block in blocks {
         let mut old = 0;
         // SAFETY: a block we made read-only.
@@ -4253,13 +4358,18 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let end = at.saturating_add(len);
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if len != 0 {
-        // Record the range BEFORE opening protected blocks: any refresh
-        // checking `left_alone` after this sees it and will not re-guard the
-        // range; any refresh that already passed `left_alone` holds the
-        // block's claim while protecting, and our open below waits on that
-        // claim (or the lock) and opens it after.
+        // Record the range BEFORE looking for protected blocks: a refresh
+        // that looks whether the kernel writes a block after this finds that
+        // it does and leaves it open; one that looked before this had set the
+        // block's bit of `PROTECTED` before that ([`kernel_left_alone`]), and
+        // the opening below finds the bit, waits for the claim the refresh
+        // holds until the block is read-only and noted so, and opens it. (The
+        // refresh's first look, as it walks its range, is made with neither
+        // bit nor claim, and is only to spare it the second.)
         KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner()).push((first, last));
         KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        in_flight(Step::WriteNoted);
     }
     if port_guard() {
         let g = guards_timed_shared();
@@ -4413,16 +4523,34 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         // `PROTECTED` block in `ranges` in sorted order waits out any in-flight
         // guard and opens every guarded view together without taking `GUARDS`
         // exclusively.
-        let mut wanted: Vec<usize> = ranges
-            .iter()
-            .flat_map(|&(at, n)| PROTECTED.set_in(at / BLOCK, (at + n).div_ceil(BLOCK)))
-            .collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        if wanted.is_empty() {
-            return;
-        }
-        let _claims = Claims::wait_for(&wanted);
+        let guarded = || {
+            let mut blocks: Vec<usize> =
+                ranges.iter().flat_map(|&(at, n)| PROTECTED.set_in(at / BLOCK, (at + n).div_ceil(BLOCK))).collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            blocks
+        };
+        let mut wanted = guarded();
+        let _claims = loop {
+            if wanted.is_empty() {
+                return;
+            }
+            #[cfg(test)]
+            in_flight(Step::ViewsFound);
+            let claims = Claims::wait_for(&wanted);
+            // Another view may have been guarded since the look, and made
+            // clean relying on one of these before it was claimed: that one
+            // is to be opened with them (they are not told as written, and it
+            // would be taken for unwritten beside them, writable). A guard
+            // that comes after this look does not get these claims, and its
+            // block is not clean.
+            let now = guarded();
+            if now.iter().all(|block| wanted.binary_search(block).is_ok()) {
+                break claims;
+            }
+            drop(claims);
+            wanted = now;
+        };
         let blocks: Vec<usize> = wanted.into_iter().filter(|&b| g.protected.contains(b)).collect();
         if blocks.is_empty() {
             return;
@@ -4728,6 +4856,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let first = at / BLOCK;
     {
         let g = guards_shared();
+        if len != 0 {
+            guards_settled(&g, first, at.saturating_add(len).div_ceil(BLOCK));
+        }
         let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
         let Some(noted) = noted.into_iter().flatten().min() else {
             return;
@@ -5012,6 +5143,51 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
+/// The places of a guard being set (and of an opening) that a test has
+/// something done at ([`IN_FLIGHT_IN_TEST`]).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    /// A run of blocks was found to be guarded: nothing claimed or noted yet.
+    Found,
+    /// The run is noted in [`PROTECTED`], not read-only yet.
+    Noted,
+    /// The run is read-only, not noted so in [`Guards::protected`] yet.
+    ReadOnly,
+    /// A block was found not there (and what kind of hole it is), and that is
+    /// not noted yet.
+    Absent,
+    /// As `Found`, of another view's block ([`protect_alias_was`]).
+    AliasFound,
+    /// As `Noted`, of another view's block.
+    AliasNoted,
+    /// As `ReadOnly`, of another view's block.
+    AliasReadOnly,
+    /// Blocks being opened are not noted read-only any more, and are still.
+    Opening,
+    /// [`kernel_writing`] noted its range, and looked at no guard yet.
+    WriteNoted,
+    /// [`views_mapped`] looked what is guarded, and has claimed none of it.
+    ViewsFound,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called at each [`Step`] of what this thread guards and opens (itself
+    /// not called again by what it does).
+    #[allow(clippy::type_complexity)]
+    static IN_FLIGHT_IN_TEST: std::cell::RefCell<Option<Box<dyn FnMut(Step)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn in_flight(step: Step) {
+    let hook = IN_FLIGHT_IN_TEST.take();
+    if let Some(mut hook) = hook {
+        hook(step);
+        IN_FLIGHT_IN_TEST.set(Some(hook));
+    }
+}
+
 /// What a test holds while it uses what the whole process shares here and
 /// beside: the guards (their tables, their handler, the protections they
 /// set), the journal and the submission's one standing asking, the views of
@@ -5039,6 +5215,7 @@ impl OneTest {
         SOFT_QUIET_OFF_IN_TEST.set(false);
         PORT_JOURNAL_IN_TEST.set(false);
         crate::titlewrite::ON_IN_TEST.set(false);
+        IN_FLIGHT_IN_TEST.set(None);
     }
 }
 
@@ -7272,5 +7449,398 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The kernel's writes into title memory ([`kernel_writing`]) beside guards
+/// being set, and the openings done with the guards' lock shared.
+#[cfg(test)]
+mod kernel_write_tests {
+    use super::*;
+    use std::os::windows::fs::FileExt;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Memory::*;
+
+    /// A section of `pages` pages and `N` views of all of it, told of as the
+    /// runtime does; not let go (at its address other tests' memory would be
+    /// told of what is written here).
+    fn views<const N: usize>(pages: usize) -> (usize, [usize; N]) {
+        // SAFETY: a pagefile-backed section of our own.
+        let section = unsafe {
+            CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (pages * PAGE) as u32, std::ptr::null())
+        } as usize;
+        assert_ne!(section, 0);
+        crate::title_memory_section(section, (pages * PAGE) as u64, true);
+        (section, std::array::from_fn(|_| view(section, 0, pages)))
+    }
+
+    fn view(section: usize, page: usize, pages: usize) -> usize {
+        // SAFETY: a view of a section of ours.
+        let at = unsafe { MapViewOfFile(section as _, FILE_MAP_WRITE, 0, (page * PAGE) as u32, pages * PAGE).Value as usize };
+        assert_ne!(at, 0);
+        title_memory_remapped(at, pages * PAGE);
+        crate::title_memory_view(at, pages * PAGE, section, (page * PAGE) as u64);
+        at
+    }
+
+    fn file_of(bytes: &[u8]) -> std::fs::File {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        file
+    }
+
+    /// A read of the file's start to title memory at `at`: the kernel writes.
+    fn read(file: &std::fs::File, at: usize, len: usize) -> std::io::Result<usize> {
+        // SAFETY: a view of ours, which this thread alone writes there.
+        file.seek_read(unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) }, 0)
+    }
+
+    /// A guard of `asked`, stopped at `step` while the kernel's write of
+    /// `written` begins (until it has, or waits for the guard); and when the
+    /// guard is done the kernel writes. What the write said.
+    fn read_beside_a_guard(step: Step, asked: usize, written: usize) -> std::io::Result<usize> {
+        let (began, begin) = mpsc::channel();
+        let (opened, open) = mpsc::channel();
+        let (done, guarded) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                PORT_GUARD_IN_TEST.set(true);
+                let mut stopped = false;
+                IN_FLIGHT_IN_TEST.set(Some(Box::new(move |now| {
+                    if now == step && !std::mem::replace(&mut stopped, true) {
+                        began.send(()).unwrap();
+                        let _ = open.recv_timeout(Duration::from_millis(100));
+                    }
+                })));
+                assert!(writes(asked, asked + PAGE, true).is_some(), "a view");
+                IN_FLIGHT_IN_TEST.set(None);
+                done.send(()).unwrap();
+            });
+            PORT_GUARD_IN_TEST.set(true);
+            begin.recv_timeout(Duration::from_secs(10)).expect("the guard comes there");
+            let file = file_of(&[7; 64]);
+            let writing = kernel_writing(written + 64, 64);
+            let _ = opened.send(());
+            guarded.recv().unwrap();
+            let said = read(&file, written + 64, 64);
+            drop(writing);
+            said
+        })
+    }
+
+    /// Wherever a guard in flight is when the kernel's write is told of, the
+    /// block is open once [`kernel_writing`] has returned and stays so: the
+    /// write lands, and the next asking is told of it.
+    #[test]
+    fn a_guard_in_flight_does_not_meet_the_kernels_write() {
+        let _one = crate::watch::one_test_at_a_time();
+        let mut met = Vec::new();
+        for step in [Step::Found, Step::Noted, Step::ReadOnly] {
+            let (_, [at]) = views::<1>(1);
+            if let Err(e) = read_beside_a_guard(step, at, at) {
+                met.push(format!("{step:?}: {e}"));
+                continue;
+            }
+            let (now, written) = writes(at, at + PAGE, true).unwrap();
+            assert!(written.contains(&(at / PAGE, now)), "{step:?}: told as written");
+        }
+        for step in [Step::AliasFound, Step::AliasNoted, Step::AliasReadOnly] {
+            let (_, [asked, other]) = views::<2>(1);
+            if let Err(e) = read_beside_a_guard(step, asked, other) {
+                met.push(format!("{step:?}: {e}"));
+                continue;
+            }
+            for at in [asked, other] {
+                let (now, written) = writes(at, at + PAGE, true).unwrap();
+                assert!(written.contains(&(at / PAGE, now)), "{step:?}: told as written");
+            }
+        }
+        assert!(met.is_empty(), "the kernel met a guard: {met:#?}");
+    }
+
+    /// A block guarded for another view of its page between a guard's look at
+    /// it and its claim: a write of the kernel's noted meanwhile makes that
+    /// guard leave the block alone, read-only as it is, and finds it so.
+    #[test]
+    fn a_block_guarded_for_another_view_meanwhile_is_open_when_the_kernel_writes() {
+        let _one = crate::watch::one_test_at_a_time();
+        let (_, [at, other]) = views::<2>(1);
+        let (noted, has_noted) = mpsc::channel();
+        let (found, has_found) = mpsc::channel();
+        let (done, guarded) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                PORT_GUARD_IN_TEST.set(true);
+                let mut stopped = false;
+                IN_FLIGHT_IN_TEST.set(Some(Box::new(move |now| {
+                    if now == Step::Found && !std::mem::replace(&mut stopped, true) {
+                        assert!(writes(other, other + PAGE, true).is_some());
+                        assert!(!writable(at), "guarded with the other");
+                        found.send(()).unwrap();
+                        has_noted.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                })));
+                assert!(writes(at, at + PAGE, true).is_some());
+                IN_FLIGHT_IN_TEST.set(None);
+                done.send(()).unwrap();
+            });
+            PORT_GUARD_IN_TEST.set(true);
+            has_found.recv_timeout(Duration::from_secs(10)).expect("the guard comes there");
+            IN_FLIGHT_IN_TEST.set(Some(Box::new(move |now| {
+                if now == Step::WriteNoted {
+                    noted.send(()).unwrap();
+                    guarded.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            })));
+            let file = file_of(&[7; 64]);
+            let writing = kernel_writing(at + 64, 64);
+            IN_FLIGHT_IN_TEST.set(None);
+            assert_eq!(read(&file, at + 64, 64).expect("the write lands"), 64);
+            drop(writing);
+            for at in [at, other] {
+                let (now, written) = writes(at, at + PAGE, true).unwrap();
+                assert!(written.contains(&(at / PAGE, now)), "told as written");
+            }
+        });
+    }
+
+    /// A block another thread is opening (a fault of the title's, another
+    /// read into the same block, a notice), still read-only and noted so no
+    /// longer: [`kernel_writing`] returns when it is open.
+    #[test]
+    fn a_block_being_opened_is_open_when_the_kernel_writes() {
+        let _one = crate::watch::one_test_at_a_time();
+        let mut met = Vec::new();
+        for opener in ["a fault", "another read", "a notice"] {
+            let (_, [at]) = views::<1>(1);
+            PORT_GUARD_IN_TEST.set(true);
+            assert!(writes(at, at + PAGE, true).is_some());
+            assert!(!writable(at));
+            let (began, begin) = mpsc::channel();
+            let (read_done, done) = mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    PORT_GUARD_IN_TEST.set(true);
+                    let mut stopped = false;
+                    IN_FLIGHT_IN_TEST.set(Some(Box::new(move |now| {
+                        if now == Step::Opening && !std::mem::replace(&mut stopped, true) {
+                            began.send(()).unwrap();
+                            let _ = done.recv_timeout(Duration::from_millis(100));
+                        }
+                    })));
+                    match opener {
+                        "a fault" => opened_for_writing(at),
+                        "another read" => drop(kernel_writing(at + 4096, 16)),
+                        _ => super::writing(at + 4096, 16),
+                    }
+                    IN_FLIGHT_IN_TEST.set(None);
+                });
+                begin.recv_timeout(Duration::from_secs(10)).expect("the block is opened");
+                let file = file_of(&[7; 64]);
+                let writing = kernel_writing(at + 64, 64);
+                if let Err(e) = read(&file, at + 64, 64) {
+                    met.push(format!("{opener}: {e}"));
+                }
+                let _ = read_done.send(());
+                drop(writing);
+            });
+        }
+        assert!(met.is_empty(), "the kernel met a block being opened: {met:#?}");
+    }
+
+    /// Reads of files into view memory beside askings that guard it and
+    /// title threads that write it, with renderer port #6: none meets a
+    /// read-only page, and each is told to who asks after it.
+    #[test]
+    fn no_read_meets_a_guard_with_port_6() {
+        let _one = crate::watch::one_test_at_a_time();
+        let one = reads_beside_askings::<1>();
+        let two = reads_beside_askings::<2>();
+        println!("reads that met a guard: {one:?} of one view, {two:?} of two");
+        assert!(one.0 == 0 && two.0 == 0, "reads that met a guard: {one:?} of one view, {two:?} of two");
+    }
+
+    /// How many of how many reads failed.
+    fn reads_beside_askings<const VIEWS: usize>() -> (usize, usize) {
+        const PAGES: usize = 12;
+        const READERS: usize = 4;
+        const READS: usize = 3000;
+        let (_, all) = views::<VIEWS>(PAGES);
+        let (met, reads, left) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(READERS));
+        let (met, reads, left) = (&met, &reads, &left);
+        struct Done<'a>(&'a AtomicUsize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let rng = |seed: u64| {
+            let mut seed = seed * 7919 + 1;
+            move |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            }
+        };
+        std::thread::scope(|s| {
+            // The refreshes' threads, and the title's that write the memory.
+            for t in 0..6usize {
+                let mut next = rng(100 + t as u64);
+                s.spawn(move || {
+                    PORT_GUARD_IN_TEST.set(true);
+                    while left.load(SeqCst) != 0 {
+                        let at = all[next(VIEWS)];
+                        let from = next(PAGES);
+                        let to = from + 1 + next(PAGES - from);
+                        if t < 4 {
+                            assert!(writes(at + from * PAGE, at + to * PAGE, true).is_some());
+                        } else {
+                            // SAFETY: the view's, this thread's own word; a
+                            // guard there is opened by the fault.
+                            unsafe { ((at + from * PAGE + t * 8) as *mut u64).write_volatile(1) };
+                        }
+                    }
+                });
+            }
+            for t in 0..READERS {
+                let mut next = rng(t as u64);
+                s.spawn(move || {
+                    let _done = Done(left);
+                    PORT_GUARD_IN_TEST.set(true);
+                    let mut last = [[0u64; PAGES]; VIEWS];
+                    let file = file_of(&[t as u8 + 1; 64]);
+                    for _ in 0..READS {
+                        let (through, asked, page) = (next(VIEWS), next(VIEWS), next(PAGES));
+                        let into = all[through] + page * PAGE + 4096 * (t + 1);
+                        {
+                            let _writing = kernel_writing(into, 64);
+                            reads.fetch_add(1, SeqCst);
+                            if read(&file, into, 64).is_err() {
+                                met.fetch_add(1, SeqCst);
+                                continue;
+                            }
+                        }
+                        let at = all[asked] + page * PAGE;
+                        let (now, written) = writes(at, at + PAGE, true).expect("a view");
+                        let number = written.iter().find(|w| w.0 == at / PAGE).map_or(0, |w| w.1);
+                        let last = &mut last[asked][page];
+                        assert!(number > *last, "{VIEWS} views, page {page}: {number} is not after {last}");
+                        *last = now;
+                    }
+                });
+            }
+        });
+        (met.load(SeqCst), reads.load(SeqCst))
+    }
+
+    /// Another view of a guarded page is guarded between [`views_mapped`]'s
+    /// look at what is guarded and its claims: what it opens must not be
+    /// relied on by that one, or what is written through it is seen by
+    /// nobody who asks there.
+    #[test]
+    fn a_view_mapped_leaves_no_clean_view_beside_an_open_one() {
+        let _one = crate::watch::one_test_at_a_time();
+        let (section, [guarded, late]) = views::<2>(1);
+        PORT_GUARD_IN_TEST.set(true);
+        assert!(writes(late, late + PAGE, true).is_some());
+        // SAFETY: our view; a guard there is opened by the fault.
+        unsafe { (late as *mut u64).write_volatile(1) };
+        let read_only = |at: usize| PROTECTED.any(at / BLOCK, at / BLOCK + 1);
+        assert!(!read_only(late) && read_only(guarded));
+        let mut stopped = false;
+        IN_FLIGHT_IN_TEST.set(Some(Box::new(move |now| {
+            if now == Step::ViewsFound && !std::mem::replace(&mut stopped, true) {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        PORT_GUARD_IN_TEST.set(true);
+                        assert!(writes(late, late + PAGE, true).is_some());
+                    });
+                });
+            }
+        })));
+        let mapped = view(section, 0, 1);
+        IN_FLIGHT_IN_TEST.set(None);
+        for (through, name) in [(guarded, "guarded"), (mapped, "mapped"), (late, "late")] {
+            // SAFETY: as above.
+            unsafe { ((through + 8) as *mut u64).write_volatile(2) };
+            let (now, written) = writes(late, late + PAGE, true).unwrap();
+            assert!(
+                written.contains(&(late / PAGE, now)),
+                "a write through `{name}` is not told: {} {} {}",
+                block_state(guarded),
+                block_state(late),
+                block_state(mapped)
+            );
+        }
+    }
+
+    /// Memory comes to be in a hole between a guard's finding nothing there
+    /// and its noting so: told of it, we do not go on taking it for a hole
+    /// (by its bits: nobody would look at it again).
+    #[test]
+    fn a_hole_filled_while_it_is_noted_is_no_known_hole() {
+        let _one = crate::watch::one_test_at_a_time();
+        for how in ["allocated", "soft", "freed"] {
+            // SAFETY: a placeholder of our own, two blocks, split; a view in
+            // the first.
+            let at = unsafe {
+                let at = VirtualAlloc2(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    std::ptr::null(),
+                    2 * BLOCK,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_ne!(at, 0);
+                assert_ne!(VirtualFree(at as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+                at
+            };
+            title_memory_remapped(at, 2 * BLOCK);
+            let (told, tell) = mpsc::channel();
+            let (began, begin) = mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    PORT_GUARD_IN_TEST.set(true);
+                    let mut stopped = false;
+                    IN_FLIGHT_IN_TEST.set(Some(Box::new(move |now| {
+                        if now == Step::Absent && !std::mem::replace(&mut stopped, true) {
+                            began.send(()).unwrap();
+                            let _ = tell.recv_timeout(Duration::from_millis(100));
+                        }
+                    })));
+                    assert!(writes(at, at + BLOCK, true).is_some());
+                    IN_FLIGHT_IN_TEST.set(None);
+                });
+                PORT_GUARD_IN_TEST.set(true);
+                begin.recv_timeout(Duration::from_secs(10)).expect("the guard comes there");
+                if how != "freed" {
+                    // SAFETY: in place of our placeholder.
+                    let got = unsafe {
+                        VirtualAlloc2(
+                            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                            at as *const _,
+                            BLOCK,
+                            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                            PAGE_READWRITE,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    assert_eq!(got as usize, at);
+                }
+                match how {
+                    "allocated" => title_memory_allocated(at, BLOCK),
+                    "soft" => soft_page_mapped(at, BLOCK),
+                    _ => title_memory_freed(at, BLOCK),
+                }
+                let _ = told.send(());
+            });
+            let g = guards_shared();
+            assert!(!g.held.contains(at / BLOCK) && !published(at, at + BLOCK), "{how}: still taken for a hole");
+        }
     }
 }
