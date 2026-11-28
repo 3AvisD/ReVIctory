@@ -35,6 +35,7 @@ pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
 pub mod stream_limits;
+pub mod queue_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;

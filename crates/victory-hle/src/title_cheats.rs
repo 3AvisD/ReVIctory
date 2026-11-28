@@ -36,7 +36,9 @@
 //! its task queues (the queue function would otherwise run it at once, at a
 //! random point), or made at once on the game's update thread, which calls
 //! in through the settings update hook ([`update_point`]); and only while
-//! the tab is on.
+//! the tab is on. The threads with the queues are found by hooking the
+//! game's own task-queue function (`victory_loader::queue_hook`,
+//! [`queue_point`]): whoever calls it has them.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -58,6 +60,10 @@ const PHASE: i32 = 4;
 /// `+0x2e5b80(phase, closure)`: runs the closure on the game's task queue
 /// `phase` (at once when the thread has no queues, or is in that phase).
 const RUN_IN_PHASE: usize = 0x2e_5b80;
+/// `+0xab56e40[phase]`: the phase whose queue the queue function takes
+/// when the thread has none of its own for `phase` (-1: none; then it runs
+/// the closure at once).
+const PHASE_FALLBACK: usize = 0xab5_6e40;
 /// A closure's manager that copies a 4-byte capture.
 const COPY_U32: usize = 0x13b_41f0;
 /// `ret`.
@@ -392,7 +398,15 @@ fn same_code(at: usize, expected: &[u8]) -> Result<(), Option<usize>> {
 fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
     let mut differ: Vec<&str> = Vec::new();
     for c in &CHECKS {
-        if let Err(at) = same_code(base + c.at, &bytes(c.hex)) {
+        // The task-queue function's first instructions are our jump when
+        // the loader hooked it (`victory_loader::queue_hook`, compared
+        // there): the rest is compared here.
+        let skip = if c.at == RUN_IN_PHASE && victory_loader::queue_hook::hooked() == Some(Ok(())) {
+            victory_loader::queue_hook::PROLOGUE.len()
+        } else {
+            0
+        };
+        if let Err(at) = same_code(base + c.at + skip, &bytes(c.hex)[skip..]).map_err(|at| at.map(|o| o + skip)) {
             let first = at.map_or("not readable".to_owned(), |o| format!("first difference at +{o:#x}"));
             tracing::info!(what = c.what, at = format_args!("{:#x}", c.at), first = %first, "title cheats: the game's code differs from the expected");
             differ.push(c.what);
@@ -448,7 +462,11 @@ fn thread_has_queues() -> bool {
     let tls: usize;
     // SAFETY: reads the TEB's TLS array pointer (gs:[0x58] on x64 Windows).
     unsafe { std::arch::asm!("mov {}, qword ptr gs:[0x58]", out(reg) tls, options(nostack, readonly, preserves_flags)) };
-    block_has_queues(tls, victory_loader::image_tls_index())
+    // The phase the game falls back to when the thread has no queue of
+    // its own for the phase (`+0xab56e40[phase]`, -1: none).
+    let base = BASE.load(Relaxed);
+    let fallback = peek(base + PHASE_FALLBACK + PHASE as usize * 4, 4).map(|v| v as u32 as i32);
+    block_has_queues(tls, victory_loader::image_tls_index(), fallback)
 }
 
 /// [`thread_has_queues`] for the TLS array `tls`, the title's block being
@@ -456,12 +474,19 @@ fn thread_has_queues() -> bool {
 /// the loader's thunk (`&tls[index]`, `victory_loader::tls`; the image's
 /// `_tls_index` reads 0 then), asks that it is initialised (+8), and takes
 /// the queue table at +0x1400 and its entry for the phase.
-fn block_has_queues(tls: usize, index: u32) -> bool {
+fn block_has_queues(tls: usize, index: u32, fallback: Option<i32>) -> bool {
     let ready = || -> Option<bool> {
         let block = peek(tls + index as usize * 8, 8)? as usize;
         let initialised = peek(block + 8, 1)? != 0;
         let queues = peek(block + 0x1400, 8)? as usize;
-        let queue = peek(queues + PHASE as usize * 8, 8)?;
+        let mut queue = peek(queues + PHASE as usize * 8, 8)?;
+        // No queue of its own for the phase: the one the game falls back
+        // to, as its queue function does.
+        if queue == 0
+            && let Some(other) = fallback.filter(|&f| (0..32).contains(&f))
+        {
+            queue = peek(queues + other as usize * 8, 8)?;
+        }
         Some(initialised && queues != 0 && queue != 0)
     };
     tls != 0 && ready().unwrap_or(false)
@@ -494,6 +519,27 @@ pub(crate) fn update_point() {
     {
         point(true);
     }
+}
+
+/// The game's task-queue function called into ours
+/// (`victory_loader::queue_hook`): its callers are the threads with the
+/// game's queues, so a waiting cheat is handed to queue 4 here. Only an
+/// atomic load unless a cheat waits (the game calls it very often); our own
+/// hand-over calls the same function, which comes back here and is let
+/// through.
+pub(crate) fn queue_point(_phase: i32, _closure: usize) {
+    if !feed::cheat_wants_thread() {
+        return;
+    }
+    thread_local! {
+        static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if INSIDE.with(|i| i.replace(true)) {
+        return;
+    }
+    // (A panic must not unwind into the game's code.)
+    let _ = std::panic::catch_unwind(|| point(false));
+    INSIDE.with(|i| i.set(false));
 }
 
 /// Says once per thread (the first 8) what the queue check found there, so
@@ -1206,13 +1252,13 @@ mod tests {
         block[8] = 1;
         block[0x1400..0x1408].copy_from_slice(&(queues.as_ptr() as usize).to_le_bytes());
         tls[12] = block.as_ptr() as usize;
-        assert!(!block_has_queues(tls.as_ptr() as usize, 12));
+        assert!(!block_has_queues(tls.as_ptr() as usize, 12, None));
         queues[PHASE as usize] = 0x1234;
-        assert!(block_has_queues(std::hint::black_box(tls.as_ptr() as usize), 12));
+        assert!(block_has_queues(std::hint::black_box(tls.as_ptr() as usize), 12, None));
         // Not the block at the image's own (zeroed) _tls_index.
-        assert!(!block_has_queues(tls.as_ptr() as usize, 0));
+        assert!(!block_has_queues(tls.as_ptr() as usize, 0, None));
         block[8] = 0;
-        assert!(!block_has_queues(std::hint::black_box(tls.as_ptr() as usize), 12));
+        assert!(!block_has_queues(std::hint::black_box(tls.as_ptr() as usize), 12, None));
         std::hint::black_box((&mut queues, &mut tls));
     }
 

@@ -351,6 +351,17 @@ pub fn run(
         // hook is a function of ours of that signature.
         unsafe { victory_loader::settings_hook::apply_asked(image.base(), size, hook as usize) };
     }
+    // The Cheats tab needs a call-in on the threads with the game's task
+    // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
+    // function calls ours first.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn(i32, usize) = victory_hle::title_queue_hook;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hook is a function of ours of that signature that does not unwind.
+        unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]

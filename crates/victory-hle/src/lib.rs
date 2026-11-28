@@ -23,6 +23,17 @@ mod title_cheats;
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
 pub use title_settings::update_hook as title_settings_update_hook;
+
+/// What the title's task-queue function calls first
+/// (`victory_loader::queue_hook`): the Cheats tab's call-in on threads with
+/// the game's queues. Must not unwind.
+#[cfg(windows)]
+pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
+    #[cfg(target_arch = "x86_64")]
+    title_cheats::queue_point(phase, closure);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (phase, closure);
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;

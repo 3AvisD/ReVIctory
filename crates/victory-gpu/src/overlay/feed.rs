@@ -373,6 +373,14 @@ pub fn cheats_pending() -> bool {
     CHEAT_PENDING.load(Relaxed)
 }
 
+/// Whether the HLE side wants a call on one of the title's threads: a
+/// cheat waits, or god mode is on (two atomic loads: the title's
+/// task-queue hook asks on every call).
+#[inline]
+pub fn cheat_wants_thread() -> bool {
+    CHEAT_PENDING.load(Relaxed) || CHEAT_TICKING.load(Relaxed)
+}
+
 /// How long the oldest waiting cheat has waited.
 pub fn cheat_request_age() -> Option<std::time::Duration> {
     CHEAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).front().map(|q| q.1.elapsed())
