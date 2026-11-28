@@ -237,15 +237,24 @@ pub(crate) enum Tab {
     Switches,
     Diagnostics,
     Title,
+    Cheats,
 }
 
-const TABS: [(Tab, &str); 5] = [
+const TABS: [(Tab, &str); 6] = [
     (Tab::Stats, "Stats"),
     (Tab::Lighting, "Lighting"),
     (Tab::Switches, "Switches"),
     (Tab::Diagnostics, "Tools"),
     (Tab::Title, "Game settings"),
+    (Tab::Cheats, "Cheats"),
 ];
+
+/// The tabs shown: the Cheats tab only once it is switched on
+/// (`VICTORY_CHEATS`, Switches → Overlay).
+fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
+    let cheats = crate::live::CHEATS.get();
+    TABS.into_iter().filter(move |(t, _)| *t != Tab::Cheats || cheats)
+}
 
 /// The menu's own state between frames.
 #[derive(Default)]
@@ -1075,13 +1084,90 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState) {
     }
 }
 
+/// What each cheat does, shown under its name.
+fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
+    use super::feed::Cheat;
+    match cheat {
+        Cheat::Heal => "Health back to full, by the game's own refill (what its regeneration and respawn call).",
+        Cheat::ClearWanted => "No stars: the game's set-wanted-level with 0, which runs its own clear.",
+        Cheat::WantedUp => "One star more, by the game's own raise.",
+        Cheat::WantedDown => "One star less, by the game's own lower.",
+        Cheat::RepairVehicle => "The vehicle you are in (or the game's current one) repaired, as the game's dormant cheat does.",
+        Cheat::NextWeather => "The next weather type, by the game's own weather step.",
+    }
+}
+
+/// The Cheats tab (`VICTORY_CHEATS`): a button for each cheat and what the
+/// game did, read back.
+fn cheats_tab(ui: &mut egui::Ui) {
+    use super::feed::{Cheat, Outcome};
+    let cheats = super::feed::cheats();
+    card(ui, "Cheats", |ui| {
+        ui.label(
+            RichText::new(
+                "Story mode only. A click asks the game to do it with its own functions, on its own update (never from this menu's thread); nothing runs unless you click. What the game did is read back below each.",
+            )
+            .size(11.5)
+            .color(FAINT),
+        );
+        let Some(each) = cheats.each.as_ref() else {
+            note(ui, "Checking the game's code (once it is loaded): each cheat is offered only if the functions it calls are the ones expected.", AMBER);
+            return;
+        };
+        ui.add_space(2.0);
+        for cheat in Cheat::ALL {
+            let allowed = each.iter().find(|e| e.0 == cheat).map_or(Err("Not checked.".to_owned()), |e| e.1.clone());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new(cheat.label()).size(14.0).color(TEXT));
+                    ui.label(RichText::new(cheat_description(cheat)).size(10.5).color(FAINT));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Do it", allowed.is_ok()).clicked() {
+                        super::feed::request_cheat(cheat);
+                    }
+                });
+            });
+            if let Err(why) = &allowed {
+                note(ui, why, BAD);
+            }
+            if let Some((_, outcome, what, at)) = cheats.done.iter().find(|d| d.0 == cheat) {
+                let age = at.elapsed().as_secs_f32();
+                match outcome {
+                    Outcome::Waiting => note(ui, &format!("{what} ({age:.0} s)"), AMBER),
+                    Outcome::Refused if age < 60.0 => note(ui, what, BAD),
+                    Outcome::Applied if age < 60.0 => note(ui, what, TEAL),
+                    _ => {}
+                }
+            }
+            ui.add_space(2.0);
+        }
+    });
+    card(ui, "Not offered", |ui| {
+        for (what, why) in [
+            ("Money", "Cash is an inventory item in this game (its transaction code), not a plain value; no function of the game's that adds it safely was found yet."),
+            ("Armour", "Not found yet in the game's code; Heal refills health only."),
+            ("God mode, infinite ammo, time of day", "Not found yet; nothing is offered that was not traced to the game's own function."),
+        ] {
+            ui.label(RichText::new(what).size(12.5).color(DIM));
+            ui.label(RichText::new(why).size(10.5).color(FAINT));
+        }
+        ui.label(RichText::new("Hide this tab: Switches → Overlay → Cheats tab.").size(10.5).color(FAINT));
+    });
+}
+
 /// The segmented bar of the tabs.
 fn tabs(ui: &mut egui::Ui, current: &mut Tab) {
     let height = 32.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(rect, 9.0, gray_alpha(255, 9));
-    let segment = rect.width() / TABS.len() as f32;
-    for (i, (tab, name)) in TABS.iter().enumerate() {
+    let shown: Vec<_> = shown_tabs().collect();
+    if !shown.iter().any(|(t, _)| t == current) {
+        *current = Tab::Stats;
+    }
+    let segment = rect.width() / shown.len() as f32;
+    for (i, (tab, name)) in shown.iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + i as f32 * segment, rect.top()), vec2(segment, height));
         let response = ui.interact(r, ui.id().with(("tab", i)), Sense::click());
         if response.clicked() {
@@ -1151,6 +1237,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                     Tab::Switches => switches_tab(ui),
                     Tab::Diagnostics => diagnostics_tab(ui, actions, state, stats.now),
                     Tab::Title => title_tab(ui, state),
+                    Tab::Cheats => cheats_tab(ui),
                 }
                 ui.add_space(4.0);
             });
@@ -1411,6 +1498,12 @@ pub(crate) mod tests {
                 assert!(!out.shapes.is_empty());
             }
         }
+        // The Cheats tab (shown only with VICTORY_CHEATS, a switch another
+        // test changes: built here directly).
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, cheats_tab);
+        });
+        assert!(!out.shapes.is_empty());
         // The HUD with frame generation's rates.
         let mut stats = stats;
         stats.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0, hudless: 1.0 });

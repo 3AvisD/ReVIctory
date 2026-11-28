@@ -9,6 +9,11 @@
 //!   title's own settings update takes them on its thread
 //!   ([`take_title_settings_request`]), and what came of it is said back
 //!   ([`title_settings_outcome`]).
+//! - The Cheats tab (`VICTORY_CHEATS`, `victory_hle::title_cheats`): which
+//!   cheats the game's code allows ([`publish_cheats`]); a click waits here
+//!   ([`request_cheat`]) until one of the title's threads takes it
+//!   ([`take_cheat_request`]) and hands it to the game's own task queue, and
+//!   what the game did is said back ([`cheat_outcome`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -139,6 +144,165 @@ pub fn title_thread_point() {
     {
         f();
     }
+    if CHEAT_PENDING.load(Relaxed)
+        && let Some(f) = CHEAT_THREAD_POINT.get()
+    {
+        f();
+    }
+}
+
+/// A cheat of the menu's Cheats tab (`VICTORY_CHEATS`). The HLE side
+/// (`victory_hle::title_cheats`) makes it with the game's own functions, on
+/// the game's update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cheat {
+    /// The player's health back to full.
+    Heal,
+    /// No wanted level.
+    ClearWanted,
+    /// One star more.
+    WantedUp,
+    /// One star less.
+    WantedDown,
+    /// The player's vehicle repaired.
+    RepairVehicle,
+    /// The next weather.
+    NextWeather,
+}
+
+impl Cheat {
+    pub const ALL: [Cheat; 6] = [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle, Cheat::NextWeather];
+
+    /// A number for passing through the game's task queue.
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_code(code: u32) -> Option<Cheat> {
+        Cheat::ALL.get(code as usize).copied()
+    }
+
+    /// What the menu calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Cheat::Heal => "Heal",
+            Cheat::ClearWanted => "Clear wanted level",
+            Cheat::WantedUp => "Wanted level +1",
+            Cheat::WantedDown => "Wanted level −1",
+            Cheat::RepairVehicle => "Repair vehicle",
+            Cheat::NextWeather => "Next weather",
+        }
+    }
+}
+
+/// What the HLE side said of each cheat (whether the game's functions are
+/// the ones expected), and what came of the ones asked for.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cheats {
+    /// `None`: not checked yet.
+    pub(crate) each: Option<Vec<(Cheat, Result<(), String>)>>,
+    /// The last outcome of each cheat asked for, and when.
+    pub(crate) done: Vec<(Cheat, Outcome, String, Instant)>,
+}
+
+static CHEATS: Mutex<Cheats> = Mutex::new(Cheats { each: None, done: Vec::new() });
+/// The cheats asked for and not taken yet, oldest first, with when.
+static CHEAT_QUEUE: Mutex<std::collections::VecDeque<(Cheat, Instant)>> = Mutex::new(std::collections::VecDeque::new());
+static CHEAT_PENDING: AtomicBool = AtomicBool::new(false);
+/// A function of the HLE side's that may take waiting cheats on the title's
+/// thread ([`title_thread_point`]).
+static CHEAT_THREAD_POINT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+/// At most this many cheats wait (more clicks while the game is busy are
+/// refused, not stacked).
+const CHEAT_QUEUE_MAX: usize = 4;
+
+/// Sets what [`title_thread_point`] runs while a cheat waits.
+pub fn set_cheat_thread_point(f: fn()) {
+    let _ = CHEAT_THREAD_POINT.set(f);
+}
+
+/// Whether the Cheats tab is on (`VICTORY_CHEATS`, else the menu's saved
+/// choice; off by default).
+pub fn cheats_enabled() -> bool {
+    crate::live::CHEATS.get()
+}
+
+/// Whether each cheat can be made (`Err`: why not, shown in the menu).
+pub fn publish_cheats(each: Vec<(Cheat, Result<(), String>)>) {
+    CHEATS.lock().unwrap_or_else(|e| e.into_inner()).each = Some(each);
+}
+
+pub(crate) fn cheats() -> Cheats {
+    CHEATS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What the menu was told of `cheat` last.
+pub fn last_cheat_outcome(cheat: Cheat) -> Option<(Outcome, String)> {
+    cheats().done.iter().find(|d| d.0 == cheat).map(|d| (d.1, d.2.clone()))
+}
+
+/// What came of a cheat asked for, for the menu (and the log, by the
+/// caller).
+pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: String) {
+    let mut cheats = CHEATS.lock().unwrap_or_else(|e| e.into_inner());
+    cheats.done.retain(|d| d.0 != cheat);
+    cheats.done.push((cheat, outcome, text, Instant::now()));
+}
+
+/// The menu asks for `cheat` (a click). Refused when the tab is off, when
+/// the HLE side said it cannot be made, or when too many wait.
+pub(crate) fn request_cheat(cheat: Cheat) {
+    let refused = |why: &str| cheat_outcome(cheat, Outcome::Refused, why.to_owned());
+    if !cheats_enabled() {
+        return refused("Cheats are off (Switches, Overlay, Cheats tab).");
+    }
+    match cheats().each.as_ref().and_then(|each| each.iter().find(|e| e.0 == cheat).map(|e| e.1.clone())) {
+        Some(Ok(())) => {}
+        Some(Err(why)) => return refused(&why),
+        None => return refused("Not checked yet: the game's code is compared once it is loaded."),
+    }
+    let mut queue = CHEAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.iter().any(|q| q.0 == cheat) {
+        return;
+    }
+    if queue.len() >= CHEAT_QUEUE_MAX {
+        drop(queue);
+        return refused("The game has not taken the last ones yet; try again in a moment.");
+    }
+    queue.push_back((cheat, Instant::now()));
+    CHEAT_PENDING.store(true, Relaxed);
+    drop(queue);
+    tracing::info!(cheat = cheat.label(), "menu: cheat asked for (made by the game's own functions on its update)");
+    cheat_outcome(cheat, Outcome::Waiting, "Asked; waiting for one of the game's threads.".to_owned());
+}
+
+/// Whether a cheat waits (one load: the title's threads ask often).
+#[inline]
+pub fn cheats_pending() -> bool {
+    CHEAT_PENDING.load(Relaxed)
+}
+
+/// How long the oldest waiting cheat has waited.
+pub fn cheat_request_age() -> Option<std::time::Duration> {
+    CHEAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).front().map(|q| q.1.elapsed())
+}
+
+/// The oldest cheat asked for, once.
+pub fn take_cheat_request() -> Option<Cheat> {
+    let mut queue = CHEAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = queue.pop_front().map(|q| q.0);
+    if queue.is_empty() {
+        CHEAT_PENDING.store(false, Relaxed);
+    }
+    taken
+}
+
+/// The cheats that wait, each said refused with `why` (the tab was turned
+/// off before the game took them).
+pub fn drop_cheat_requests(why: &str) {
+    while let Some(cheat) = take_cheat_request() {
+        cheat_outcome(cheat, Outcome::Refused, why.to_owned());
+    }
 }
 
 pub(crate) fn title_settings() -> Option<TitleSettings> {
@@ -223,5 +387,59 @@ mod tests {
         assert!(title_settings_forced());
         assert_eq!(take_title_settings_request(), Some(vec![("hairQuality", 1)]));
         assert!(!title_settings_forced());
+    }
+
+    use super::last_cheat_outcome as last_outcome;
+
+    /// (One test: the queue is shared.) A click is refused while the tab is
+    /// off, before the HLE side checked the game's code, and for a cheat it
+    /// said cannot be made; otherwise it waits once (a second click on the
+    /// same is not stacked) and is taken once, oldest first; at most
+    /// `CHEAT_QUEUE_MAX` wait; turning the tab off refuses what waits.
+    #[test]
+    fn a_cheat_is_asked_for_once_and_only_when_it_can_be() {
+        for (i, c) in Cheat::ALL.iter().enumerate() {
+            assert_eq!(Cheat::from_code(c.code()), Some(*c));
+            assert_eq!(c.code() as usize, i);
+        }
+        assert_eq!(Cheat::from_code(99), None);
+
+        crate::live::CHEATS.store(false);
+        request_cheat(Cheat::Heal);
+        assert!(!cheats_pending());
+        assert_eq!(last_outcome(Cheat::Heal).unwrap().0, Outcome::Refused);
+
+        crate::live::CHEATS.store(true);
+        request_cheat(Cheat::Heal);
+        assert!(!cheats_pending());
+        assert!(last_outcome(Cheat::Heal).unwrap().1.starts_with("Not checked yet"));
+
+        let mut each: Vec<_> = Cheat::ALL.iter().map(|c| (*c, Ok(()))).collect();
+        each[Cheat::NextWeather.code() as usize].1 = Err("Not available: another build.".to_owned());
+        publish_cheats(each);
+        request_cheat(Cheat::NextWeather);
+        assert!(!cheats_pending());
+        assert_eq!(last_outcome(Cheat::NextWeather), Some((Outcome::Refused, "Not available: another build.".to_owned())));
+
+        request_cheat(Cheat::ClearWanted);
+        request_cheat(Cheat::Heal);
+        request_cheat(Cheat::ClearWanted);
+        assert!(cheats_pending());
+        assert!(cheat_request_age().is_some());
+        assert_eq!(last_outcome(Cheat::Heal).unwrap().0, Outcome::Waiting);
+        assert_eq!(take_cheat_request(), Some(Cheat::ClearWanted));
+        assert!(cheats_pending());
+        assert_eq!(take_cheat_request(), Some(Cheat::Heal));
+        assert!(!cheats_pending());
+        assert_eq!(take_cheat_request(), None);
+
+        for c in [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle] {
+            request_cheat(c);
+        }
+        assert_eq!(last_outcome(Cheat::RepairVehicle).unwrap().0, Outcome::Refused);
+        crate::live::CHEATS.store(false);
+        drop_cheat_requests("Cheats were turned off.");
+        assert!(!cheats_pending());
+        assert_eq!(last_outcome(Cheat::WantedDown), Some((Outcome::Refused, "Cheats were turned off.".to_owned())));
     }
 }
