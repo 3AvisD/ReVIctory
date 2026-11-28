@@ -239,7 +239,9 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # in this repository when nothing else names their folder (VICTORY_FIDELITYFX_DIR,
 # or victory.toml's [paths].fidelityfx_dir, which this leaves alone).
 $ffx = Join-Path $PSScriptRoot '..\bin\fidelityfx-2.4.0'
-if (-not $env:VICTORY_FIDELITYFX_DIR -and -not (Test-Path (Join-Path $PSScriptRoot '..\victory.toml')) -and (Test-Path $ffx)) {
+$config = if ($env:VICTORY_CONFIG) { $env:VICTORY_CONFIG } else { Join-Path $PSScriptRoot '..\victory.toml' }
+$ffxNamed = (Test-Path $config) -and (Select-String -Path $config -Pattern '^\s*fidelityfx_dir\s*=' -Quiet)
+if (-not $env:VICTORY_FIDELITYFX_DIR -and -not $ffxNamed -and (Test-Path $ffx)) {
     $env:VICTORY_FIDELITYFX_DIR = (Resolve-Path $ffx).Path
 }
 $discarded = $inherited | Where-Object {
