@@ -207,11 +207,12 @@ pub(crate) static OVERLAY_SCALE: LiveF32 = LiveF32::new("VICTORY_OVERLAY_SCALE",
 });
 
 /// The startup card (`VICTORY_STARTUP_CARD` if set; else what the menu
-/// saved last; on by default). Saved when changed in the menu.
+/// saved last; off by default: the user found it in the way). Saved when
+/// changed in the menu.
 pub(crate) static STARTUP_CARD: LiveBool = LiveBool::new("VICTORY_STARTUP_CARD", || {
     match std::env::var_os("VICTORY_STARTUP_CARD") {
         Some(v) => v != "0",
-        None => crate::overlay::saved("startup_card").is_none_or(|v| v != "0"),
+        None => crate::overlay::saved("startup_card").is_some_and(|v| v == "1"),
     }
 });
 

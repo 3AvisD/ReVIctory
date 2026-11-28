@@ -35,7 +35,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether a card says what the start is doing, from the first present
 /// until the title draws its world (`VICTORY_STARTUP_CARD`, `0` or `1`; else
-/// what the menu's "Startup card" saved last ([`saved`]); on by default).
+/// what the menu's "Startup card" saved last ([`saved`]); off by default).
 pub(crate) fn startup_card() -> bool {
     enabled() && crate::live::STARTUP_CARD.get()
 }
