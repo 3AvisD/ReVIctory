@@ -588,6 +588,11 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// The order reads start in ([`order_oldest`]).
+    oldest: bool,
+    /// Since the last summary: the request that took longest, the part of it
+    /// spent reading its file (ns), its options and destination size.
+    longest: Option<(std::time::Duration, u64, u64, u32)>,
 }
 
 /// A queue's requests in the scheduler.
@@ -653,6 +658,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     starved_since: None,
                     bcpack: Default::default(),
                     since: None,
+                    oldest: order_oldest(),
+                    longest: None,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -669,7 +676,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            below_normal = workers_below(),
+            order = if order_oldest() { "oldest batch first, its costliest reads first" } else { "fair between queues" },
+            wake = if wake_one() { "one per read" } else { "all" },
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, _PRIORITY, _ORDER, _WAKE)"
+        );
     });
     Some(scheduler)
 }
@@ -899,6 +912,88 @@ fn workers_below() -> bool {
     *BELOW.get_or_init(|| std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below"))
 }
 
+/// `VICTORY_DSTORAGE_ORDER`: in which order the workers start the reads of
+/// queues of one priority. `oldest` (the default with the soft pages on):
+/// the oldest submitted batch first, and in each batch its costliest reads
+/// first ([`cost`]). `fair` (the default on the streaming path of 11:55): the
+/// queue that has started the fewest bytes first, as before.
+///
+/// Why: the title's sixteen to thirty-two queues are the slots of one batch
+/// ring, and it retires the ring in order (+0x65c0: it asks the oldest batch
+/// whether it is done, and stops at the first that is not), once or twice a
+/// frame. A batch done before an older one is not seen until that one is,
+/// and the next texture job list waits on the pages of a batch not seen done
+/// (title_stream.rs). Sharing the workers fairly between the batches in
+/// flight made every one of them finish late when the workers were all busy;
+/// oldest first finishes each in the ring's order, as soon as it can. The
+/// console says nothing of an order between queues of one priority (its
+/// round robin is between priorities, by bytes: kept).
+fn order_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| match std::env::var("VICTORY_DSTORAGE_ORDER").as_deref().map(str::trim) {
+        Ok("oldest") => true,
+        Ok("fair") => false,
+        _ => !super::xmem::streaming_1155(),
+    })
+}
+
+/// `VICTORY_DSTORAGE_WAKE`: how many idle workers a submit wakes. `one` (the
+/// default with the soft pages on): one per read it adds, at most. `all` (the
+/// default on the streaming path of 11:55): every worker, as before. In the
+/// release profile of 2026-11-28 02:30 the 32 workers spent 8.4 s of their
+/// 44.7 s of processor time waking for a submit, finding its few reads taken
+/// and going back to sleep, all through the one lock the title's own
+/// enqueues take.
+fn wake_one() -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| match std::env::var("VICTORY_DSTORAGE_WAKE").as_deref().map(str::trim) {
+        Ok("one") => true,
+        Ok("all") => false,
+        _ => !super::xmem::streaming_1155(),
+    })
+}
+
+/// Wakes workers for `reads` reads just added ([`wake_one`]).
+fn wake(scheduler: &Scheduler, reads: usize) {
+    if !wake_one() {
+        scheduler.work.notify_all();
+        return;
+    }
+    // Woken workers that find their read taken by a busy one go back to
+    // sleep; every busy worker looks for the next read before it does.
+    for _ in 0..reads.min(IDLE_WORKERS.load(Ordering::Relaxed)) {
+        scheduler.work.notify_one();
+    }
+}
+
+/// What a read is thought to cost a worker, in nanoseconds, for the order of
+/// a batch's reads ([`order_oldest`]): its read (about 2 ns a byte, between a
+/// read from the host's file cache and one from the disk, `read_bench`) and
+/// its decoding, from one thread's rates on the title's own streams (release
+/// build, Ryzen 9 9950X3D, 2026-11-28: zlib 860 MB/s out; BCPack BC1 244,
+/// BC5 224, BC7 141, BC6 135 MB/s out). The few multi-megabyte BC7 levels
+/// (up to 4 MiB, about 30 ms) are what keep a batch running longest: started
+/// first, the batch's other reads run beside them instead of after.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 { 0 } else { 2 * u64::from(request.source_size) + 50_000 };
+    // Picoseconds a byte out.
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            // The zlib stage inflates the packed stream, smaller than the blocks.
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1000
+}
+
 fn work(scheduler: &'static Scheduler) {
     if workers_below() {
         // SAFETY: this thread's own priority.
@@ -921,7 +1016,9 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        READ_NS.set(0);
         let result = execute(&job.request);
+        let read_ns = READ_NS.get();
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -930,7 +1027,7 @@ fn work(scheduler: &'static Scheduler) {
         }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
-        lanes.count(&job, started);
+        lanes.count(&job, started, read_ns);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -960,12 +1057,17 @@ impl Lanes {
         }
     }
 
-    /// Counts a finished request; every 5 s a debug line sums them up.
-    fn count(&mut self, job: &Job, started: std::time::Instant) {
+    /// Counts a finished request (`read_ns` of it reading its file); every
+    /// 5 s a debug line sums them up.
+    fn count(&mut self, job: &Job, started: std::time::Instant, read_ns: u64) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
-        *busy += started.elapsed();
+        let took = started.elapsed();
+        *busy += took;
+        if self.longest.is_none_or(|l| l.0 < took) {
+            self.longest = Some((took, read_ns, job.request.options, job.request.destination_size));
+        }
         // The overlay's startup card says how much the title has read.
         #[cfg(windows)]
         victory_gpu::overlay::feed::add_data_read(u64::from(job.request.destination_size));
@@ -980,6 +1082,18 @@ impl Lanes {
             let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
             let statuses: usize = self.lanes.values().map(|l| l.statuses.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let reads = READS.swap(0, Ordering::Relaxed);
+            // The request that ran longest, and what it was.
+            let longest = self.longest.take().map_or_else(String::new, |(took, read_ns, options, size)| {
+                let bc = (options & BCPACK) >> 1;
+                let kind = match (options & ZLIB != 0, bc) {
+                    (false, 0) => "raw".to_string(),
+                    (true, 0) => "zlib".to_string(),
+                    (false, bc) => format!("BCPack BC{bc}"),
+                    (true, bc) => format!("zlib + BCPack BC{bc}"),
+                };
+                format!("{:.1} ms ({:.1} reading), {kind}, {} KB", took.as_secs_f64() * 1e3, read_ns as f64 / 1e6, size >> 10)
+            });
             tracing::info!(
                 requests = *requests,
                 per_s = format_args!("{:.0}", *requests as f64 / elapsed.as_secs_f64()),
@@ -989,6 +1103,8 @@ impl Lanes {
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                read_ms_mean = format_args!("{:.2}", reading * 1e3 / reads.max(1) as f64),
+                longest_request = %longest,
                 staging_waits = std::mem::take(&mut self.refused),
                 staging_starved_ms = std::mem::take(&mut self.starved_us) / 1000,
                 queued_with_idle_workers_ms = std::mem::take(&mut self.queued_idle_us) / 1000,
@@ -1005,15 +1121,23 @@ impl Lanes {
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (with [`order_oldest`]: its
+    /// lane with the oldest submitted batch), if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
         self.tick();
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        // A lane's first read is of its oldest batch, whose reads all lie
+        // between that batch's submit and the next ([`Lanes::submit`]), so
+        // the first reads' numbers order the lanes' oldest batches.
+        let oldest = self.oldest;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| {
+                let first = l.reads.front()?.0;
+                Some(if oldest { (first, 0, id) } else { (l.clock, first, id) })
+            })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
@@ -1057,11 +1181,18 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers; `early` when the
-    /// title has not asked for it ([`queue`]).
-    fn submit(&mut self, id: u64, early: bool) {
+    /// title has not asked for it ([`queue`]). Returns the reads it added.
+    ///
+    /// Each read keeps the number of its place in the queue (a status entry
+    /// waits for every read numbered below it, and reports the first failure
+    /// by number). With [`order_oldest`], the reads between two status
+    /// entries (a batch) are started costliest first: the lane's reads stay
+    /// grouped by batch, batches in order, so its first read is still of its
+    /// oldest batch and numbered below that batch's status entry.
+    fn submit(&mut self, id: u64, early: bool) -> usize {
         self.tick();
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1073,12 +1204,22 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        let oldest = self.oldest;
+        let before = lane.reads.len();
+        // Where the reads of the batch being added start in `reads`.
+        let mut batch = before;
+        let costliest_first = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
+            if oldest && reads.len() - from > 1 {
+                reads.make_contiguous();
+                reads.as_mut_slices().0[from..].sort_by_key(|(_, r)| std::cmp::Reverse(cost(&r.request)));
+            }
+        };
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1087,10 +1228,17 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => {
+                    costliest_first(&mut lane.reads, batch);
+                    batch = lane.reads.len();
+                    lane.statuses.push_back((seq, status));
+                }
             }
         }
+        costliest_first(&mut lane.reads, batch);
+        let added = lane.reads.len() - before;
         lane.flush();
+        added
     }
 }
 
@@ -1575,8 +1723,8 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            lanes.submit(id, true);
-            scheduler.work.notify_all();
+            let added = lanes.submit(id, true);
+            wake(scheduler, added);
             continue;
         }
         lanes = scheduler
@@ -1589,8 +1737,8 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
-        scheduler.work.notify_all();
+        let added = lanes.submit(id, true);
+        wake(scheduler, added);
     }
 }
 
@@ -1607,8 +1755,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id, false);
-    scheduler.work.notify_all();
+    let added = lanes.submit(id, false);
+    wake(scheduler, added);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1900,8 +2048,19 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = started.elapsed().as_nanos() as u64;
+    READING.fetch_add(ns, Ordering::Relaxed);
+    READS.fetch_add(1, Ordering::Relaxed);
+    READ_NS.set(READ_NS.get() + ns);
     result
+}
+
+/// File reads, for the debug summary's mean read time.
+static READS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Nanoseconds this worker's request has spent reading its file so far.
+    static READ_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2569,6 +2728,8 @@ mod tests {
             starved_since: None,
             bcpack: Default::default(),
             since: None,
+            oldest: false,
+            longest: None,
         }
     }
 
@@ -2591,7 +2752,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id, false));
+        (0..3).for_each(|id| {
+            l.submit(id, false);
+        });
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();
@@ -2602,6 +2765,147 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    /// With the oldest batch first, the round robin between priorities
+    /// stays; within one, the queue submitted first goes first.
+    #[test]
+    fn oldest_first_keeps_the_priorities_round_robin() {
+        let mut l = lanes(STAGING);
+        l.oldest = true;
+        l.lanes.insert(0, Lane::new(0, 4096));
+        l.lanes.insert(1, Lane::new(1, 4096));
+        l.lanes.insert(2, Lane::new(2, 4096));
+        for _ in 0..400 {
+            for id in 0..3 {
+                read(&mut l, id, 0, 4096);
+            }
+        }
+        (0..3).for_each(|id| {
+            l.submit(id, false);
+        });
+        let mut started = [0u32; 3];
+        for _ in 0..330 {
+            let job = l.start().unwrap();
+            started[job.lane as usize] += 1;
+            l.finish(&job, Ok(()));
+        }
+        assert_eq!(started, [30, 300, 0]);
+    }
+
+    fn status_in(l: &mut Lanes, id: u64, array: *mut Instance<StatusArray>, index: u32) {
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        let entries = unsafe { &(*array).state.entries };
+        entries[index as usize].store(E_PENDING, Ordering::Release);
+        let status = Status { array, index, enqueued: 0, aliases: 0, need: None, enqueued_us: counts::now_us(), held_us: 0 };
+        l.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(status));
+    }
+
+    /// The title's batches, one per queue, start in the order they were
+    /// submitted (the order the title retires them in) whatever the bytes
+    /// each queue started before; fairly shared, they interleave.
+    #[test]
+    fn the_oldest_batch_starts_first() {
+        for oldest in [false, true] {
+            let mut l = lanes(STAGING);
+            l.oldest = oldest;
+            let array = status_array(3).cast::<Instance<StatusArray>>();
+            for id in 0..3 {
+                l.lanes.insert(id, Lane::new(2, 4096));
+            }
+            // Queue 2 has started more bytes before: fairness would put it last.
+            l.lanes.get_mut(&2).unwrap().clock = 1 << 30;
+            for (index, id) in [2, 0, 1].into_iter().enumerate() {
+                for _ in 0..4 {
+                    read(&mut l, id, 0, 4096);
+                }
+                status_in(&mut l, id, array, index as u32);
+                l.submit(id, false);
+            }
+            let order: Vec<u64> = (0..12)
+                .map(|_| {
+                    let job = l.start().unwrap();
+                    l.finish(&job, Ok(()));
+                    job.lane
+                })
+                .collect();
+            if oldest {
+                assert_eq!(order, [2, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 1]);
+            } else {
+                assert_ne!(order[..4], [2, 2, 2, 2], "{order:?}");
+            }
+            // SAFETY: an array we created.
+            assert!(unsafe { &(*array).state.entries }.iter().all(|e| e.load(Ordering::Acquire) == S_OK));
+        }
+    }
+
+    /// Within a batch the costliest reads start first; the status entry
+    /// still waits for all of them and reports the first failure in the
+    /// queue's order, not the order they ran in; the next batch's reads wait
+    /// for the batch before.
+    #[test]
+    fn a_batchs_costliest_reads_start_first() {
+        let mut l = lanes(1 << 30);
+        l.oldest = true;
+        l.lanes.insert(0, Lane::new(2, 4096));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let bc7 = 7 << 1;
+        // seq 0: zlib 64 KiB, 1: BC7 4 MiB, 2: raw 16 KiB, 3: BC1 256 KiB, then the status (4).
+        read(&mut l, 0, ZLIB, 64 << 10);
+        read(&mut l, 0, bc7, 4 << 20);
+        read(&mut l, 0, 0, 16 << 10);
+        read(&mut l, 0, 1 << 1, 256 << 10);
+        status_in(&mut l, 0, array, 0);
+        // The next batch: an 8 MiB zlib read (5), costlier than all of the
+        // first batch but one, and its status (6).
+        read(&mut l, 0, ZLIB, 8 << 20);
+        status_in(&mut l, 0, array, 1);
+        assert_eq!(l.submit(0, false), 5);
+        let jobs: Vec<Job> = (0..5).map(|_| l.start().unwrap()).collect();
+        let seqs: Vec<u64> = jobs.iter().map(|j| j.seq).collect();
+        assert_eq!(seqs, [1, 3, 0, 2, 5]);
+        let results = || (result(array.cast(), 0), result(array.cast(), 1));
+        // The raw read (2) fails first, then the zlib one (0): the entry says
+        // the zlib one's, first in the queue.
+        l.finish(&jobs[3], Err(E_INVALIDARG));
+        l.finish(&jobs[0], Ok(()));
+        l.finish(&jobs[4], Ok(()));
+        assert_eq!(results(), (E_PENDING, E_PENDING));
+        l.finish(&jobs[2], Err(INVALID_DATA));
+        assert_eq!(results(), (E_PENDING, E_PENDING));
+        l.finish(&jobs[1], Ok(()));
+        assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    /// Reads put to the workers by many queues from many threads at once,
+    /// with the workers woken one per read: every status entry is written.
+    #[test]
+    fn submits_from_many_threads_all_complete() {
+        const THREADS: usize = 8;
+        const BATCHES: usize = 40;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    let (queue, array) = (new_queue(0), status_array(1));
+                    let source = pattern(4096 + t);
+                    let len = source.len();
+                    for b in 0..BATCHES {
+                        let n = 1 + (b * 7 + t) % 9;
+                        let mut out = vec![0u8; len * n];
+                        for i in 0..n {
+                            let at = out[i * len..].as_mut_ptr().cast();
+                            enqueue(queue, &request(MEMORY_SOURCE, at, len, source.as_ptr().cast(), 0, len));
+                        }
+                        enqueue_status(queue, array, 0);
+                        void(queue, 0x30);
+                        assert_eq!(wait(array, 0), S_OK, "thread {t} batch {b}");
+                        assert!(out.chunks(len).all(|c| c == source));
+                    }
+                    void(queue, 0x40);
+                });
+            }
+        });
     }
 
     #[test]

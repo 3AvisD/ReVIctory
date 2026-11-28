@@ -95,7 +95,25 @@ loop (count 0x40, last-element bound 0x3e). When it is used up, `vic_TexJobListT
 (0x2600, 0x40, 0x3e) in a vectorized loop: worth doing only if, with 1 and 2 on, the probe still
 shows "at least 0 free of 64". Risk medium (the loop must be re-read instruction by instruction).
 
+**Measured (2026-11-28, `-Fast -Stream -SoftPages`, release run 02:30).** While driving the
+probe says "at least 0 free of 64" with 40-56 lists waiting, but also that the first waiting
+list was due and still held at 70-93% of looks: the lists wait because the pump will not issue
+them (a batch not seen done holds their pages), not because the pool is short. More lists would
+only queue more. Not binding; leave it.
+
 ## 4. `Sleep(1)` polls in the streaming waits (candidate)
+
+**Measured (same run, its 91 s release profile).** Of 1.48 million samples of the title's threads,
+none is in `vic_DsWaitBatchSleepPoll` (+0xe8960), 2 in `vic_StreamRingWaitOldestBatch`, 237 in
+`vic_StreamBatchScopeBegin` (+0x54df0), none of them in `Sleep`. With the ring at 32 the most in
+flight is 6-12. Not binding; leave it.
+
+What does bind while driving: `vic_StreamRingRetireCompleted` (+0x65c0) retires the ring in order
+(it asks the oldest batch whether it is done and stops at the first that is not), from the pump
+(+0x121f20) once or twice a frame. Our status entries were written 8-11 ms after their enqueue on
+average, but the title found them done 30-76 ms after that (longest 0.2-1 s), so the next list
+touching the same pages waits one to three frames. `dstorage.rs` now finishes batches in the
+ring's order (`VICTORY_DSTORAGE_ORDER`, docs/streaming-paths.md).
 
 `vic_DsWaitBatchSleepPoll` (+0xe8960) polls a batch with `Sleep(1)`; `vic_StreamBatchScopeBegin`
 (+0x54df0) sleeps 1 ms per failed try of the ring lock (+0x78f6940) when called blocking. The
