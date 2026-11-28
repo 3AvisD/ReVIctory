@@ -1681,6 +1681,8 @@ thread_local! {
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`soft_guard_quick`] off, for what this thread does.
     pub(crate) static SOFT_QUICK_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`soft_guard_free`] off, for what this thread does.
+    pub(crate) static SOFT_FREE_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -1770,10 +1772,13 @@ pub(crate) fn port_guard_line(frames: f64) {
     if looks[0] != 0.0 {
         tracing::info!(
             "the table's pages' other views guarded at askings, per frame (VICTORY_SOFT_GUARD_QUICK=1): {:.0} askings, {:.0} table pages \
-             shown elsewhere looked at, {:.0} of them with every other view guarded already (no claim taken, nothing changed)",
+             shown elsewhere looked at, {:.0} of them with every other view guarded already (no claim taken, nothing changed), \
+             {:.0} of those seen so with no lock (VICTORY_SOFT_GUARD_FREE={})",
             looks[0],
             looks[1],
             looks[2],
+            looks[3],
+            u8::from(soft_guard_free()),
         );
     }
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
@@ -2460,7 +2465,7 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+fn guards_timed() -> GuardsAlone {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2610,8 +2615,9 @@ thread_local! {
 }
 
 struct Guards {
-    /// Blocks we made read-only.
-    protected: Blocks,
+    /// Blocks we made read-only. ([`PROTECTED_BLOCKS`]: readable with no
+    /// lock, [`guard_soft_aliases`].)
+    protected: &'static Blocks,
     /// Of those, the ones not written since a copy took them.
     clean: Blocks,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
@@ -2631,8 +2637,8 @@ struct Guards {
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
-    /// these are looked up.)
-    aliased: Blocks,
+    /// these are looked up.) ([`ALIASED_BLOCKS`], as `protected`.)
+    aliased: &'static Blocks,
     /// Blocks opened by a write fault, and when ([`rest`]); and how hot each
     /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
     /// [`GUARDS`] shared.
@@ -2739,23 +2745,66 @@ impl Guards {
 /// Read by many threads at once with renderer port #6 ([`port_guard`]), held
 /// alone otherwise and by what changes more than single blocks' states.
 static GUARDS: RwLock<Guards> = RwLock::new(Guards {
-    protected: Blocks::new(),
+    protected: &PROTECTED_BLOCKS,
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
-    aliased: Blocks::new(),
+    aliased: &ALIASED_BLOCKS,
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
 });
 
-/// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
+/// [`Guards::protected`] and [`Guards::aliased`], atomic words as all the
+/// sets are, kept out of the lock so that a look at a few blocks can be made
+/// with no lock ([`guard_soft_aliases`]): changed as before, by who holds
+/// the lock alone or holds it shared and the block's claim.
+static PROTECTED_BLOCKS: Blocks = Blocks::new();
+static ALIASED_BLOCKS: Blocks = Blocks::new();
+
+/// Odd while someone holds [`GUARDS`] alone, counted up as it is taken and
+/// let go ([`GuardsAlone`]): a look with no lock that finds it even and the
+/// same before and after saw no change made by such a holder midway (who
+/// holds the lock alone takes no claims).
+static GUARDS_ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`GUARDS`] held alone, [`GUARDS_ALONE`] odd meanwhile.
+struct GuardsAlone(std::sync::RwLockWriteGuard<'static, Guards>);
+
+impl GuardsAlone {
+    fn new(g: std::sync::RwLockWriteGuard<'static, Guards>) -> GuardsAlone {
+        GUARDS_ALONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        GuardsAlone(g)
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl Drop for GuardsAlone {
+    fn drop(&mut self) {
+        // (Before the lock is let go: the field is dropped after this.)
+        GUARDS_ALONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl std::ops::Deref for GuardsAlone {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GuardsAlone {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.0
+    }
+}
+
+/// The guards, alone.
+fn guards() -> GuardsAlone {
+    if let Ok(g) = GUARDS.try_write() {
+        return GuardsAlone::new(g);
+    }
+    GuardsAlone::new(waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner())))
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -3441,22 +3490,113 @@ pub(crate) fn soft_guard_quick() -> bool {
 /// Since the last frame line: [`guard_soft_aliases`] calls the quick way,
 /// the table's pages they looked at that are shown elsewhere too, and of
 /// those the pages all of whose other views were guarded already.
-static SOFT_ALIAS_LOOKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static SOFT_ALIAS_LOOKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether [`guard_soft_aliases`] looks first with no lock
+/// (`VICTORY_SOFT_GUARD_FREE=0`: under the guards' lock and the census's, as
+/// [`soft_guard_quick`] alone; A/B-able by that name). Each table page's
+/// other address comes from what the census said of it last
+/// (`crate::inplace::alias_of`, forgotten when a view of its physical page is
+/// mapped or unmapped), and a page whose other view is read-only, noted
+/// aliased and claimed by nobody is left out with no lock taken, if nobody
+/// held the guards alone meanwhile ([`GUARDS_ALONE`]). The rest go the quick way,
+/// under the lock. (The same look as [`soft_guard_quick`]'s, the same
+/// answers: what opens a view clears its bits holding its claim or the lock
+/// alone before it can be written, and tells the table's pages first.)
+///
+/// What it was (release profile of play-20261128-023003): the quick way's
+/// askings were 35% of the refresh flushes' 41 ms a frame of the threads'
+/// time, ~50,000 table pages a frame of which 98.7% were left out, a quarter
+/// of that time waiting for the guards' or the census's lock shared.
+pub(crate) fn soft_guard_free() -> bool {
+    #[cfg(test)]
+    if SOFT_FREE_OFF_IN_TEST.get() {
+        return false;
+    }
+    crate::toggled!("VICTORY_SOFT_GUARD_FREE")
+}
+
+/// [`soft_guard_free`]'s look at the table pages of `[start, end)` (whole
+/// blocks): those whose other views may need guarding (or telling) go into
+/// `pages` and `others` as [`crate::inplace::shown_elsewhere_into`] gives
+/// them, for the look under the lock; how many were left out.
+fn table_pages_unguarded(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> u64 {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    // Read-only by our hand, aliased, claimed by nobody: in this order, the
+    // claim last (who guards a view stamps its table pages before letting go
+    // of the claim, `stamp_soft_written`).
+    let guarded_already = |other: usize| {
+        let block = other / BLOCK;
+        if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
+            return true;
+        }
+        let set = PROTECTED_BLOCKS.contains(block) && ALIASED_BLOCKS.contains(block);
+        std::sync::atomic::fence(Acquire);
+        set && !BUSY.any(block, block + 1)
+    };
+    for free in [true, false] {
+        pages.clear();
+        others.clear();
+        let before = GUARDS_ALONE.load(SeqCst);
+        let free = free && before.is_multiple_of(2);
+        let mut quiet = 0u64;
+        for page in (start..end).step_by(BLOCK) {
+            if !crate::soft::any(page, page + BLOCK) {
+                continue;
+            }
+            let at = others.len();
+            match crate::inplace::alias_of(page) {
+                crate::inplace::Alias::Alone => continue,
+                crate::inplace::Alias::One(other) => {
+                    if free && guarded_already(other) {
+                        quiet += 1;
+                        continue;
+                    }
+                    others.push(other);
+                }
+                crate::inplace::Alias::Many => {
+                    others.extend(crate::inplace::pages_of(page).into_iter().filter(|&at| at != page));
+                    if others.len() == at {
+                        continue;
+                    }
+                    if free && others[at..].iter().all(|&other| guarded_already(other)) {
+                        others.truncate(at);
+                        quiet += 1;
+                        continue;
+                    }
+                }
+            }
+            pages.push((page, at, others.len() - at));
+        }
+        std::sync::atomic::fence(SeqCst);
+        if !free || GUARDS_ALONE.load(SeqCst) == before {
+            return quiet;
+        }
+        // Someone held the guards alone meanwhile: all of it under the lock.
+    }
+    0
+}
 
 /// [`guard_soft_aliases`] the quick way ([`soft_guard_quick`]).
 fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize, usize)>, others: &mut Vec<usize>) -> Vec<(usize, bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     // (However many views show the page: a page the title maps at many
     // addresses at once is still one page its pool writes.)
-    crate::inplace::shown_elsewhere_into(start / BLOCK * BLOCK, end, |page| crate::soft::any(page, page + BLOCK), pages, others);
+    let mut quiet = 0u64;
+    if soft_guard_free() {
+        quiet = table_pages_unguarded(start / BLOCK * BLOCK, end, pages, others);
+    } else {
+        crate::inplace::shown_elsewhere_into(start / BLOCK * BLOCK, end, |page| crate::soft::any(page, page + BLOCK), pages, others);
+    }
     SOFT_ALIAS_LOOKS[0].fetch_add(1, Relaxed);
+    SOFT_ALIAS_LOOKS[1].fetch_add(pages.len() as u64 + quiet, Relaxed);
+    SOFT_ALIAS_LOOKS[3].fetch_add(quiet, Relaxed);
     if pages.is_empty() {
+        SOFT_ALIAS_LOOKS[2].fetch_add(quiet, Relaxed);
         return Vec::new();
     }
-    SOFT_ALIAS_LOOKS[1].fetch_add(pages.len() as u64, Relaxed);
     install();
     let mut written = Vec::new();
-    let mut quiet = 0u64;
     let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
         for &(page, first, count) in pages.iter() {
             let others = &others[first..first + count];
@@ -4293,7 +4433,7 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+fn title_memory_changed(at: usize, len: usize) -> GuardsAlone {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
