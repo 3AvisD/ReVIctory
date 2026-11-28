@@ -2254,11 +2254,24 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let g = guards_shared();
     let waited = began.elapsed();
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    let opened = open_one_shared(&g, block);
+    if opened != 0 {
+        g.opened(block);
+        port6_count(P6_FAULTS, 1);
+    }
+    (opened, waited)
+}
+
+/// Opens guarded block `block` (and marks its physical page's other views not
+/// clean) while holding [`GUARDS`] shared and the claims of the block and its
+/// aliases in sorted order. Returns 1 if `block` was guarded and opened, 0
+/// otherwise.
+fn open_one_shared(g: &Guards, block: usize) -> usize {
     let mut views: Vec<usize> = vec![block];
     loop {
         let _claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
-            return (0, waited);
+            return 0;
         }
         let given = if g.aliased.contains(block) {
             // (The views as the table has them now, as `open` looks them up;
@@ -2277,13 +2290,24 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         } else {
             None
         };
-        let opened = open_given(&g, at, at + 1, given.as_deref());
-        if opened != 0 {
-            g.opened(block);
-            port6_count(P6_FAULTS, 1);
-        }
-        return (opened, waited);
+        return open_given(g, block * BLOCK, (block + 1) * BLOCK, given.as_deref());
     }
+}
+
+/// Opens all guarded blocks of `[start, end)` while holding [`GUARDS`] shared
+/// (renderer port #6): each protected block is opened under its own (and its
+/// aliases') claims, avoiding an exclusive lock on [`GUARDS`].
+fn open_range_shared(g: &Guards, start: usize, end: usize) -> usize {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last {
+        return 0;
+    }
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
+    let mut opened = 0;
+    for block in blocks {
+        opened += open_one_shared(g, block);
+    }
+    opened
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
@@ -2380,8 +2404,12 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    if guards_shared().held.range(range.clone()).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(range).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -2398,7 +2426,7 @@ pub(crate) fn look_at_holes() {
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_shared();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
@@ -2628,11 +2656,9 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    kernel: Vec<(usize, usize)>,
+    /// Blocks the runtime has unmapped in a change not yet done
+    /// ([`title_memory_unmapping`]). Not in the sets above, and left as they
+    /// are by [`guard`], which reports them written.
     changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
@@ -2695,9 +2721,26 @@ impl Opened {
     }
 }
 
+/// Blocks (first, past the last) the kernel writes now ([`kernel_writing`]).
+/// Kept behind its own lock (with an atomic count for the fast path) so file
+/// reads never take [`GUARDS`] exclusively or stall refresh threads.
+static KERNEL_WRITES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static KERNEL_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn kernel_left_alone(block: usize) -> bool {
+    if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    KERNEL_WRITES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(first, last)| (first..last).contains(&block))
+}
+
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        kernel_left_alone(block) || self.changing.iter().any(|&(first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2750,7 +2793,6 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
-    kernel: Vec::new(),
     changing: Vec::new(),
     aliased: &ALIASED_BLOCKS,
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
@@ -3026,7 +3068,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
+    let g = guards_shared();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
@@ -3169,11 +3211,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
     if !came.is_empty() {
-        // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
-        for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
+        // `absent` is an atomic bitset and `Asking::hold(first, last)` keeps
+        // other askings off this range; only noting a non-view block in
+        // `foreign` requires the exclusive lock.
+        if came.iter().any(|&(_, view)| !view) {
+            let mut g = guards_timed();
+            for &(block, view) in came {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                }
+            }
+        } else {
+            let g = guards_timed_shared();
+            for &(block, _) in came {
+                g.absent.remove(block);
             }
         }
     }
@@ -3705,11 +3756,13 @@ fn guard_soft_aliases_as_before(start: usize, end: usize) -> Vec<(usize, bool, b
 /// any view.
 pub(crate) fn soft_page_mapped(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let g = guards();
-    let absent: Vec<usize> = g.absent.range(first..last).collect();
-    for block in absent {
-        g.absent.remove(block);
-        g.held.remove(block);
+    if guards_shared().absent.range(first..last).next().is_some() {
+        let g = guards();
+        let absent: Vec<usize> = g.absent.range(first..last).collect();
+        for block in absent {
+            g.absent.remove(block);
+            g.held.remove(block);
+        }
     }
     for block in first..last {
         PUBLISHED.clear(block);
@@ -3921,10 +3974,16 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     crate::soft::bytes_changed(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
-    let last = at.saturating_add(len).div_ceil(BLOCK);
+    let end = at.saturating_add(len);
+    let last = end.div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+        let opened = if port_guard() {
+            let g = guards_timed_shared();
+            open_range_shared(&g, at, end)
+        } else {
+            let g = guards_timed();
+            open(&g, at, end)
+        };
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -3947,10 +4006,37 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if len != 0 {
+        // Record the range BEFORE opening protected blocks: any refresh
+        // checking `left_alone` after this sees it and will not re-guard the
+        // range; any refresh that already passed `left_alone` holds the
+        // block's claim while protecting, and our open below waits on that
+        // claim (or the lock) and opens it after.
+        KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner()).push((first, last));
+        KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if port_guard() {
+        let g = guards_timed_shared();
+        if PROTECTED.any(first, last) {
+            open_range_shared(&g, at, end);
+        }
+        let has_absent = len != 0 && g.absent.range(first..last).next().is_some();
+        drop(g);
+        if has_absent {
+            let g = guards_timed();
+            let absent: Vec<usize> = g.absent.range(first..last).collect();
+            for block in absent {
+                g.absent.remove(block);
+                if g.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+            }
+        }
+    } else {
+        let g = guards_timed();
+        open(&g, at, end);
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -3960,7 +4046,6 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                     PUBLISHED.clear(block);
                 }
             }
-            g.kernel.push((first, last));
         }
     }
     crate::descriptor::host::remapped(at, len);
@@ -3972,9 +4057,10 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+        let mut kernel = KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = kernel.iter().position(|&r| r == (self.0, self.1)) {
+            kernel.swap_remove(i);
+            KERNEL_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -4370,8 +4456,23 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
-    let mut g = guards();
     let first = at / BLOCK;
+    {
+        let g = guards_shared();
+        let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+        let Some(noted) = noted.into_iter().flatten().min() else {
+            return;
+        };
+        let end = if len != 0 {
+            at.saturating_add(len).div_ceil(BLOCK)
+        } else {
+            allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
+        };
+        if noted >= end {
+            return;
+        }
+    }
+    let mut g = guards();
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;

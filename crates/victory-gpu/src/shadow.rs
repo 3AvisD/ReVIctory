@@ -711,7 +711,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && !s.gpu_only && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3311,7 +3311,7 @@ static LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 4] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -3335,7 +3335,7 @@ pub(crate) fn windows() -> [u64; 4] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -3364,7 +3364,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// 1 MiB steps around what was asked for in the others, on a 1 MiB grid
 /// ([`window`]). An estimate from the asks so far, with either on or not.
 pub(crate) fn window_trim() -> [u64; 4] {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut out = [0u64; 4];
     for (&(start, len), s) in loose.iter() {
         out[0] += 1;
@@ -3486,6 +3486,19 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    // First check under a shared read lock whether any window is even
+    // eligible to be let go; in steady state none is, so avoiding
+    // `LOOSE.write()` prevents stalling concurrent list translation threads.
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if !map.values().any(|s| {
+            Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        }) {
+            return;
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3541,7 +3554,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -6173,7 +6186,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -6500,7 +6513,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -6657,8 +6670,23 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| noted(shadow, address, end, unsized_ask);
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    let choose = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    // The window is there already (nearly always): readers share the lock for
+    // every mode (fixed grid, fine grid, and tails).
+    let (start, len) = {
         let map = match LOOSE.try_read() {
             Ok(map) => map,
             Err(_) => {
@@ -6666,99 +6694,91 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 LOOSE.read().unwrap_or_else(|e| e.into_inner())
             }
         };
-        if let Some(shadow) = map.get(&named) {
+        let key = choose(&map);
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
-    }
-    let mut map = match LOOSE.try_write() {
-        Ok(map) => map,
-        Err(_) => {
-            let _wait = crate::list::thin::timed(crate::list::thin::Cost::Windows);
-            LOOSE.write().unwrap_or_else(|e| e.into_inner())
+        key
+    };
+    // Build the host buffer OUTSIDE `LOOSE.write()` so D3D12 resource creation
+    // and residency waits (1-3 ms) never block concurrent list translation
+    // threads looking up existing windows. If another thread races to insert
+    // the same window first, our unused `Shadow` drops cleanly outside the lock.
+    let made = {
+        let placed = match crate::port::place_for(start, len, true) {
+            Some(placed) => Some((placed, false)),
+            None => crate::inplace::place_for(start, len, true).map(|placed| (placed, crate::inplace::tells())),
+        };
+        if let Some((placed, tells)) = placed {
+            Arc::new(Shadow::placed(placed, start, len, true, tells))
+        } else {
+            let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
+            // One buffer in the card's memory, filled by the CPU through the bus.
+            if let Some((buffer, data)) = window_mapped_for(len) {
+                crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+                shadow.window = true;
+                shadow.mapped = true;
+                Arc::new(shadow)
+            } else {
+                let (buffer, data) = host()?.shared_buffer(len)?;
+                crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+                // With room for windows on the card (`window_card_most`): shaders get a
+                // buffer there, and the one just made is the CPU's side.
+                let (buffer, card) = match window_card_for(len) {
+                    Some(on_card) => {
+                        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+                        let card = Card {
+                            staging: buffer,
+                            before: Mutex::default(),
+                            dirty: Mutex::default(),
+                            sent: Mutex::default(),
+                            touched: Default::default(),
+                            size: len,
+                        };
+                        (on_card, Some(card))
+                    }
+                    None => (buffer, None),
+                };
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                tracing::debug!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "loose memory copied to the host"
+                );
+                let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+                shadow.window = true;
+                shadow.card = card;
+                Arc::new(shadow)
+            }
         }
     };
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    let placed = match crate::port::place_for(start, len, true) {
-        Some(placed) => Some((placed, false)),
-        None => crate::inplace::place_for(start, len, true).map(|placed| (placed, crate::inplace::tells())),
-    };
-    if let Some((placed, tells)) = placed {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true, tells));
-        note(&shadow);
-        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
-    // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-        shadow.window = true;
-        shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let card = Card {
-                staging: buffer,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                size: len,
-            };
-            (on_card, Some(card))
+    let winner = {
+        let mut map = match LOOSE.try_write() {
+            Ok(map) => map,
+            Err(_) => {
+                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Windows);
+                LOOSE.write().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        let key = choose(&map);
+        if let Some(existing) = map.get(&key) {
+            note(existing);
+            return Some(existing.clone());
         }
-        None => (buffer, None),
+        note(&made);
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        map.insert((start, len), made.clone());
+        made
     };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        "loose memory copied to the host"
-    );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    if winner.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&winner));
     }
-    note(&shadow);
-    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    Some(winner)
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
