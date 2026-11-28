@@ -362,6 +362,14 @@ pub fn run(
         // hook is a function of ours of that signature that does not unwind.
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
+    // Where the speech lip-sync and facial clips get to, in the log
+    // (VICTORY_WATCH_VISEMES=1; off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::viseme_watch::apply_asked(image.base(), size) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
