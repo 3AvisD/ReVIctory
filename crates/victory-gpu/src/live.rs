@@ -140,6 +140,28 @@ pub(crate) static AMBIENT_AIR: LiveF32 =
 pub(crate) static AMBIENT_SETTLE_MS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE ms", || settle_set()[0]);
 pub(crate) static AMBIENT_JUMP: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE jump", || settle_set()[1]);
 
+/// The reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_STANDIN`):
+/// the estimate's share (0: the title's reflections), the most a pixel
+/// reflects as a multiple of it (`VICTORY_REFLECT_STANDIN_MOST`, 2) and the
+/// least (`VICTORY_REFLECT_STANDIN_LEAST`, 0).
+pub(crate) static REFLECT_LEVEL: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN", reflect_at_start);
+pub(crate) static REFLECT_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_MOST", || {
+    env_f32("VICTORY_REFLECT_STANDIN_MOST").filter(|v| *v >= 0.0).unwrap_or(2.0)
+});
+pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_LEAST", || {
+    env_f32("VICTORY_REFLECT_STANDIN_LEAST").filter(|v| *v >= 0.0).unwrap_or(0.0)
+});
+
+#[cfg(windows)]
+fn reflect_at_start() -> f32 {
+    crate::ambient::reflect_at_start()
+}
+
+#[cfg(not(windows))]
+fn reflect_at_start() -> f32 {
+    0.0
+}
+
 fn shade_set() -> [f32; 2] {
     let mut shade = [1.0, 0.6];
     let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
@@ -255,7 +277,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 14] = [
+    static ENTRIES: [Entry; 17] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -303,6 +325,27 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Snap above",
             description: "A change of the light around by more than this factor is taken at once, as a new room is. 0: never.",
             kind: number(&AMBIENT_JUMP, 0.0, 20.0, 1, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Reflection stand-in",
+            description: "Without traced rays reflections show the sky, indoors too. Above 0, what a surface reflects is held near the light the estimate has for the reflected direction (where that way is sky, the title's stays). 0 leaves the title's reflections. Needs the indirect light's estimate.",
+            kind: number(&REFLECT_LEVEL, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Reflection limit",
+            description: "The most a surface reflects, as a multiple of the light from the reflected direction. Lower: duller floors indoors.",
+            kind: number(&REFLECT_MOST, 0.0, 10.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Reflection floor",
+            description: "What is darker than this share of the light from the reflected direction is raised to it (reflections left black). 0: none.",
+            kind: number(&REFLECT_LEAST, 0.0, 2.0, 2, "×"),
             apply: None,
         },
         Entry {

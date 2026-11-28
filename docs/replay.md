@@ -71,6 +71,8 @@ with the presented one.
 | `--join-clamps` | leaves out the batched clamp passes that wide batches (`VICTORY_INDIRECT_BATCH_WIDE`) join to the one before: after a full table or for a new source, with nothing of the title's between that ends a batch; their arguments are kept from a first run |
 | `--clamp-scan` | the batched clamps run by this build's pass of one group (`VICTORY_CLAMP_SCAN`) |
 | `--merge-clamp-barriers` | joins each clamp's first barrier call to the call right before it (`VICTORY_JOIN_CLAMP_BARRIERS`) |
+| `--reflect <share>[,<most>[,<least>[,<outdoors>]]]` | the reflections' stand-in (`VICTORY_REFLECT_STANDIN`, docs/fork-ray-tracing.md) after each `CS_TemporalResolve2_Opaque`, with the cells and points of the indirect light's stand-in the capture has (recorded with `VICTORY_AMBIENT=<share>`); `<outdoors>` 0: views with sky are bounded too |
+| `--ambient-depth <dwords>` | the indirect light's stand-in of the capture reads the depth there in the title's table (688: the depth plane; captures before 2026-11-28 have the stencil's, 464) |
 | `--only 3..7` | runs these lists; of the others only barriers |
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |

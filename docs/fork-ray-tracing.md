@@ -164,6 +164,58 @@ fork's constant.
 
 It is off while the builder runs.
 
+### Reflections
+
+What surfaces reflect is one image of the picture's size (R9G9B9E5; capture-2
+#2361, copied to #2314 that lighting reads). The probes' resolve
+(`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, list 215) writes it for
+rough surfaces; for smooth ones the title marches rays on screen and traces
+the rest (`CS_RayPrePass_Opaque_SSR`, `CS_RaytraceVBuffer_*`, list 203), shades
+hits (`CS_RaytracingResolve`, 236 material variants) and misses
+(`CS_RayMiss`, the sky probe), takes the screen's hits (`CS_ResolveScreenSpace`,
+list 212), filters (`CS_SpatialFilter_Std`, `CS_SpatialFilter`) and resolves
+them over time (`CS_TemporalResolve2_Opaque_FrameStatistics`, list 218, run
+indirectly), then blurs and keeps history (`CS_BilateralBlur`,
+`CS_UpdateHistory`). Without rays every miss is the sky: indoors a glossy floor
+shows a bright, speckled blue-white sky.
+
+`VICTORY_REFLECT_STANDIN=<share>` (off by default; the overlay's Lighting tab:
+"Reflection stand-in", "limit", "floor") runs right after that resolve: what
+each pixel reflects is bounded by a multiple of the light the estimate has for
+the reflected direction (its harmonics at the 160x90 points, taken along the
+reflection of the view about the normal from depth), except the share of that
+direction where the sky is seen (cells at the far plane, by the points around
+for directions into the picture and by eight bands of height of the view for
+those back towards the eye: then the title's value stays). In a view with sky
+in more than a few hundredths of it (out of doors) the title's reflections
+stay altogether: its sky probe is roughly what is seen there, and what lies
+behind the eye is unknown. So outdoors it changes nothing (capture-2, street
+at sunset: 74.9 dB against the replay without it, which differs from itself by
+~70 dB between runs); without that rule (the replay's `--reflect 1,2,0,0`, what
+it does indoors) the metal pole and the shaded truck reflect the warm street
+around instead of a pink sky (33 dB, 4.4 % of pixels). It needs the estimate
+(`VICTORY_AMBIENT=<share>`). Not yet seen indoors: a capture in a house is
+wanted.
+
+The estimate's depth was the stencil's view until 2026-11-28: at (0, 464) of
+the resolve's table the title has the stencil plane of the depth buffer
+(X32_TYPELESS_G8X24_UINT); read as depth it put every point at the far plane,
+so the stand-in had no normals (no directional term), no creases and no
+places for its cells. The depth plane's view is at (0, 688) (and (0, 752) in
+the reflections' resolve). Outdoors in capture-2 that changes 0.35 % of the
+pixels (55 dB, the replay's `--ambient-depth 688`); indoors the creases now
+shade corners (`VICTORY_AMBIENT_SHADE`, F8 turns them off).
+
+| variable | does |
+|---|---|
+| `VICTORY_REFLECT_STANDIN=<share>` | on, the estimate times `<share>` (unset, 0: the title's reflections) |
+| `VICTORY_REFLECT_STANDIN_MOST=<multiple>` | the most a pixel reflects, times the estimate for its direction (2) |
+| `VICTORY_REFLECT_STANDIN_LEAST=<multiple>` | darker than that times the estimate is raised to it (0: never) |
+
+The frame replayer puts it into a capture recorded with `VICTORY_AMBIENT`:
+`victory replay <capture> --reflect <share>[,<most>[,<least>[,<outdoors>]]]`,
+with `--ambient-depth 688` for captures made before the depth fix.
+
 ## Where to look
 
 - `crates/victory-shader/src/bvh.rs`: the reference for the node test.

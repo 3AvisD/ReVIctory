@@ -98,6 +98,16 @@ pub struct Options {
     /// Barrier calls of the clamps joined to the call right before them
     /// (`VICTORY_JOIN_CLAMP_BARRIERS`).
     pub merge_clamp_barriers: bool,
+    /// The reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_STANDIN`)
+    /// after each `CS_TemporalResolve2_Opaque` of the frame: the estimate's
+    /// share, the most, the least and whether views with sky keep the title's
+    /// (1; 0: not, to see what it does indoors), with the cells and points as
+    /// the capture has them (recorded with `VICTORY_AMBIENT=<share>`).
+    pub reflect: Option<[f32; 4]>,
+    /// The stand-in for the indirect light the capture has reads the depth
+    /// from this place of the title's table instead (dwords into the table of
+    /// root parameter 0: `crate::ambient::DEPTH` before and after a fix).
+    pub ambient_depth: Option<u32>,
 
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
@@ -153,6 +163,8 @@ impl Default for Options {
             join_clamps: false,
             clamp_scan: false,
             merge_clamp_barriers: false,
+            reflect: None,
+            ambient_depth: None,
             merge: true,
             wait_all: false,
             wait_lists: false,
@@ -183,7 +195,8 @@ impl Options {
             || self.join_clamps
             || self.clamp_scan
             || self.merge_clamp_barriers
-
+            || self.reflect.is_some()
+            || self.ambient_depth.is_some()
             || self.wait_all
             || self.wait_lists
             || self.only.is_some()
@@ -204,6 +217,8 @@ impl Options {
             join_clamps: false,
             clamp_scan: false,
             merge_clamp_barriers: false,
+            reflect: None,
+            ambient_depth: None,
             wait_all: false,
             wait_lists: false,
             awake: false,
@@ -2278,6 +2293,25 @@ impl Player {
             .filter(|p| p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0)))
             .map(|p| p.id)
             .collect();
+        // The reflections' stand-in: after the reflections' resolve, with
+        // the buffers the stand-in for the indirect light had in the capture.
+        let reflect = o.reflect.and_then(|[level, most, least, outdoors]| {
+            let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
+                report.notes.push("--reflect: the capture has no stand-in for the indirect light (record with VICTORY_AMBIENT=<share>)".into());
+                return None;
+            };
+            let resolves: HashSet<u32> = self
+                .frame
+                .pipelines
+                .iter()
+                .filter(|p| self.program_names(p).iter().any(|n| n.contains("CS_TemporalResolve2_Opaque")))
+                .map(|p| p.id)
+                .collect();
+            let words = crate::ambient::reflect_words_gated(level, most, least, ambient.size, outdoors > 0.0);
+            Some((ambient, resolves, words))
+        });
+        let mut reflected = 0;
+        let mut deepened = 0;
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
@@ -2361,6 +2395,15 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if let Some(dwords) = o.ambient_depth {
+                    (cmds, n) = edit::ambient_depth(cmds, dwords);
+                    deepened += n;
+                }
+                if let Some((ambient, resolves, words)) = &reflect {
+                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::REFLECTED[0]);
+                    (cmds, n) = edit::reflect(cmds, resolves, ambient, words, at);
+                    reflected += n;
+                }
                 lists.push(cmds);
             }
             out.push(lists);
@@ -2397,6 +2440,22 @@ impl Player {
             }
         }
 
+        if let Some(dwords) = o.ambient_depth {
+            report.notes.push(format!("--ambient-depth: the stand-in's depth at {dwords} dwords, {deepened} times"));
+        }
+        if let Some((ambient, resolves, _)) = &reflect {
+            match self.make_reflect() {
+                Ok(()) => report.notes.push(format!(
+                    "--reflect: the stand-in after {reflected} executions of {} pipelines (cells #{}, points #{}, {}x{})",
+                    resolves.len(),
+                    ambient.cells,
+                    ambient.points,
+                    ambient.size[0],
+                    ambient.size[1]
+                )),
+                Err(e) => report.notes.push(format!("--reflect failed: {e:#}")),
+            }
+        }
         if o.skip_hash_passes {
             report
                 .notes
@@ -2413,6 +2472,25 @@ impl Player {
             ));
         }
         out
+    }
+
+    /// What lists edited by [`edit::reflect`] name: the passes and the sky
+    /// shares' buffer.
+    fn make_reflect(&mut self) -> Result<()> {
+        let (root, sky, mirror) = crate::ambient::reflect_pipelines(&self.device)?;
+        self.roots.insert(edit::REFLECT_ROOT, root);
+        self.pipelines.insert(edit::REFLECT_SKY, sky);
+        self.pipelines.insert(edit::REFLECT_MIRROR, mirror);
+        let (res, _) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            crate::ambient::SKY_BYTES.next_multiple_of(64 << 10),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        // SAFETY: a live buffer.
+        let va = unsafe { res.GetGPUVirtualAddress() };
+        self.objects.insert(edit::REFLECT_SKIES, Object { res, va, index: 0, subs: 1 });
+        Ok(())
     }
 
     /// What lists edited by [`edit::batch_clamps`] name: the pass, its

@@ -92,6 +92,16 @@ pub(crate) struct Replay {
     /// (VICTORY_JOIN_CLAMP_BARRIERS).
     #[arg(long)]
     merge_clamp_barriers: bool,
+    /// The reflections' stand-in (VICTORY_REFLECT_STANDIN) after each
+    /// CS_TemporalResolve2_Opaque: <share>[,<most>[,<least>[,<outdoors>]]] (most
+    /// 2, least 0; outdoors 1: views with sky keep the title's, 0: not), with the stand-in's cells and points of
+    /// a capture recorded with VICTORY_AMBIENT=<share>
+    #[arg(long, value_name = "SHARE[,MOST[,LEAST[,OUTDOORS]]]")]
+    reflect: Option<String>,
+    /// The indirect light's stand-in of the capture reads the depth this many
+    /// dwords into the title's table of root parameter 0 (688: the depth plane)
+    #[arg(long, value_name = "DWORDS")]
+    ambient_depth: Option<u32>,
 
     /// Let copies of what the CPU wrote also overwrite what the card wrote in
     /// the replay (as the recorded commands say).
@@ -260,6 +270,16 @@ fn range(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// `--reflect`: the share, the most (2), the least (0) and whether views with
+/// sky keep the title's (1).
+fn reflect_set(text: &str) -> Result<[f32; 4]> {
+    let mut set = [1.0, 2.0, 0.0, 1.0];
+    for (to, part) in set.iter_mut().zip(text.split(',')) {
+        *to = part.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).with_context(|| format!("--reflect {text}"))?;
+    }
+    Ok(set)
+}
+
 /// Two numbers with `by` between them.
 fn pair(text: &str, by: char) -> Option<(u32, u32)> {
     let (a, b) = text.split_once(by)?;
@@ -325,6 +345,8 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         join_clamps: r.join_clamps,
         clamp_scan: r.clamp_scan,
         merge_clamp_barriers: r.merge_clamp_barriers,
+        reflect: r.reflect.as_deref().map(reflect_set).transpose()?,
+        ambient_depth: r.ambient_depth,
 
         merge: !r.no_merge,
         wait_all: r.wait_all,

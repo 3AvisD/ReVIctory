@@ -920,9 +920,230 @@ pub fn batch_clamps(
     (out, done)
 }
 
+/// The root signature, the two pipelines and the sky shares' buffer of the
+/// reflections' stand-in, in lists edited by [`reflect`].
+pub const REFLECT_ROOT: u32 = u32::MAX - 6;
+pub const REFLECT_SKY: u32 = u32::MAX - 6;
+pub const REFLECT_MIRROR: u32 = u32::MAX - 7;
+pub const REFLECT_SKIES: u32 = u32::MAX - 6;
+
+/// What the stand-in for the indirect light (`crate::ambient`) bound in a
+/// recorded frame, where it ran after the diffuse light's resolve: its
+/// cells, points and the probe's sums, and the picture's size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ambient {
+    pub cells: u32,
+    pub points: u32,
+    pub stats: u32,
+    pub size: [u32; 2],
+}
+
+/// The stand-in's buffers, from the first place in `lists` where it bound
+/// them with two tables of other views (the diffuse light's resolve; the
+/// other passes give the same view twice): fifteen root constants, then
+/// two tables, then three root views.
+pub fn find_ambient<'a>(lists: impl IntoIterator<Item = &'a [Cmd]>) -> Option<Ambient> {
+    for cmds in lists {
+        for (at, c) in cmds.iter().enumerate() {
+            let Cmd::Constants { graphics: false, param: 0, offset: 0, values } = c else {
+                continue;
+            };
+            if values.len() != 15 || !matches!(at.checked_sub(1).map(|b| &cmds[b]), Some(Cmd::RootSignature { graphics: false, .. })) {
+                continue;
+            }
+            let mut tables = [None; 2];
+            let mut views = [None; 3];
+            for c in cmds.iter().skip(at + 1).take(6) {
+                match c {
+                    Cmd::Table { graphics: false, param: p @ 1..=2, slot, .. } => tables[*p as usize - 1] = Some(*slot),
+                    Cmd::RootView { graphics: false, param: p @ 3..=5, va: Va::At { res, offset: 0 }, .. } => {
+                        views[*p as usize - 3] = Some(*res);
+                    }
+                    _ => {}
+                }
+            }
+            if let ([Some(a), Some(b)], [Some(cells), Some(points), Some(stats)]) = (tables, views)
+                && a != b
+            {
+                return Some(Ambient { cells, points, stats, size: [values[6], values[7]] });
+            }
+        }
+    }
+    None
+}
+
+/// The list with the stand-in for the indirect light (as [`find_ambient`]
+/// finds it after the diffuse light's resolve) reading the depth from
+/// another place of the title's table: `dwords` into the table of root
+/// parameter 0 of the title's dispatch before it (a place in the heap in
+/// its root constant 4). How many times.
+pub fn ambient_depth(mut cmds: Vec<Cmd>, dwords: u32) -> (Vec<Cmd>, u32) {
+    let mut user: Vec<u32> = Vec::new();
+    let mut n = 0;
+    for at in 0..cmds.len() {
+        let Cmd::Constants { graphics: false, param: 0, offset, values } = &cmds[at] else {
+            continue;
+        };
+        let ours = values.len() == 15
+            && *offset == 0
+            && matches!(at.checked_sub(1).map(|b| &cmds[b]), Some(Cmd::RootSignature { graphics: false, .. }));
+        if !ours {
+            let end = *offset as usize + values.len();
+            if user.len() < end {
+                user.resize(end, 0);
+            }
+            user[*offset as usize..end].copy_from_slice(values);
+            continue;
+        }
+        let (Some(Cmd::Table { graphics: false, param: 1, slot: a, .. }), Some(Cmd::Table { graphics: false, param: 2, slot: b, .. })) =
+            (cmds.get(at + 1), cmds.get(at + 2))
+        else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let Some(&start) = user.get(4) else {
+            continue;
+        };
+        if let Some(Cmd::Table { slot, .. }) = cmds.get_mut(at + 1) {
+            *slot = (start + dwords * 4) / 32;
+            n += 1;
+        }
+    }
+    (cmds, n)
+}
+
+/// The list with the reflections' stand-in after each execution of a
+/// pipeline of `resolves` (the reflections' resolve, a compute program): a
+/// wait, the stand-in's root signature, `words` as root constants, the
+/// depth's and the reflections' views (where the title's tables have them:
+/// `depth` and `image`, root parameter and dwords into the table, the table
+/// a place in the heap in the root constant `4 + parameter`), the buffers,
+/// the sky shares' pass and the bound, a wait; then the compute root
+/// signature, arguments and pipeline the list had, again. How many times.
+pub fn reflect(
+    cmds: Vec<Cmd>,
+    resolves: &HashSet<u32>,
+    ambient: &Ambient,
+    words: &[u32; 15],
+    (depth, image): ((u8, u32), (u8, u32)),
+) -> (Vec<Cmd>, u32) {
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    let mut n = 0;
+    let mut bound = NONE;
+    let mut heap = NONE;
+    let mut root = None;
+    // What the compute root signature has been given since it was set,
+    // and its constants of parameter 0 as words.
+    let mut given: Vec<Cmd> = Vec::new();
+    let mut user: Vec<u32> = Vec::new();
+    for c in cmds {
+        match &c {
+            Cmd::Pipeline { pso } => bound = *pso,
+            Cmd::Heaps { heaps } => heap = heaps.first().copied().unwrap_or(NONE),
+            Cmd::RootSignature { graphics: false, root: r } => {
+                root = Some(*r);
+                given.clear();
+                user.clear();
+            }
+            Cmd::Constants { graphics: false, param, offset, values } => {
+                if *param == 0 {
+                    let end = *offset as usize + values.len();
+                    if user.len() < end {
+                        user.resize(end, 0);
+                    }
+                    user[*offset as usize..end].copy_from_slice(values);
+                }
+                given.push(c.clone());
+            }
+            Cmd::Table { graphics: false, .. } | Cmd::RootView { graphics: false, .. } => given.push(c.clone()),
+            _ => {}
+        }
+        let after = matches!(c, Cmd::Dispatch { .. } | Cmd::Indirect { .. }) && resolves.contains(&bound);
+        out.push(c);
+        let place = |(param, dwords): (u8, u32)| {
+            user.get(4 + usize::from(param)).map(|&start| (start + dwords * 4) / 32)
+        };
+        let (Some(root), true, Some(depth), Some(image)) = (root, after, place(depth), place(image)) else {
+            continue;
+        };
+        if heap == NONE {
+            continue;
+        }
+        n += 1;
+        let wait = || Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: 0 }] };
+        let view = |param, res| Cmd::RootView { graphics: false, kind: slot::UAV, param, va: Va::At { res, offset: 0 } };
+        let [w, h] = ambient.size;
+        out.extend([
+            wait(),
+            Cmd::RootSignature { graphics: false, root: REFLECT_ROOT },
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: words.to_vec() },
+            Cmd::Table { graphics: false, param: 1, heap, slot: depth },
+            Cmd::Table { graphics: false, param: 2, heap, slot: image },
+            view(3, ambient.cells),
+            view(4, ambient.points),
+            view(5, ambient.stats),
+            view(6, REFLECT_SKIES),
+            Cmd::Pipeline { pso: REFLECT_SKY },
+            Cmd::Dispatch { groups: [20, 45, 1] },
+            wait(),
+            Cmd::Pipeline { pso: REFLECT_MIRROR },
+            Cmd::Dispatch { groups: [w.div_ceil(8), h.div_ceil(8), 1] },
+            wait(),
+            Cmd::RootSignature { graphics: false, root },
+        ]);
+        out.extend(given.iter().cloned());
+        out.push(Cmd::Pipeline { pso: bound });
+    }
+    (out, n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reflections_stand_in_follows_their_resolve_and_puts_back_what_was_bound() {
+        let at = |res| Va::At { res, offset: 0 };
+        let ambient_list = vec![
+            Cmd::RootSignature { graphics: false, root: 9 },
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![0, 0, 0, 0, 0, 0, 2560, 1440, 0, 0, 0, 0, 0, 0, 0] },
+            Cmd::Table { graphics: false, param: 1, heap: 5, slot: 100 },
+            Cmd::Table { graphics: false, param: 2, heap: 5, slot: 200 },
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 3, va: at(11) },
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 4, va: at(12) },
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 5, va: at(13) },
+            Cmd::Pipeline { pso: 8 },
+            Cmd::Dispatch { groups: [8, 9, 1] },
+        ];
+        let ambient = find_ambient([ambient_list.as_slice()]).expect("found");
+        assert_eq!(ambient, Ambient { cells: 11, points: 12, stats: 13, size: [2560, 1440] });
+        let mut resolved = vec![Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![0, 0, 0, 0, 32 * 3000, 0] }];
+        resolved.extend(ambient_list.iter().cloned());
+        let (moved, n) = ambient_depth(resolved, 688);
+        assert_eq!(n, 1);
+        assert_eq!(moved[3], Cmd::Table { graphics: false, param: 1, heap: 5, slot: 3086 });
+        let title = Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![0, 0, 0, 0, 32 * 1000, 32 * 2000, 0, 0] };
+        let cmds = vec![
+            Cmd::Heaps { heaps: vec![5] },
+            Cmd::RootSignature { graphics: false, root: 3 },
+            Cmd::Pipeline { pso: 7 },
+            title.clone(),
+            Cmd::Indirect { signature: 1, most: 1, args: 2, at: 0, count: 0, count_at: 0 },
+            Cmd::Pipeline { pso: 6 },
+            go(),
+        ];
+        let resolves = HashSet::from([7]);
+        let (out, n) = reflect(cmds, &resolves, &ambient, &[0; 15], ((0, 448), (1, 128)));
+        assert_eq!(n, 1);
+        // Depth at 1000 + 448 / 8, the reflections at 2000 + 128 / 8.
+        assert!(out.contains(&Cmd::Table { graphics: false, param: 1, heap: 5, slot: 1056 }));
+        assert!(out.contains(&Cmd::Table { graphics: false, param: 2, heap: 5, slot: 2016 }));
+        let back = out.iter().rposition(|c| *c == Cmd::RootSignature { graphics: false, root: 3 }).unwrap();
+        assert_eq!(&out[back + 1..back + 3], &[title, Cmd::Pipeline { pso: 7 }]);
+        assert_eq!(out.iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count(), 3);
+    }
 
     fn pso(pso: u32) -> Cmd {
         Cmd::Pipeline { pso }
