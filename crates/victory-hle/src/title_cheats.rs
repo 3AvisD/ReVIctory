@@ -31,9 +31,12 @@
 //! call to a thunk, `victory_loader::same_code`): a cheat whose bytes
 //! differ (another build) is not offered, the tab says which function and
 //! the log the first offset that differs. The title's thread-local block
-//! is read as the redirected code reads it, `TLS array[loader's index]`. A click is handed to the game only on a thread of the
-//! game's that has its task queues (the queue function would otherwise run
-//! it at once, at a random point), and only while the tab is on.
+//! is read as the redirected code reads it, `TLS array[loader's index]`.
+//! A click is handed to the game only on a thread of the game's that has
+//! its task queues (the queue function would otherwise run it at once, at a
+//! random point), or made at once on the game's update thread, which calls
+//! in through the settings update hook ([`update_point`]); and only while
+//! the tab is on.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -464,9 +467,51 @@ fn block_has_queues(tls: usize, index: u32) -> bool {
     tls != 0 && ready().unwrap_or(false)
 }
 
-/// The title called into ours with a cheat waiting: on a thread of the
-/// game's with its task queues, each waiting cheat goes to queue 4.
+/// The title called into ours with a cheat waiting (its frame wait, its
+/// input reading): on a thread of the game's with its task queues, each
+/// waiting cheat goes to queue 4.
 fn thread_point() {
+    point(false);
+}
+
+/// The game's settings update called into ours (`title_settings`'s hook,
+/// `victory_loader::settings_hook`): the game's per-frame system updates
+/// run it (+0xcab240 from +0xcab0f0), on the game's update thread. With a
+/// cheat waiting it goes to queue 4 if this thread has the queues, and is
+/// otherwise made right here, between the game's system updates, where the
+/// game's own update would run it a moment later.
+///
+/// Why this exists: the Cheats tab's clicks waited for good ("Asked;
+/// waiting for one of the game's threads", 2026-11-28). The only call-ins
+/// were the title's frame wait and input reading, and none of their threads
+/// had the queues; the settings update is the one call-in known to be on
+/// the game's update. `VICTORY_CHEATS_ON_UPDATE=0`: only the queue, as
+/// before.
+pub(crate) fn update_point() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_CHEATS_ON_UPDATE").is_none_or(|v| v != "0"))
+        && (feed::cheats_pending() || GOD.load(Relaxed) || !feed::cheats_enabled())
+    {
+        point(true);
+    }
+}
+
+/// Says once per thread (the first 8) what the queue check found there, so
+/// a log tells which of the game's threads have the queues.
+fn say_queues(on_update: bool, has: bool) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let thread = crate::title_settings::thread_id();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 8 || seen.contains(&thread) {
+        return;
+    }
+    seen.push(thread);
+    tracing::info!(thread, on_update, has_queues = has, "title cheats: a thread of the game's called in with a cheat waiting");
+}
+
+/// [`thread_point`] and [`update_point`]: `on_update` is the game's update
+/// thread, where a cheat may be made at once.
+fn point(on_update: bool) {
     if !feed::cheats_enabled() {
         feed::drop_cheat_requests("Not made: the Cheats tab was turned off.");
         if GOD.swap(false, Relaxed) {
@@ -487,23 +532,42 @@ fn thread_point() {
     if !feed::cheats_pending() && !god_due {
         return;
     }
-    if !thread_has_queues() {
+    let has_queues = thread_has_queues();
+    say_queues(on_update, has_queues);
+    if !has_queues && !on_update {
         static SAID: AtomicBool = AtomicBool::new(false);
         if feed::cheat_request_age().is_some_and(|age| age > Duration::from_secs(5)) && !SAID.swap(true, Relaxed) {
             tracing::info!("title cheats: a cheat waits; the game's calls into ours so far came from threads without its task queues");
         }
         return;
     }
+    // Queued where the thread has the queues; made at once on the update
+    // thread otherwise.
+    let hand = |code: u32| {
+        if has_queues {
+            hand_to_game(base, code);
+        } else {
+            run(&code);
+        }
+    };
     while let Some(cheat) = feed::take_cheat_request() {
         match allowed.iter().find(|a| a.0 == cheat.kind()).map(|a| &a.1) {
-            Some(Ok(())) => queue(base, cheat),
+            Some(Ok(())) if has_queues => queue(base, cheat),
+            Some(Ok(())) => {
+                tracing::info!(
+                    cheat = cheat.label(),
+                    thread = crate::title_settings::thread_id(),
+                    "title cheats: made at once on the game's update thread (it has no task queues)"
+                );
+                run(&cheat.code());
+            }
             Some(Err(why)) => feed::cheat_outcome(cheat, Outcome::Refused, why.clone()),
             None => {}
         }
     }
     if god_due && GOD.load(Relaxed) {
         GOD_LAST.store(millis_since_start(), Relaxed);
-        hand_to_game(base, GOD_TICK);
+        hand(GOD_TICK);
     }
 }
 
