@@ -3,10 +3,10 @@
 //! skipped has its first frame decoded by the title's own call (so what the
 //! title draws over it has a picture under it) and is then put on its last
 //! frame, decoding nothing more, so the title's own end-of-movie check ends it
-//! at once. On by default for the full-screen movies that do not loop (logos,
-//! intros; `1`; narrower ones, the world's TVs and phone calls, play),
-//! `all` those that loop too (menu backgrounds, which then stay dark), `0`
-//! none.
+//! at once. Off by default (every movie plays, the intro too); `1` skips
+//! the full-screen movies that do not loop (logos, intros; narrower ones,
+//! the world's TVs and phone calls, play), `all` those that loop too (menu
+//! backgrounds, which then stay dark), `0` none.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -41,8 +41,9 @@ enum Mode {
 }
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
+    // Off unless asked for (2026-11-28: the intro plays by default).
     let Some(value) = value.and_then(OsStr::to_str) else {
-        return Mode::NotLooping;
+        return Mode::Off;
     };
     match value.trim() {
         "0" => Mode::Off,
@@ -413,7 +414,7 @@ mod tests {
     #[test]
     fn mode_values() {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        assert_eq!(parse_mode(None), Mode::NotLooping);
+        assert_eq!(parse_mode(None), Mode::Off);
         assert_eq!(mode(""), Mode::NotLooping);
         assert_eq!(mode("0"), Mode::Off);
         assert_eq!(mode("1"), Mode::NotLooping);
