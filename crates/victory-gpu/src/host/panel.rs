@@ -240,11 +240,32 @@ const WORLD_DRAWS: u64 = 1000;
 const WORLD_FOR: Duration = Duration::from_secs(2);
 const STARTUP_MOST: Duration = Duration::from_secs(90);
 const STARTUP_LAST: Duration = Duration::from_secs(600);
+/// How long the shaders and pipelines must have stopped being prepared,
+/// once they were, before the card goes ([`until_shaders`]).
+const PREPARED_FOR: Duration = Duration::from_secs(2);
+
+/// Whether the startup card goes once shaders are prepared
+/// (`VICTORY_STARTUP_CARD_UNTIL_SHADERS`, on unless `0`: else it stays
+/// until the title draws its world).
+fn until_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STARTUP_CARD_UNTIL_SHADERS").is_none_or(|v| v != "0"))
+}
+
+/// Whether the card's step is preparing shaders or compiling pipelines
+/// (the first two steps of `overlay::ui::startup_step`).
+fn preparing(s: &Startup) -> bool {
+    s.making > 16 || (s.making > 0 && s.compiled > 0) || s.shaders_per_s > 20.0
+}
 
 /// What the startup card follows, from the first present on.
 struct StartupState {
     began: Instant,
     world_since: Option<Instant>,
+    /// Whether shaders or pipelines were seen being prepared, and since when
+    /// they no longer are.
+    prepared: bool,
+    prepared_since: Option<Instant>,
     ended: Option<Instant>,
     /// The last look: when, shaders ready, bytes read.
     last: Option<(Instant, u64, u64)>,
@@ -258,6 +279,8 @@ impl StartupState {
         StartupState {
             began: now,
             world_since: None,
+            prepared: false,
+            prepared_since: None,
             ended: None,
             last: None,
             last_run: None,
@@ -303,6 +326,20 @@ impl StartupState {
         } else {
             self.world_since = None;
         }
+        // Once shaders and pipelines were prepared ("Preparing shaders",
+        // "Compiling pipelines") and that has stopped for a moment, the card
+        // goes: what follows is the title's own loading.
+        if until_shaders() {
+            if preparing(info) {
+                self.prepared = true;
+                self.prepared_since = None;
+            } else if self.prepared {
+                let since = *self.prepared_since.get_or_insert(now);
+                if now - since >= PREPARED_FOR {
+                    self.ended = Some(now);
+                }
+            }
+        }
         let up = now - self.began;
         if (up >= STARTUP_MOST && making == 0) || up >= STARTUP_LAST {
             self.ended = Some(now);
@@ -315,7 +352,8 @@ impl StartupState {
                 translated,
                 pipelines = info.pipelines_ready,
                 data_mb = data / 1_000_000,
-                "overlay: the startup card goes (the title draws its world, or it stayed its longest)"
+                prepared = self.prepared,
+                "overlay: the startup card goes (shaders prepared, the title draws its world, or it stayed its longest)"
             );
         }
     }
