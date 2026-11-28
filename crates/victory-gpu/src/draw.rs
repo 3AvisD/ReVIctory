@@ -2159,7 +2159,7 @@ impl State {
             }
             if !heaps.is_empty() {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.quiet().SetDescriptorHeaps(&heaps) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -2178,9 +2178,9 @@ impl State {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.quiet().SetComputeRootSignature(&p.root);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.quiet().SetGraphicsRootSignature(&p.root);
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -2191,7 +2191,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            unsafe { l.quiet().SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
@@ -2285,9 +2285,9 @@ impl State {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
                         if compute {
-                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                            l.quiet().SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                         } else {
-                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                            l.quiet().SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                         }
                     }
                 }
