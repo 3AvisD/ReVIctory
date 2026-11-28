@@ -5,6 +5,13 @@ rem Called by victory-play.cmd and victory-shaders.cmd; not meant to be run alon
 rem Where the game is: the folder these files are in.
 set "VICTORY_GAME_DIR=%~dp0."
 
+rem The folder holding AMD's amd_fidelityfx_upscaler_dx12.dll (FidelityFX SDK,
+rem Kits\FidelityFX\signedbin), for "victory-play.cmd fsr3": a "fidelityfx"
+rem folder next to these files if there is one; or name yours here, e.g.
+rem   set "VICTORY_FIDELITYFX_DIR=C:\victory-data\fidelityfx-2.4.0"
+rem (else [paths].fidelityfx_dir in a victory.toml next to these files).
+if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0fidelityfx\amd_fidelityfx_upscaler_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0fidelityfx"
+
 rem Base settings.
 set VICTORY_TEXTURE_NO_WAIT=1
 set VICTORY_RELAY=2

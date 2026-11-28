@@ -3,6 +3,14 @@ rem Starts the game through VIctory with the settings of scripts\play.ps1 -Fast 
 rem Put victory.exe and the victory-*.cmd files in the game's folder (next to
 rem game_scarlett_master.exe) and run this. A log is written to victory-logs\.
 rem   victory-play.cmd raytracing    also turns the title's ray tracing on (slower)
+rem   victory-play.cmd fsr3          AMD's PC upscaler, FSR 3.1, in place of the title's own
+rem                                  (3840x2160 out; add balanced or performance for less in
+rem                                  than quality's 2560x1440). Upscaling only, no frame
+rem                                  generation. Needs AMD's DLL: see victory-settings.cmd.
+rem   victory-play.cmd fsr4          the same with FSR 4 where the card has it (else FSR 3.1)
+rem   victory-play.cmd borderless    the whole screen without a frame, the picture at its own
+rem                                  size in the middle (black sides on a wider screen)
+rem The words go together in any order: victory-play.cmd fsr3 balanced borderless
 setlocal
 if not exist "%~dp0victory.exe" (
     echo victory.exe is not in this folder.
@@ -15,7 +23,27 @@ if not exist "%~dp0game_scarlett_master.exe" (
     exit /b 1
 )
 call "%~dp0victory-settings.cmd"
+set "FSR_PROFILE=quality"
+set "VICTORY_FSR_VERSION="
+set "VICTORY_FSR_4K="
+:words
+if "%~1"=="" goto words_done
 if /i "%~1"=="raytracing" set VICTORY_BVH_BUILDER=1
+if /i "%~1"=="borderless" set VICTORY_BORDERLESS=1
+if /i "%~1"=="fsr3" set "VICTORY_FSR_VERSION=3"
+if /i "%~1"=="fsr4" set "VICTORY_FSR_VERSION=4"
+if /i "%~1"=="quality" set "FSR_PROFILE=quality"
+if /i "%~1"=="balanced" set "FSR_PROFILE=balanced"
+if /i "%~1"=="performance" set "FSR_PROFILE=performance"
+rem /1: %0 (this file's folder, %~dp0) stays.
+shift /1
+goto words
+:words_done
+if not defined VICTORY_FSR_VERSION goto fsr_done
+set "VICTORY_FSR_4K=%FSR_PROFILE%"
+if defined VICTORY_FIDELITYFX_DIR echo FSR %VICTORY_FSR_VERSION% %FSR_PROFILE%, AMD's DLL from %VICTORY_FIDELITYFX_DIR%
+if not defined VICTORY_FIDELITYFX_DIR echo FSR %VICTORY_FSR_VERSION% %FSR_PROFILE%: AMD's DLL's folder from victory.toml [paths].fidelityfx_dir, see victory-settings.cmd
+:fsr_done
 
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "STAMP=%%i"
 if not exist "%~dp0victory-logs" mkdir "%~dp0victory-logs"

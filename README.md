@@ -108,21 +108,42 @@ built with that feature, request DRED with
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
-For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
-`VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
-`amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
-`Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+For AMD's PC FidelityFX upscaler in place of the title's console one, set
+`[paths].fidelityfx_dir` in `victory.toml` or `VICTORY_FIDELITYFX_DIR` to the
+folder containing AMD's signed `amd_fidelityfx_upscaler_dx12.dll` (e.g.
+`fidelityfx_dir = 'C:\victory-data\fidelityfx-2.4.0'`). Use the DirectX 12
+upscaler in `Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+Its DLL holds several upscaler versions (2.4.0 on an RX 9070 XT: FSR 3.1.6
+and FSR 4.1.2 among them).
 
-`scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
+`scripts\play.ps1 -Exe <path> -Fsr3 quality` selects 2560×1440 input for
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
-and `performance` selects 1920×1080. All three output 3840×2160. With
-`victory run` directly, set `VICTORY_FSR_4K` to the preset name.
-AMD's SDK offers FSR 4.1.2 for some cards only. Where it does not, the
-newest FSR 3.1 it offers is used in its place and the log says so; its
-picture differs from FSR 4's. Where it offers neither, the run stops
-before the title starts and names the versions that were offered.
-The log reports the provider at context creation and the actual input and
-output sizes at the first successful temporal dispatch. The title profile
+and `performance` selects 1920×1080. All three output 3840×2160, the
+title's own output size. It uses the newest FSR 3.1 the DLL offers, even on
+a card that has FSR 4 (`VICTORY_FSR_VERSION=3`, the default). `-Fsr4K
+<profile> -FsrVersion 4` (`VICTORY_FSR_VERSION=4`) uses FSR 4.1.2 where
+AMD's SDK offers it for the card, and the newest FSR 3.1 otherwise (the log
+says so; its picture differs from FSR 4's). With `victory run` directly,
+set `VICTORY_FSR_4K` to the preset name and `VICTORY_FSR_VERSION` to `3` or
+`4`. Where the version asked for is not offered (3.1, or for 4 neither 4.1.2
+nor 3.1), the run stops before the title starts and names the versions that
+were offered; set no `-Fsr3`/`-Fsr4K` to play with the title's own
+upscaling. Only upscaling runs on the PC upscaler: frame generation is
+refused. The log lists the versions offered and the one selected ("selected
+PC upscaler"), the provider at context creation and the actual input and
+output sizes at the first successful temporal dispatch; the menu's Stats tab
+(F1) shows the same under Upscaler. The portable files take the same as
+`victory-play.cmd fsr3 [balanced|performance]` (`fsr4` for FSR 4), with the
+DLL's folder named in `victory-settings.cmd`.
+
+The title renders and presents 16:9 (3840×2160 on a Series X). On a wider
+screen (5120×2160) its window keeps 16:9 inside the work area (3754×2112
+with a taskbar), the picture scaled to it. `-Borderless`
+(`VICTORY_BORDERLESS=1`; portable: `borderless`) makes the window cover the
+primary screen without a frame and shows the picture at its own size in the
+middle, black on both sides (640 columns each on 5120×2160); on a screen
+smaller than the picture it is scaled to the screen instead. Rendering for
+the full ultrawide width is not done. The title profile
 and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a

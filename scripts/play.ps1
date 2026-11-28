@@ -3,7 +3,17 @@
 # The frame rate is uncapped (VICTORY_FRAME_INTERVAL_MS=0); intro movies are skipped (VICTORY_SKIP_BINK).
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
+# -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (quality 2560x1440,
+#               balanced 2258x1270 or performance 1920x1080 in, 3840x2160 out, the title's own output size):
+#               the newest FSR 3.1.x amd_fidelityfx_upscaler_dx12.dll offers, even on a card with FSR 4. Upscaling
+#               only: frame generation stays refused. The DLL's folder: [paths].fidelityfx_dir in victory.toml or
+#               VICTORY_FIDELITYFX_DIR. The log names the version ("selected PC upscaler"), the sizes at the first
+#               upscaling; the menu's Stats tab (F1) shows it under Upscaler.
+# -Fsr4K        the same profiles; -FsrVersion 3 (the default: FSR 3.1) or 4 (FSR 4.1.2 where AMD's SDK offers it
+#               for the card, FSR 3.1 otherwise). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+# -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
+#               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
+#               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Fast         the renderer patches and switches measured to save time but still off by default:
@@ -94,6 +104,9 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
+    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
+    [switch]$Borderless,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
     [switch]$Cbv,
@@ -125,7 +138,12 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr3) {
+    if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
+    $Fsr4K = $Fsr3; $FsrVersion = '3'
+}
+if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant(); $settings.VICTORY_FSR_VERSION = $FsrVersion }
+if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'

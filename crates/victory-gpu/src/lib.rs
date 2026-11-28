@@ -137,6 +137,16 @@ pub fn frame_phase() -> u32 {
     copystat::phase()
 }
 
+/// `VICTORY_BORDERLESS=1`: the title's window covers the primary screen
+/// without a frame (`victory_hle::modules::lifecycle`), and the picture is
+/// shown at its own size in the middle of it, black around it, where it fits
+/// (3840x2160 on a 5120x2160 screen: 640 black columns each side); where it
+/// does not, it is scaled to the window as without the switch.
+pub fn borderless() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch::on("VICTORY_BORDERLESS"))
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()

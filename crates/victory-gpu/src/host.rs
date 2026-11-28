@@ -10150,6 +10150,31 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// Borderless ([`crate::borderless`]): a render-target view of the
+    /// buffer to clear the black around the picture with (read as the list
+    /// is recorded, so one serves every buffer).
+    clear_view: Option<ID3D12DescriptorHeap>,
+}
+
+/// Where the picture (`image`, its size) goes in a window whose client area
+/// is `client`, borderless ([`crate::borderless`]): the buffers the client
+/// area's size and where the picture's top left corner is in them, centred
+/// at its own size, when it fits and the sizes differ (3840x2160 in
+/// 5120x2160: 640 columns each side); else `None`, the buffers the picture's
+/// size, stretched to the window as without the switch.
+fn pillarbox(image: (u32, u32), client: (u32, u32)) -> Option<((u32, u32), (u32, u32))> {
+    let fits = client.0 >= image.0 && client.1 >= image.1;
+    (fits && client != image).then(|| (client, ((client.0 - image.0) / 2, (client.1 - image.1) / 2)))
+}
+
+/// The client area's size of `hwnd`; (0, 0) if minimized or unknown.
+fn client_size(hwnd: HWND) -> (u32, u32) {
+    let mut rect = RECT::default();
+    // SAFETY: a plain query of a window of this process.
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+        return (0, 0);
+    }
+    ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10657,23 +10682,56 @@ impl Host {
                 }
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        // Borderless, one plane: the buffers the window's size, the picture
+        // in the middle of them at its own size. Minimized (no client area),
+        // as the buffers are.
+        let boxed = if planes.is_none() && crate::borderless() {
+            let client = match client_size(p.hwnd) {
+                (0, _) | (_, 0) => (p.width, p.height),
+                client => client,
+            };
+            pillarbox((width, height), client)
+        } else {
+            None
+        };
+        if boxed.is_some() && p.clear_view.is_none() {
+            // SAFETY: a plain descriptor heap of one render-target view.
+            p.clear_view = unsafe {
+                self.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+            }
+            .inspect_err(|e| tracing::warn!(error = %e, "borderless: no view to clear the sides with; the picture is stretched"))
+            .ok();
+        }
+        let boxed = boxed.filter(|_| p.clear_view.is_some());
+        let (buffer_width, buffer_height) = boxed.map_or((width, height), |(size, _)| size);
+        if (p.width, p.height, p.format) != (buffer_width, buffer_height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                p.swap_chain.ResizeBuffers(
+                    BUFFERS,
+                    buffer_width,
+                    buffer_height,
+                    format,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
             };
             match resized {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
                     }
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format) = (buffer_width, buffer_height, format);
                     tracing::info!(
-                        width,
-                        height,
+                        width = buffer_width,
+                        height = buffer_height,
+                        picture = ?(width, height),
+                        at = ?boxed.map(|(_, at)| at),
                         format = format.0,
                         frame,
                         "the swap chain's buffers were made again for another size or format"
@@ -10791,13 +10849,54 @@ impl Host {
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
-                pre.push(transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ));
-                list.ResourceBarrier(&pre);
-                list.CopyResource(&back, texture);
+                match (boxed, p.clear_view.as_ref()) {
+                    (Some((_, (x, y))), Some(heap)) => {
+                        // Black, then the picture at its own size in the middle.
+                        pre.push(transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        ));
+                        list.ResourceBarrier(&pre);
+                        let view = heap.GetCPUDescriptorHandleForHeapStart();
+                        self.device.CreateRenderTargetView(&back, None, view);
+                        list.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0], None);
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&back),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        list.CopyTextureRegion(&to, x, y, 0, &from, None);
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::info!(
+                                picture = ?(width, height),
+                                window = ?(buffer_width, buffer_height),
+                                at = ?(x, y),
+                                "borderless: the picture at its own size in the middle of the window, black around it"
+                            )
+                        });
+                    }
+                    _ => {
+                        pre.push(transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ));
+                        list.ResourceBarrier(&pre);
+                        list.CopyResource(&back, texture);
+                    }
+                }
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -10832,7 +10931,7 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, slot.map_or(0, |i| i + 1), copy, &back, (width, height), format);
+            p.panel.draw(self, slot.map_or(0, |i| i + 1), copy, &back, (buffer_width, buffer_height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10938,6 +11037,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                clear_view: None,
             })
         }
     }
@@ -12515,6 +12615,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    /// Borderless: 3840x2160 shown at its own size on a 5120x2160 screen,
+    /// 640 black columns each side; where the picture does not fit, or the
+    /// sizes are the same, the buffers are the picture's (stretched).
+    #[test]
+    fn the_picture_is_pillarboxed_where_it_fits() {
+        assert_eq!(super::pillarbox((3840, 2160), (5120, 2160)), Some(((5120, 2160), (640, 0))));
+        assert_eq!(super::pillarbox((3840, 2160), (3840, 2400)), Some(((3840, 2400), (0, 120))));
+        assert_eq!(super::pillarbox((1920, 1080), (5120, 2160)), Some(((5120, 2160), (1600, 540))));
+        assert_eq!(super::pillarbox((3840, 2160), (3840, 2160)), None);
+        assert_eq!(super::pillarbox((3840, 2160), (3754, 2112)), None);
+        assert_eq!(super::pillarbox((3840, 2160), (2560, 1440)), None);
+        assert_eq!(super::pillarbox((3840, 2160), (5120, 1440)), None);
     }
 }
 
