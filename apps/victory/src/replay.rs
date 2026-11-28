@@ -147,6 +147,12 @@ pub(crate) struct Replay {
     /// `<resource>:<offset>:<bytes>` (hexadecimal; repeatable).
     #[arg(long)]
     watch: Vec<String>,
+    /// With --watch: the copies of what the CPU wrote are merged as in a
+    /// plain run (words the card wrote in this run kept), not run as
+    /// recorded: what the frame's draws read in a run that draws its
+    /// picture.
+    #[arg(long)]
+    watch_merged: bool,
     /// With --diverge-picture and one list in --lists: its commands (`0..900`)
     /// and how many are stepped over at a time.
     #[arg(long)]
@@ -187,6 +193,11 @@ pub(crate) struct Replay {
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
+    /// With --flow: these heap slots (of the view heap), as each list's
+    /// submission has them, at the list's start (`1,2,3`): views shaders
+    /// pick by an index they read, which no table names.
+    #[arg(long, value_delimiter = ',')]
+    flow_at: Vec<u32>,
     /// Run the frame once and save textures as pictures in this folder, with
     /// what values they hold (see --texture, --until).
     #[arg(long)]
@@ -299,7 +310,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
-        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
+        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &r.flow_at, &mut |line| println!("{line}"));
     }
     if let Some(known) = &r.names {
         return names(&r.folder, known);
@@ -475,6 +486,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             lists,
             roots: r.roots,
             wait_all: options.wait_all,
+            merged: r.watch_merged,
             options: options.clone(),
         };
         let mut player = play::Player::load(&r.folder, &options)?;

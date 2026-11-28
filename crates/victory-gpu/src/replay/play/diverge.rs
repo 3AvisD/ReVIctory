@@ -51,6 +51,10 @@ pub struct Search {
     pub roots: u32,
     /// A full wait after each command.
     pub wait_all: bool,
+    /// `watch` only: the copies of what the CPU wrote merged as a plain run
+    /// merges them (`--watch-merged`); the rest of the family runs them as
+    /// recorded.
+    pub merged: bool,
     /// Experiments on the frame.
     pub options: Options,
 }
@@ -471,10 +475,26 @@ impl Player {
             && let Some(from) = &self.deltas
         {
             let l = self.plain_list()?;
+            // (`--watch-merged`, [`Player::set_merging`] on: words the card
+            // wrote in this run are left alone, as a plain run does.)
+            let mut merges = Vec::new();
             for (d, at) in parts {
+                if self.merging && self.card_writes.contains(&d.res) {
+                    merges.push((d.res, d.at, *at, d.len));
+                    continue;
+                }
                 if let Some(o) = self.objects.get(&d.res) {
                     // SAFETY: an open list; live buffers.
                     unsafe { l.1.CopyBufferRegion(&o.res, d.at, from, *at, d.len) };
+                }
+            }
+            if !merges.is_empty() {
+                // SAFETY: an open list; the copies' source lives as long as
+                // the player.
+                unsafe {
+                    self.wait_for_all(&l.1);
+                    self.merge_all(&l.1, from.GetGPUVirtualAddress(), &merges);
+                    self.wait_for_all(&l.1);
                 }
             }
             // SAFETY: as above.
@@ -797,6 +817,7 @@ impl Player {
     ) -> Result<()> {
         let mut report = Report::default();
         let submits = self.edited(&s.options, &mut report, &[]);
+        self.set_merging(s.merged)?;
         self.restore(true)?;
         self.fresh = false;
         let words = |p: &mut Player| -> Result<Vec<Vec<u32>>> {
