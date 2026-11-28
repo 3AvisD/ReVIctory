@@ -165,13 +165,8 @@ fn unstamp(at: usize, len: usize) {
         .range(at / PAGE..at.saturating_add(len).div_ceil(PAGE))
         .map(|(&page, _)| page)
         .collect();
-    for &page in &pages {
-        stamps.remove(&page);
-    }
-    drop(stamps);
-    let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
     for page in pages {
-        frames.remove(&page);
+        stamps.remove(&page);
     }
 }
 
@@ -221,52 +216,16 @@ pub(crate) fn changed(at: usize, len: usize) {
     stamp(&pages);
 }
 
-/// Stamps `pages` (page numbers, in order) changed now, and tells the
-/// texture pass of them ([`tell_textures`]): whatever changed them (a change
-/// of mapping, a write told at their address or at another of their
-/// physical pages, one through another view), textures there are looked at
-/// again.
+/// Stamps `pages` (page numbers) changed now.
 fn stamp(pages: &[usize]) {
     if pages.is_empty() {
         return;
     }
     let now = crate::watch::next_asking();
-    {
-        let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
-        for &page in pages {
-            stamps.insert(page, now);
-        }
+    let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+    for &page in pages {
+        stamps.insert(page, now);
     }
-    {
-        let frame = crate::frame::current();
-        let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
-        for &page in pages {
-            frames.insert(page, frame);
-        }
-    }
-    tell_textures(pages);
-}
-
-/// The frame of each table page's last stamp (diagnostics: the texture
-/// pass's warning of a texture changed after its upload says it, `crate::draw`).
-static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
-    RwLock::new(std::collections::BTreeMap::new());
-
-/// Of title memory `[at, at + len)` (a texture's): how many of its 64 KiB
-/// pages the table shows, and the frame of the newest stamp among them.
-pub(crate) fn texture_pages(at: usize, len: usize) -> (usize, Option<u64>) {
-    if !ANY.load(Ordering::Acquire) || len == 0 {
-        return (0, None);
-    }
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    let shown = (first..last).filter(|&page| SOFT.get(page)).count();
-    let newest = STAMP_FRAMES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(first..last)
-        .map(|(_, &frame)| frame)
-        .max();
-    (shown, newest)
 }
 
 /// A write of title memory `[at, at + len)` is told (the kernel's, ours,
@@ -301,16 +260,17 @@ pub(crate) fn written_elsewhere(at: usize, len: usize) {
     pages.dedup();
     COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
     stamp(&pages);
+    tell_textures(&pages);
 }
 
-/// The table's `pages` (page numbers, in order) changed ([`stamp`]): textures
-/// placed there that shaders pick by index are looked at again
-/// (`crate::descriptor::host::page_written`, as for a write the runtime tells
-/// at the address). The texture pass learns of changes only by such notices,
-/// and those of the guards and of writes told elsewhere reach the address
-/// written, never the table's: it found them only in its few looks after an
-/// upload ("changed after its upload with nothing to tell of it"), and a
-/// texture filled after its page was copied stayed as first uploaded, black.
+/// The table's `pages` (page numbers, in order) were written through another
+/// view of their physical pages: textures placed there that shaders pick by
+/// index are looked at again (`crate::descriptor::host::page_written`, as
+/// for a write the runtime tells at the address). The guards' notices of
+/// such writes reach the view written, never the table's address, and the
+/// texture pass found them only in its few looks after an upload ("changed
+/// after its upload with nothing to tell of it"): a texture filled through
+/// the pool after its page was copied stayed as first uploaded, black.
 fn tell_textures(pages: &[usize]) {
     let mut run: Option<(usize, usize)> = None;
     for &page in pages {
@@ -342,6 +302,7 @@ pub(crate) fn changed_by_alias(at: usize, len: usize) {
         .collect();
     COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
     stamp(&pages);
+    tell_textures(&pages);
 }
 
 /// Whether the table shows a page of `[start, end)` (it has a stamp): the
@@ -385,11 +346,17 @@ fn guard_elsewhere(start: usize, end: usize) {
         stamp(&pages);
         return;
     }
-    let pages: Vec<usize> = crate::watch::guard_soft_aliases(start, end)
-        .into_iter()
-        .map(|(page, _)| page / PAGE)
-        .collect();
+    let written = crate::watch::guard_soft_aliases(start, end);
+    let pages: Vec<usize> = written.iter().map(|&(page, _)| page / PAGE).collect();
     stamp(&pages);
+    // (Textures there are told of a view written while it was open, once,
+    // when it is guarded again; not at every asking while it rests.)
+    let opened: Vec<usize> = written
+        .iter()
+        .filter(|&&(_, opened)| opened)
+        .map(|&(page, _)| page / PAGE)
+        .collect();
+    tell_textures(&opened);
 }
 
 /// Diagnostic (`VICTORY_SOFT_EVERY_TIME=1`; off by default): every page the
@@ -756,10 +723,6 @@ mod tests {
         crate::watch::title_memory_remapped(heap, PAGE);
         crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
         let page = heap / PAGE;
-        // (What the texture pass's warning says of the texture's pages.)
-        let (shown, changed_at) = texture_pages(heap, 2 * PAGE);
-        assert_eq!(shown, 1);
-        assert!(changed_at.is_some_and(|at| at <= crate::frame::current()));
         let newer = |answer: &(u64, Vec<(usize, u64)>), than: u64| {
             answer.1.iter().any(|&(p, w)| p == page && w > than)
         };

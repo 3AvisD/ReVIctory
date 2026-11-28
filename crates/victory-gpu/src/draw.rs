@@ -3071,15 +3071,9 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
-                    // Of its pages, those the runtime's table of streamed pages
-                    // shows (VICTORY_SOFT_PAGES), and how long ago one of them
-                    // was last changed there (each change tells this pass).
-                    let (table_pages, stamped) = crate::soft::texture_pages(at as usize, len as usize);
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),
-                        table_pages,
-                        table_changed_frames_ago = ?stamped.map(|at| frame.saturating_sub(at)),
                         slot = index,
                         address = format_args!("{at:#x}"),
                         bytes = len,
