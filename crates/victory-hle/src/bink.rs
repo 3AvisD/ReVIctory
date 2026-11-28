@@ -201,6 +201,36 @@ fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether a skipped movie's last frame is decoded once, so that what the
+/// title draws over it while it is shown has a picture under it
+/// (`VICTORY_SKIP_BINK_LAST`, on unless `0`). Without it the frame buffers
+/// hold whatever they were made with: the title's opening credits, drawn
+/// over a 3840x2160 movie for its own 15 s, showed green and coloured noise
+/// (2026-11-28; fine with `VICTORY_SKIP_BINK=0`).
+fn skip_shows_last() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_BINK_LAST").is_none_or(|v| v != "0"))
+}
+
+/// Seeks the skipped `movie` to its last frame (`frames`, counted from 1)
+/// and decodes it, by the DLL's own `BinkGoto` and `BinkDoFrame`: once, on
+/// the first call of the title's for it, before anything was decoded.
+fn show_last_frame(movie: *mut Movie, frames: u32) {
+    const GOTO: usize = 8;
+    const DO_FRAME: usize = 3;
+    if ORIGINALS[GOTO].load(Ordering::Acquire) == 0 || ORIGINALS[DO_FRAME].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    forward(GOTO, movie, frames as usize, 0, 0);
+    forward(DO_FRAME, movie, 0, 0, 0);
+    tracing::info!(
+        frames,
+        ms = began.elapsed().as_millis() as u64,
+        "Bink movie skipped: its last frame decoded once, for what the title draws over it (VICTORY_SKIP_BINK_LAST)"
+    );
+}
+
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
 /// is (kept) on its last frame.
 fn skipped(movie: *mut Movie) -> bool {
@@ -228,6 +258,9 @@ fn skipped(movie: *mut Movie) -> bool {
             skip,
             "Bink movie"
         );
+        if skip && skip_shows_last() {
+            show_last_frame(movie, m.frames);
+        }
         skip
     });
     if skip {
