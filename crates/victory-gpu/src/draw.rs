@@ -4977,6 +4977,16 @@ impl State {
         }
     }
 
+    /// The title waits for earlier work without holding the prefetch parser
+    /// (`crate::list::syncs::batch_pfp`): what was written since the batch's
+    /// clamp pass is not the title's to read as arguments yet, so the batch
+    /// stays open (counted when it would have ended).
+    pub(crate) fn waited_without_parser(&mut self) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+            crate::list::syncs::kept_open();
+        }
+    }
+
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
     /// is, from the open batch or a new one ([`batches`]). `None` if it
     /// cannot be clamped in one.
