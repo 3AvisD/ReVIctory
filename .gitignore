@@ -27,7 +27,6 @@
 
 # Executables, libraries, symbols
 *.exe
-*.dll
 *.pdb
 *.lib
 *.sys
