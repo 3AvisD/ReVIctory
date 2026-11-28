@@ -1045,21 +1045,38 @@ pub fn ambient_depth(mut cmds: Vec<Cmd>, dwords: u32) -> (Vec<Cmd>, u32) {
 }
 
 /// The root signature and the passes of this build's stand-in for the
-/// diffuse light (`crate::ambient::resolve_pipelines`, in that order), in
+/// diffuse light (`crate::ambient::ambient_pipelines`, in that order), in
 /// lists edited by [`ambient`].
 pub const AMBIENT_ROOT: u32 = u32::MAX - 8;
-pub const AMBIENT_PASSES: [u32; 5] = [u32::MAX - 8, u32::MAX - 9, u32::MAX - 10, u32::MAX - 11, u32::MAX - 12];
+pub const AMBIENT_PASSES: [u32; 7] =
+    [u32::MAX - 8, u32::MAX - 9, u32::MAX - 10, u32::MAX - 11, u32::MAX - 12, u32::MAX - 13, u32::MAX - 14];
+
+/// How [`ambient`] changes the stand-in for the diffuse light of a capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AmbientEdit {
+    /// The estimate's share in place of the recorded one.
+    pub level: Option<f32>,
+    /// Only the share of the recorded passes is changed.
+    pub old: bool,
+    /// A bright region of this light (1 % of the screen) added to what the
+    /// stand-in sees, as a sign coming into view (0: none).
+    pub light: f32,
+    /// The estimate as before it was made robust to bright regions.
+    pub before: bool,
+}
 
 /// The list with this build's stand-in for the diffuse light in place of
-/// the one recorded after the diffuse light's resolve (as [`find_ambient`]
-/// finds it): its root signature, the recorded constants with the
-/// estimate's share `level` in place of the recorded one (if given), the
-/// recorded tables and buffers, the sky shares' buffer ([`REFLECT_SKIES`])
-/// and its passes; the recorded passes, up to the raise and the wait after
-/// it, left out; at a share of 0 without the raise (the title's own light,
-/// as a run with the stand-in turned down). With `old`, only the share of
-/// the recorded passes is changed. How many times.
-pub fn ambient(cmds: Vec<Cmd>, level: Option<f32>, old: bool) -> (Vec<Cmd>, u32) {
+/// the one recorded: after the light of visible surfaces is kept (two tables
+/// of the same view; the cells, 8x9 groups, then their mean) and after the
+/// diffuse light's resolve (as [`find_ambient`] finds it; the cells' places
+/// first, 8x9 groups): its root signature, the recorded constants with
+/// [`AmbientEdit`]'s changes, the recorded tables and buffers, the sky
+/// shares' buffer ([`REFLECT_SKIES`]) and its passes; the recorded passes,
+/// up to the last and the wait after it, left out. At a share of 0 without
+/// the raise (the title's own light, as a run with the stand-in turned
+/// down). With `old`, only the share of the recorded passes is changed.
+/// How many times (both kinds).
+pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
     let wait = || Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: 0 }] };
     let is_wait = |c: &Cmd| matches!(c, Cmd::Barriers { all } if all.iter().all(|b| matches!(b, Barrier::Uav { res: 0, .. })));
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len() + 16);
@@ -1069,32 +1086,41 @@ pub fn ambient(cmds: Vec<Cmd>, level: Option<f32>, old: bool) -> (Vec<Cmd>, u32)
         let c = &cmds[at];
         let ours = matches!(c, Cmd::Constants { graphics: false, param: 0, offset: 0, values } if values.len() == 15)
             && matches!(out.last(), Some(Cmd::RootSignature { graphics: false, .. }));
-        // (The reflections' stand-in also has two tables of other views; its
-        // first pass is not the cells' places, 8x9 groups.)
+        let tables = match (cmds.get(at + 1), cmds.get(at + 2)) {
+            (Some(Cmd::Table { graphics: false, param: 1, slot: a, .. }), Some(Cmd::Table { graphics: false, param: 2, slot: b, .. })) => {
+                Some(a == b)
+            }
+            _ => None,
+        };
+        // (The reflections' stand-in also has two tables of other views, and
+        // the air's the same view twice; neither begins with 8x9 groups.)
         let first = || {
             cmds.iter().skip(at + 1).find_map(|c| match c {
                 Cmd::Dispatch { groups } => Some(*groups),
                 _ => None,
             })
         };
-        let resolve = ours
-            && first() == Some([8, 9, 1])
-            && matches!(
-                (cmds.get(at + 1), cmds.get(at + 2)),
-                (Some(Cmd::Table { graphics: false, param: 1, slot: a, .. }), Some(Cmd::Table { graphics: false, param: 2, slot: b, .. })) if a != b
-            );
-        if !resolve {
+        let Some(same) = tables.filter(|_| ours && first() == Some([8, 9, 1])) else {
             out.push(c.clone());
             at += 1;
             continue;
-        }
+        };
         let Cmd::Constants { values, .. } = c else { unreachable!() };
         let mut values = values.clone();
         let size = [values[6], values[7]];
-        if let Some(level) = level {
+        if let Some(level) = edit.level {
             values[0] = level.to_bits();
         }
-        if old {
+        if same {
+            // (Never so in a run: `crate::ambient`'s `keep` and `mean`.)
+            if edit.light > 0.0 {
+                values[1] = (-edit.light).to_bits();
+            }
+            if edit.before {
+                values[2] = (-1.0f32).to_bits();
+            }
+        }
+        if edit.old {
             out.push(Cmd::Constants { graphics: false, param: 0, offset: 0, values });
             at += 1;
             n += 1;
@@ -1109,16 +1135,17 @@ pub fn ambient(cmds: Vec<Cmd>, level: Option<f32>, old: bool) -> (Vec<Cmd>, u32)
             out.push(c.clone());
             at += 1;
         }
-        // The recorded passes, up to the raise (a dispatch of the picture's
-        // size in 8x8 groups) and the wait after it.
+        // The recorded passes, up to the last (the mean, one group; the
+        // raise, the picture's size in 8x8 groups) and the wait after it.
         let raise = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
+        let last = if same { [1, 1, 1] } else { raise };
         while let Some(c) = cmds.get(at) {
             match c {
                 Cmd::Pipeline { .. } => at += 1,
                 c if is_wait(c) => at += 1,
                 Cmd::Dispatch { groups } => {
                     at += 1;
-                    if *groups == raise {
+                    if *groups == last {
                         if cmds.get(at).is_some_and(is_wait) {
                             at += 1;
                         }
@@ -1129,12 +1156,18 @@ pub fn ambient(cmds: Vec<Cmd>, level: Option<f32>, old: bool) -> (Vec<Cmd>, u32)
             }
         }
         out.push(Cmd::RootView { graphics: false, kind: slot::UAV, param: 6, va: Va::At { res: REFLECT_SKIES, offset: 0 } });
-        let [place, gather, tally, typical, raise_pass] = AMBIENT_PASSES;
-        let lit = level != Some(0.0);
-        for (pso, groups) in [(place, [8, 9, 1]), (gather, [20, 45, 1]), (tally, [20, 45, 1]), (typical, [1, 1, 1]), (raise_pass, raise)] {
-            if pso != raise_pass || lit {
-                out.extend([Cmd::Pipeline { pso }, Cmd::Dispatch { groups }, wait()]);
+        let [keep, mean, place, gather, tally, typical, raise_pass] = AMBIENT_PASSES;
+        let passes = if same {
+            vec![(keep, [8, 9, 1]), (mean, [1, 1, 1])]
+        } else {
+            let mut passes = vec![(place, [8, 9, 1]), (gather, [20, 45, 1]), (tally, [20, 45, 1]), (typical, [1, 1, 1])];
+            if edit.level != Some(0.0) {
+                passes.push((raise_pass, raise));
             }
+            passes
+        };
+        for (pso, groups) in passes {
+            out.extend([Cmd::Pipeline { pso }, Cmd::Dispatch { groups }, wait()]);
         }
         n += 1;
     }
@@ -1294,7 +1327,7 @@ mod tests {
         cmds.extend(tables.iter().cloned());
         cmds.extend([pso(8), Cmd::Dispatch { groups: [20, 45, 1] }, wait()]);
 
-        let (out, n) = ambient(cmds.clone(), Some(0.08), false);
+        let (out, n) = ambient(cmds.clone(), AmbientEdit { level: Some(0.08), ..Default::default() });
         assert_eq!(n, 1);
         assert_eq!(out[0], Cmd::RootSignature { graphics: false, root: AMBIENT_ROOT });
         let Cmd::Constants { values, .. } = &out[1] else { panic!("constants") };
@@ -1309,16 +1342,35 @@ mod tests {
             })
             .collect();
         assert_eq!(dispatched, [[8, 9, 1], [20, 45, 1], [20, 45, 1], [1, 1, 1], [8, 4, 1]]);
-        assert!(out.contains(&pso(AMBIENT_PASSES[4])) && !out[..10].contains(&pso(8)));
+        assert!(out.contains(&pso(AMBIENT_PASSES[6])) && !out[..10].contains(&pso(8)));
         let next = out.iter().position(|c| *c == pso(77)).unwrap();
         assert_eq!(&out[next + 1..], &cmds[cmds.len() - 8..]);
 
         // At a share of 0, no raise; with `old`, only the share changes.
-        let (out, _) = ambient(cmds.clone(), Some(0.0), false);
-        assert!(!out.contains(&pso(AMBIENT_PASSES[4])));
-        let (out, n) = ambient(cmds.clone(), Some(0.08), true);
+        let (out, _) = ambient(cmds.clone(), AmbientEdit { level: Some(0.0), ..Default::default() });
+        assert!(!out.contains(&pso(AMBIENT_PASSES[6])));
+        let (out, n) = ambient(cmds.clone(), AmbientEdit { level: Some(0.08), old: true, ..Default::default() });
         assert_eq!((n, out.len()), (1, cmds.len()));
         assert_eq!(out[1], Cmd::Constants { graphics: false, param: 0, offset: 0, values: [&[0.08f32.to_bits()][..], &words[1..]].concat() });
+
+        // Where the light of visible surfaces is kept (the same view twice):
+        // the cells and their mean, with the bright region and the rule
+        // before given to them.
+        let mut kept = vec![Cmd::RootSignature { graphics: false, root: 9 }, Cmd::Constants { graphics: false, param: 0, offset: 0, values: words.clone() }];
+        kept.extend([
+            Cmd::Table { graphics: false, param: 1, heap: 5, slot: 300 },
+            Cmd::Table { graphics: false, param: 2, heap: 5, slot: 300 },
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 3, va: at(11) },
+        ]);
+        kept.extend([pso(8), Cmd::Dispatch { groups: [8, 9, 1] }, wait(), pso(8), Cmd::Dispatch { groups: [1, 1, 1] }, wait(), pso(77)]);
+        let (out, n) = ambient(kept, AmbientEdit { light: 3.0, before: true, ..Default::default() });
+        assert_eq!(n, 1);
+        let Cmd::Constants { values, .. } = &out[1] else { panic!("constants") };
+        assert_eq!((f32::from_bits(values[1]), f32::from_bits(values[2])), (-3.0, -1.0));
+        let tail = &out[out.len() - 7..];
+        assert_eq!(tail[0], pso(AMBIENT_PASSES[0]));
+        assert_eq!(tail[3], pso(AMBIENT_PASSES[1]));
+        assert_eq!(tail[6], pso(77));
     }
 
     fn pso(pso: u32) -> Cmd {

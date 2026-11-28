@@ -23,6 +23,17 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
+//! Bright regions light their surroundings, not the whole view. At night a
+//! lit sign or sculpture coming into view is tens of times brighter than
+//! the street; counted in full it lifted the light everywhere, and the slow
+//! mean let it sink back ("pumping"). So no cell counts for more than the
+//! tenth brightest of the cells or four times the middle one, whichever is
+//! more; what it has above that lights only points near it (weighted by
+//! closeness on top of the share of the surroundings). And rises are slow:
+//! the slow mean follows rises four times slower than falls, and while the
+//! cells as they are now are brighter than it, they are scaled down to it,
+//! so the light rises as the slow mean does and falls at once.
+//!
 //! That fails when the screen shows little of what lights the place: out of
 //! doors, looking down at the road, the screen is dark asphalt and the
 //! estimate falls to a fraction of the sky's light, which the title's probes
@@ -317,9 +328,10 @@ fn air() -> f32 {
 /// frames: 0.8 s at the console's 30 frames a second, 2-4 s at 7-13). Set,
 /// it is the same share of the way a second whatever the frame rate, and a
 /// change by more than the jump factor (default 3; 0: none) is taken at
-/// once. Fresh seconds (default 0: none): for that long after such a jump
-/// the light the title's own resolve left is bounded by the estimate, not
-/// four times it, rising back to four times by the end.
+/// once. Rises (not jumps) take four times the time constant. Fresh seconds
+/// (default 0: none): for that long after such a jump the light the title's
+/// own resolve left is bounded by the estimate, not four times it, rising
+/// back to four times by the end.
 #[derive(Clone, Copy)]
 struct Settle {
     ms: f32,
@@ -405,6 +417,9 @@ const SOURCE: &str = r#"
 #define TALLY 64
 #define BINS 32
 #define TITLE_AT 192
+// Where in `stats` the scale of the cells as they are now to the slow mean
+// is (`mean`, `gather`).
+#define SCALE_AT 200
 // The title's own light against the screen's from which on it is out of
 // doors, and from which on altogether (outdoors 1.40 by day, capture-3, and
 // 0.40 at night, capture-1; indoors it leaves black).
@@ -449,6 +464,27 @@ float outdoors() {
 // The garbage of the probes' memory on AMD: magenta.
 bool garbage(float3 c) {
     return c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02;
+}
+
+// The octave of a brightness among BINS (0: black, below 2^-16).
+uint octave(float l) {
+    return l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+}
+
+// The brightness below which that share of what was tallied by octaves
+// is, within the octave by the share below it (the lowest is black).
+float quantile(uint bins[BINS], float share) {
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) all += bins[i];
+    float middle = float(all) * share, before = 0.0;
+    for (uint j = 0; j < BINS; j++) {
+        float n = float(bins[j]);
+        if (n > 0.0 && before + n >= middle) {
+            return j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / n));
+        }
+        before += n;
+    }
+    return 0.0;
 }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -520,23 +556,54 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float3 cell = sum / 25.0;
+    // (constant below 0, never so in a run: a bright region of that light,
+    // 24 cells right of the middle (1 % of the screen), as a sign coming
+    // into view, for the frame replayer's comparisons.)
+    if (constant < 0.0 && at.x >= 40 && at.x < 46 && at.y >= 14 && at.y < 18) cell += -constant;
+    cells[at.y * CX + at.x] = float4(cell, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
+    // A few bright cells (a sign, a lamp, a lit window coming into view)
+    // do not lift the light everywhere: no cell counts for more than the
+    // tenth brightest of them or four times the middle one, whichever is
+    // more; what it has above that it keeps for its surroundings alone
+    // (`gather`), as the share above it in its fourth part. (strength below
+    // 0, never so in a run: the rule before, for the replayer's
+    // comparisons.)
+    bool robust = strength >= 0.0;
+    uint bins[BINS];
+    for (uint o = 0; o < BINS; o++) bins[o] = 0;
+    for (uint i = 0; i < CELLS; i++) bins[octave(dot(cells[i].rgb, LUMA))] += 1;
+    float cap = robust ? max(max(quantile(bins, 0.9), 4.0 * quantile(bins, 0.5)), 1e-6) : 3.4e38;
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    for (uint j = 0; j < CELLS; j++) {
+        float3 c = cells[j].rgb;
+        float l = dot(c, LUMA);
+        float k = l > cap ? cap / l : 1.0;
+        cells[j] = float4(c * k, 1.0 / k);
+        sum += c * k;
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    // Rises are followed four times slower than falls: lights coming into
+    // view do not pump the scene.
+    float share = robust && a > b ? 1.0 - pow(1.0 - follow, 0.25) : follow;
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
+    cells[CELLS] = float4(slow, age);
+    // The cells as they are now, brighter than the slow mean, are scaled
+    // down to it (`gather`): the light rises as the slow mean does, and
+    // falls at once.
+    stats.Store(SCALE_AT, asuint(robust ? min(1.0, max(dot(slow, LUMA), 1e-9) / a) : 1.0));
 }
 #endif
 
@@ -561,9 +628,12 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
+        float4 cell = cells[i];
         float3 d = c.xyz - p;
         float dd = dot(d, d);
+        // What a bright cell has above the others' (`mean`) lights only
+        // what is near it.
+        float3 L = cell.rgb * (1.0 + max(cell.a - 1.0, 0.0) * r2 / (dd + r2));
         float w = c.w / (dd + r2);
         float3 dir = d / sqrt(dd + 0.25 * r2);
         whole += w;
@@ -573,9 +643,14 @@ void gather(uint3 at : SV_DispatchThreadID) {
         green += w * L.g * dir;
         blue += w * L.b * dir;
     }
+    // Scaled to the slow mean while the light rises (`mean`; 0: not yet
+    // written).
+    float scale = asfloat(stats.Load(SCALE_AT));
+    scale = scale > 0.0 && scale <= 1.0 ? scale : 1.0;
     whole = max(whole, 1e-6);
-    light /= whole;
     toward /= whole;
+    whole /= scale;
+    light /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
@@ -599,31 +674,21 @@ void tally(uint3 at : SV_DispatchThreadID) {
         if (seen(p, size).z > 900.0) continue;
         float3 c = unpack(light[p]);
         if (garbage(c)) continue;
-        float l = dot(c, LUMA);
-        uint bin = l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
         uint ignored;
-        stats.InterlockedAdd(TALLY + 4 * bin, 1, ignored);
+        stats.InterlockedAdd(TALLY + 4 * octave(dot(c, LUMA)), 1, ignored);
     }
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void typical() {
+    uint bins[BINS];
     uint all = 0;
-    for (uint i = 0; i < BINS; i++) all += stats.Load(TALLY + 4 * i);
-    // (Fewer than 64 places: the view is sky, or nothing is known.)
-    float middle = float(all) * 0.5, before = 0.0, t = 0.0;
-    if (all >= 64) {
-        for (uint j = 0; j < BINS; j++) {
-            float n = float(stats.Load(TALLY + 4 * j));
-            if (before + n >= middle) {
-                // Within the octave by the share below the middle; the
-                // lowest octave is black.
-                t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(n, 1.0)));
-                break;
-            }
-            before += n;
-        }
+    for (uint i = 0; i < BINS; i++) {
+        bins[i] = stats.Load(TALLY + 4 * i);
+        all += bins[i];
     }
+    // (Fewer than 64 places: the view is sky, or nothing is known.)
+    float t = all >= 64 ? quantile(bins, 0.5) : 0.0;
     stats.Store2(TITLE_AT, uint2(asuint(t), all));
     for (uint k = 0; k < BINS; k++) stats.Store(TALLY + 4 * k, 0);
 }
@@ -937,16 +1002,19 @@ pub(crate) fn reflect_pipelines(
     Ok((root, sky, mirror))
 }
 
-/// The diffuse light's passes after its resolve, as a run has them (for the
-/// frame replayer's `--ambient`): the root signature, the cells' places
-/// (dispatched 8x9), the points (20x45), the tally of the title's own light
-/// (20x45), its median (1x1) and the raise (8x8 pixels a group). Bound as
-/// [`after`] binds them for [`Role::Resolve`].
+/// The diffuse light's passes as a run has them (for the frame replayer's
+/// `--ambient`): the root signature; after the light of visible surfaces is
+/// kept ([`Role::Radiance`]) the cells (dispatched 8x9) and their mean
+/// (1x1); after the resolve ([`Role::Resolve`]) the cells' places (8x9), the
+/// points (20x45), the tally of the title's own light (20x45), its median
+/// (1x1) and the raise (8x8 pixels a group). Bound as [`after`] binds them.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn resolve_pipelines(
+pub(crate) fn ambient_pipelines(
     device: &ID3D12Device,
-) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; 5])> {
+) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; 7])> {
     pipelines(device, [
+        ("KEEP", s!("keep")),
+        ("KEEP", s!("mean")),
         ("PLACE", s!("place")),
         ("GATHER", s!("gather")),
         ("TITLE", s!("tally")),
@@ -959,6 +1027,10 @@ pub(crate) fn resolve_pipelines(
 /// it was taken from (`u32`) are in the probe's sums: the replayer's report.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) const TITLE_AT: usize = 192;
+/// Where the scale of the cells as they are now to the slow mean is (`f32`;
+/// below 1 while the light rises).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) const SCALE_AT: usize = 200;
 
 /// The root constants of the reflections' passes: the estimate's share,
 /// the most and the least, for a picture of that size.
@@ -1270,7 +1342,8 @@ mod tests {
         // The replayer reads the title's own light where the passes put it,
         // past the light probe's sums, in the 256 bytes they have.
         assert!(SOURCE.contains(&format!("#define TITLE_AT {TITLE_AT}\n")));
-        const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= 256) };
+        assert!(SOURCE.contains(&format!("#define SCALE_AT {SCALE_AT}\n")));
+        const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= SCALE_AT && SCALE_AT + 4 <= 256) };
     }
 
     #[test]

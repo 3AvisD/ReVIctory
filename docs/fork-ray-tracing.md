@@ -168,6 +168,19 @@ replay's `--ambient 0.08`, a view that shows only asphalt) the old rule
 darkens 10.8 % of the pixels by more than a tenth (37 dB against the
 presented frame); the new one none (the same picture as the title's own).
 
+At night the title's light is low and the estimate fills most of it, so a
+lit sign or sculpture coming into view lifted the light everywhere, then
+the slow mean let it sink back ("pumping"). Now no cell counts for more
+than the tenth brightest cell or four times the middle one, whichever is
+more; what it has above that lights only points near it. Rises of the slow
+mean take four times as long as falls, and while the cells are brighter
+than the slow mean they are scaled down to it. In capture-1 (night) a bright
+region of 1 % of the screen (the replay's `--ambient 0.8,light=2`) raised
+the fill light away from it by 51 % with the rule before (`,before`) and
+by 4.5 % now, while next to it the fill light still rises (0.018 to 0.032).
+The bright cells already in view count for less too: the fill light there
+is 13 % lower than before without the added region.
+
 Where it can be put, and the crease shade, are beloooo's (VIctory-Belobug-AMD
 06031237, 4f45ab88, cd9f78ce); `VICTORY_AMBIENT=constant:<level>` is that
 fork's constant.

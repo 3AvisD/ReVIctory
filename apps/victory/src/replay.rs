@@ -109,8 +109,12 @@ pub(crate) struct Replay {
     /// capture has: `recorded` (its share as recorded) or the estimate's
     /// share (small: a view whose estimate fell, as when looking down at the
     /// road; 0: the title's own light); `,old`: the capture's own passes with
-    /// that share. The report gives the title's own light it found
-    #[arg(long, value_name = "SHARE|recorded[,old]")]
+    /// that share; `,light=<light>`: a bright region of that light (1 % of
+    /// the screen, right of the middle) added to what the stand-in sees, as a
+    /// sign coming into view; `,before`: the estimate as before it was made
+    /// robust to bright regions. The report gives the title's own light and
+    /// the fill light it found
+    #[arg(long, value_name = "SHARE|recorded[,old][,light=L][,before]")]
     ambient: Option<String>,
 
     /// Let copies of what the CPU wrote also overwrite what the card wrote in
@@ -308,18 +312,27 @@ fn reflect_set(text: &str) -> Result<[f32; 4]> {
 }
 
 /// `--ambient`: `recorded` (the share as recorded) or the estimate's share,
-/// and `,old` for the capture's own passes.
-fn ambient_set(text: &str) -> Result<(Option<f32>, bool)> {
-    let (share, old) = match text.trim().split_once(',') {
-        Some((share, "old")) => (share.trim(), true),
-        Some(_) => anyhow::bail!("--ambient {text}"),
-        None => (text.trim(), false),
-    };
-    if share == "recorded" {
-        return Ok((None, old));
+/// then `old` (the capture's own passes), `light=<light>` (a bright region)
+/// or `before` (the estimate's rule before it was made robust to bright
+/// regions), by commas.
+fn ambient_set(text: &str) -> Result<play::AmbientEdit> {
+    let bad = || anyhow::anyhow!("--ambient {text}");
+    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let mut parts = text.split(',').map(str::trim);
+    let mut edit = play::AmbientEdit::default();
+    match parts.next() {
+        Some("recorded") => {}
+        Some(share) => edit.level = Some(number(share).ok_or_else(bad)?),
+        None => return Err(bad()),
     }
-    let share = share.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
-    share.map(|s| (Some(s), old)).with_context(|| format!("--ambient {text}"))
+    for part in parts {
+        match part {
+            "old" => edit.old = true,
+            "before" => edit.before = true,
+            _ => edit.light = part.strip_prefix("light=").and_then(number).ok_or_else(bad)?,
+        }
+    }
+    Ok(edit)
 }
 
 /// Two numbers with `by` between them.

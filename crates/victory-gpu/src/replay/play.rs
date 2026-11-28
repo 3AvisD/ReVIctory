@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use super::edit::{self, Clamp, RESULTS};
+pub use super::edit::AmbientEdit;
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
 use super::states::{
@@ -109,12 +110,12 @@ pub struct Options {
     /// root parameter 0: `crate::ambient::DEPTH` before and after a fix).
     pub ambient_depth: Option<u32>,
     /// This build's stand-in for the diffuse light (`crate::ambient`) in
-    /// place of the one the capture has, with the estimate's share given
-    /// (`None`: as recorded; a small share stands for a view whose estimate
-    /// fell, as when looking down at the road; 0: the title's own light).
-    /// The report gives the title's own light it found. With `true`, the
-    /// capture's own passes stay, with that share ([`edit::ambient`]).
-    pub ambient: Option<(Option<f32>, bool)>,
+    /// place of the one the capture has, changed as [`edit::AmbientEdit`]
+    /// says (a small share stands for a view whose estimate fell, as when
+    /// looking down at the road; 0: the title's own light; a bright region
+    /// for a sign coming into view). The report gives the title's own light
+    /// and the fill light it found.
+    pub ambient: Option<edit::AmbientEdit>,
 
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
@@ -2540,8 +2541,8 @@ impl Player {
                     (cmds, n) = edit::ambient_depth(cmds, dwords);
                     deepened += n;
                 }
-                if let Some((level, old)) = o.ambient {
-                    (cmds, n) = edit::ambient(cmds, level, old);
+                if let Some(change) = o.ambient {
+                    (cmds, n) = edit::ambient(cmds, change);
                     replaced += n;
                 }
                 if let Some((ambient, resolves, words)) = &reflect {
@@ -2594,8 +2595,8 @@ impl Player {
             report.notes.push(format!("--ambient/--reflect: no sky shares' buffer: {e:#}"));
         }
         match o.ambient {
-            Some((_, true)) => report.notes.push(format!("--ambient: the capture's stand-in for the diffuse light with that share, {replaced} times")),
-            Some((_, false)) => match self.make_ambient() {
+            Some(edit::AmbientEdit { old: true, .. }) => report.notes.push(format!("--ambient: the capture's stand-in for the diffuse light with that share, {replaced} times")),
+            Some(_) => match self.make_ambient() {
                 Ok(()) => report.notes.push(format!("--ambient: this build's stand-in for the diffuse light in place of the capture's, {replaced} times")),
                 Err(e) => report.notes.push(format!("--ambient failed: {e:#}")),
             },
@@ -2644,7 +2645,7 @@ impl Player {
 
     /// What lists edited by [`edit::ambient`] name: this build's passes.
     fn make_ambient(&mut self) -> Result<()> {
-        let (root, passes) = crate::ambient::resolve_pipelines(&self.device)?;
+        let (root, passes) = crate::ambient::ambient_pipelines(&self.device)?;
         self.roots.insert(edit::AMBIENT_ROOT, root);
         for (id, pso) in edit::AMBIENT_PASSES.into_iter().zip(passes) {
             self.pipelines.insert(id, pso);
@@ -2659,18 +2660,42 @@ impl Player {
         let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
             return Ok(None);
         };
-        let (Some(stats), Some(cells)) = (self.contents(ambient.stats)?, self.contents(ambient.cells)?) else {
+        let (Some(stats), Some(cells), Some(points)) =
+            (self.contents(ambient.stats)?, self.contents(ambient.cells)?, self.contents(ambient.points)?)
+        else {
             return Ok(None);
         };
         let word = |b: &[u8], at: usize| b.get(at..at + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
-        let title = f32::from_bits(word(&stats, crate::ambient::TITLE_AT));
+        let float = |b: &[u8], at: usize| f32::from_bits(word(b, at));
+        let luma = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let title = float(&stats, crate::ambient::TITLE_AT);
         let places = word(&stats, crate::ambient::TITLE_AT + 4);
+        let scale = float(&stats, crate::ambient::SCALE_AT);
         let at = crate::ambient::CELLS_AT as usize * 16;
-        let rgb = [0, 4, 8].map(|o| f32::from_bits(word(&cells, at + o)));
-        let shown = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let shown = luma([0, 4, 8].map(|o| float(&cells, at + o)));
+        // The fill light the points have (the mean of each channel, the
+        // fourth part of each of their three float4s), away from the bright
+        // region the replayer may add (cells 40-45 x 14-17 of 64x36: points
+        // 100-115 x 35-50 of 160x90) and next to it.
+        let (mut away, mut near) = ((0.0, 0u32), (0.0, 0u32));
+        for y in 0..90usize {
+            for x in 0..160usize {
+                let p = (y * 160 + x) * 48;
+                let l = luma([12, 28, 44].map(|o| float(&points, p + o)));
+                let inside = (100..116).contains(&x) && (35..51).contains(&y);
+                let by = (92..124).contains(&x) && (27..59).contains(&y);
+                let to = if inside { continue } else if by { &mut near } else { &mut away };
+                to.0 += f64::from(l);
+                to.1 += 1;
+            }
+        }
+        let mean = |(sum, n): (f64, u32)| sum / f64::from(n.max(1));
         Ok(Some(format!(
-            "the title's own light (median of its diffuse resolve) {title:.4} from {places} places; the screen's slow mean {shown:.4}; ratio {:.3}",
-            title / shown.max(1e-6)
+            "the title's own light (median of its diffuse resolve) {title:.4} from {places} places; the screen's slow mean {shown:.4}; ratio {:.3}; \
+             the cells scaled by {scale:.3}; fill light at the points {:.5} away from the bright region's place, {:.5} next to it",
+            title / shown.max(1e-6),
+            mean(away),
+            mean(near)
         )))
     }
 
