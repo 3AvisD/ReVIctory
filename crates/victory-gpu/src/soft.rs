@@ -783,6 +783,7 @@ mod tests {
 
     #[test]
     fn bits_and_stamps_follow_the_table() {
+        let _one = crate::watch::one_test_at_a_time();
         // Far from any real memory (and from the GPU-only test's, at 0x7e00...).
         let base = 0x7c00_0000_0000usize;
         assert!(!any(base, base + 4 * PAGE));
@@ -850,6 +851,7 @@ mod tests {
     /// mapping: the ground and the body missing, play-20261127-232330).
     #[test]
     fn a_copy_around_a_hole_reads_the_table_pages_beside_it() {
+        let _one = crate::watch::one_test_at_a_time();
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -894,6 +896,7 @@ mod tests {
     /// table's stamps.
     #[test]
     fn copies_of_title_memory_go_through_the_table() {
+        let _one = crate::watch::one_test_at_a_time();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -974,6 +977,7 @@ mod tests {
     /// play-20261127-214907).
     #[test]
     fn writes_through_the_pool_are_changes_of_the_table_pages_that_show_its_pages() {
+        let _one = crate::watch::one_test_at_a_time();
         let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
@@ -1157,6 +1161,7 @@ mod tests {
     /// out only its own page.)
     #[test]
     fn no_write_through_the_pool_is_lost_between_askers() {
+        let _one = crate::watch::one_test_at_a_time();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
@@ -1300,6 +1305,7 @@ mod tests {
     /// guarded, and the write through it never told.)
     #[test]
     fn a_view_mapped_after_the_table_page_was_looked_at_is_guarded_too() {
+        let _one = crate::watch::one_test_at_a_time();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
@@ -1414,6 +1420,7 @@ mod tests {
     /// open never reached the heap's copies, nor the texture pass.
     #[test]
     fn writes_through_a_view_another_asking_guarded_again_are_still_taken() {
+        let _one = crate::watch::one_test_at_a_time();
         let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
@@ -1512,6 +1519,7 @@ mod tests {
     /// the next frame's look ([`each_frame`]).
     #[test]
     fn every_change_of_a_table_page_reaches_the_copies_and_the_texture_pass() {
+        let _one = crate::watch::one_test_at_a_time();
         let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{

@@ -12299,6 +12299,7 @@ mod refresh_tests {
     /// title memory holds.
     #[test]
     fn refreshed_ranges_hold_title_memory() {
+        let _one = crate::watch::one_test_at_a_time();
         // SAFETY (all blocks): title memory and copies of the test's own,
         // written by this thread and, in `Batch::flush`, by the threads that
         // refresh, which are done when it returns.
@@ -12420,6 +12421,7 @@ mod refresh_tests {
     /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
     #[test]
     fn landings_title_writes_and_light_refreshes_at_once() {
+        let _one = crate::watch::one_test_at_a_time();
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         assert!(crate::safecopy::on());
         const LEN: usize = 24 * PAGE;
@@ -12619,6 +12621,7 @@ mod refresh_tests {
     #[test]
     #[ignore]
     fn bytes_under_overlapping_ranges() {
+        let _one = crate::watch::one_test_at_a_time();
         const BIG: usize = 174 << 20;
         let big = title(BIG, true);
         // SAFETY (both): the test's own memory.
@@ -12647,6 +12650,7 @@ mod refresh_tests {
     /// is so no more once something wrote it.
     #[test]
     fn unchanged_ranges_are_known() {
+        let _one = crate::watch::one_test_at_a_time();
         for view in [false, true] {
             let region = title(8 * PAGE, view);
             // (A page read for the first time counts as written.)
@@ -12694,6 +12698,7 @@ mod refresh_tests {
     /// it is noted at landing (`crate::shadow::in_place_written`).
     #[test]
     fn shader_writes_in_place_reach_the_other_copies_once_noted() {
+        let _one = crate::watch::one_test_at_a_time();
         let region = title(4 * PAGE, false);
         // SAFETY: the test's own memory.
         unsafe { std::ptr::write_bytes(region as *mut u8, 1, 4 * PAGE) };
@@ -12738,6 +12743,7 @@ mod refresh_tests {
     /// never taken goes up whole.
     #[test]
     fn only_what_differs_goes_up() {
+        let _one = crate::watch::one_test_at_a_time();
         let region = title(4 * PAGE, true);
         let data = memory(4 * PAGE);
         let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
@@ -12782,6 +12788,7 @@ mod refresh_tests {
     #[test]
     #[ignore]
     fn frame_of_refreshes() {
+        let _one = crate::watch::one_test_at_a_time();
         let mut random = Random(0x9876_5432_1234_5671);
         const EACH: usize = 224 << 10;
         const BIG: usize = 174 << 20;
@@ -12895,6 +12902,7 @@ mod refresh_tests {
     /// (`VICTORY_RELAY=2` for the default of a run: flights counted).
     #[test]
     fn title_writes_reach_a_range_shaders_may_write_but_never_do() {
+        let _one = crate::watch::one_test_at_a_time();
         // A buffer of 0x6b30 bytes 0x300 into a block, as the controls'.
         const AT: usize = 0x300;
         const LEN: usize = 0x6b30;

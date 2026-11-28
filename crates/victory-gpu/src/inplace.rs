@@ -1571,6 +1571,7 @@ pub(crate) mod tests {
     /// views from elsewhere it is scattered; over a gap it has holes.
     #[test]
     fn the_views_say_how_much_of_a_range_is_there() {
+        let _one = crate::watch::one_test_at_a_time();
         const K64: usize = 64 << 10;
         // Addresses nothing has: only the record is asked.
         let at = 0x7ff1_0000_0000_usize;
@@ -1641,6 +1642,7 @@ pub(crate) mod tests {
     /// What the runtime forgets when memory is mapped anew.
     #[test]
     fn remapped_memory_forgets_its_views() {
+        let _one = crate::watch::one_test_at_a_time();
         let at = 0x7_4000_0000usize;
         title_memory_view(at, 4 * K64, 77, 0);
         title_memory_view(at + 4 * K64, K64, 77, 4 * K64 as u64);
@@ -1759,6 +1761,7 @@ pub(crate) mod tests {
     /// The census names each kind of memory.
     #[test]
     fn census_tells_private_memory_from_views() {
+        let _one = crate::watch::one_test_at_a_time();
         // SAFETY: an allocation of the test's own.
         unsafe {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as u64;
