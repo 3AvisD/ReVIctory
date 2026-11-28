@@ -30,8 +30,8 @@ set VICTORY_TITLE_PRIORITIES=0
 set VICTORY_CARD_AWAKE=1
 set VICTORY_SHOW_AFTER=1
 set VICTORY_AMBIENT=0.8
-rem No frame-rate cap (33.333 for 30 fps, 16.667 for 60).
-set VICTORY_FRAME_INTERVAL_MS=0
+rem The title's own 30 fps cap (0 uncaps, 16.667 for 60).
+set VICTORY_FRAME_INTERVAL_MS=33.333
 
 rem The newer, faster ways (what -Safe leaves out).
 set VICTORY_THIN=1
