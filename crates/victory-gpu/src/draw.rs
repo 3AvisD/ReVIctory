@@ -924,6 +924,50 @@ pub(crate) fn full_known_copy() -> bool {
 /// was there already ([`full_known_copy`]), since the start.
 pub(crate) static HEAP_TEXTURES_FULL_KNOWN: AtomicU64 = AtomicU64::new(0);
 
+/// While the card has no room, a slot of a small placed texture is made all
+/// the same: `VICTORY_FULL_SMALL_KB` (256; 0: none, as before) the largest
+/// texture by the bytes it is read from, `VICTORY_FULL_SMALL_MB` (8) the
+/// most of them a frame and 32 times that in all until the card has room
+/// again ([`small_on_full`]).
+///
+/// Held back, every texture first seen while the card was full stayed null
+/// (black) for as long as it was full, whatever its size: capture-3 (run
+/// play-20261128-012153, the card at 97 % of its budget for the last 35 s,
+/// 4,760 passes that made nothing), the walls and roof of a building that
+/// came into view are black because the nine textures of their material
+/// (slots 103939 to 103947, read by index by `PS_DeferredTextured`
+/// 659fd97066bea4fc) are null, while the draws of the same program with
+/// textures made before (128x128, 6 levels: 11-22 KB each) are lit. Such
+/// textures fit in the holes of the blocks of textures (1.3 GB of them in
+/// that run) and take nothing from the budget there.
+fn full_small() -> (u64, u64) {
+    static SET: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let read = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        (read("VICTORY_FULL_SMALL_KB", 256) << 10, read("VICTORY_FULL_SMALL_MB", 8) << 20)
+    })
+}
+
+/// [`full_small`]'s largest texture in KiB, for the log.
+pub(crate) fn full_small_kb() -> u64 {
+    full_small().0 >> 10
+}
+
+/// Whether a texture read from `bytes` of title memory is made on a full card
+/// ([`full_small`]: `largest` bytes at most, `frame_most` a frame), with
+/// `frame` bytes made so already this frame and `total` since the card was
+/// last found with room.
+fn small_on_full(bytes: u64, frame: u64, total: u64, (largest, frame_most): (u64, u64)) -> bool {
+    bytes > 0 && bytes <= largest && frame + bytes <= frame_most && total + bytes <= frame_most.saturating_mul(32)
+}
+
+/// Bytes made on a full card ([`small_on_full`]): the frame, its bytes, and
+/// the bytes since the card last had room.
+static FULL_SMALL: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+
+/// Slots made on a full card for being small ([`full_small`]), since the start.
+pub(crate) static HEAP_TEXTURES_FULL_SMALL: AtomicU64 = AtomicU64::new(0);
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -2818,6 +2862,7 @@ impl State {
             // now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
+                FULL_SMALL.lock().unwrap_or_else(|e| e.into_inner()).2 = 0;
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -3165,6 +3210,32 @@ impl State {
                             HEAP_TEXTURES_FULL_KNOWN.fetch_add(1, Ordering::Relaxed);
                             true
                         });
+                // Nor one of a small texture (`full_small`).
+                let has_its_texture = has_its_texture || {
+                    let small = full_small();
+                    let bytes = (small.0 > 0)
+                        .then(|| heap.handle(index).and_then(crate::descriptor::view))
+                        .flatten()
+                        .and_then(|view| match view {
+                            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                                crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc))
+                            }
+                            _ => None,
+                        });
+                    bytes.is_some_and(|bytes| {
+                        let mut spent = FULL_SMALL.lock().unwrap_or_else(|e| e.into_inner());
+                        if spent.0 != frame {
+                            (spent.0, spent.1) = (frame, 0);
+                        }
+                        let yes = small_on_full(bytes, spent.1, spent.2, small);
+                        if yes {
+                            spent.1 += bytes;
+                            spent.2 += bytes;
+                            HEAP_TEXTURES_FULL_SMALL.fetch_add(1, Ordering::Relaxed);
+                        }
+                        yes
+                    })
+                };
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
@@ -6367,6 +6438,27 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod full_small_tests {
+    use super::small_on_full;
+
+    /// On a full card: a texture up to the largest size is made, within
+    /// the frame's bytes and 32 frames' worth in all; nothing with 0 KiB.
+    #[test]
+    fn small_textures_are_made_on_a_full_card_within_their_bytes() {
+        let set = (256 << 10, 8 << 20);
+        // The nine textures of capture-3's wall, 128x128 with 6 levels: ~22 KB.
+        assert!(small_on_full(22 << 10, 0, 0, set));
+        assert!(small_on_full(256 << 10, 0, 0, set));
+        assert!(!small_on_full((256 << 10) + 1, 0, 0, set), "larger than the largest");
+        assert!(!small_on_full(0, 0, 0, set), "no size known");
+        assert!(small_on_full(200 << 10, (8 << 20) - (200 << 10), 0, set));
+        assert!(!small_on_full(200 << 10, (8 << 20) - (100 << 10), 0, set), "past the frame's bytes");
+        assert!(!small_on_full(200 << 10, 0, (256 << 20) - (100 << 10), set), "past the bytes in all");
+        assert!(!small_on_full(22 << 10, 0, 0, (0, 8 << 20)), "VICTORY_FULL_SMALL_KB=0");
     }
 }
 
