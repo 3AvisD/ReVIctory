@@ -837,15 +837,6 @@ pub(crate) mod counts {
         add(&SEEN, us);
     }
 
-    /// Entries written while copies asked before them were still to be done
-    /// (`xmem`'s `VICTORY_ALIAS_PRECISE`: they did not wait for those), and
-    /// the others.
-    static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-    pub(crate) fn early(early: bool) {
-        EARLY[usize::from(!early)].fetch_add(1, Relaxed);
-    }
-
     /// How many, their mean and the longest in ms, since the last taking.
     fn take(timed: &Timed) -> (u64, f64, f64) {
         let n = timed[0].swap(0, Relaxed);
@@ -859,10 +850,8 @@ pub(crate) mod counts {
         let (w, w_mean, w_max) = take(&WRITTEN);
         let (h, h_mean, h_max) = take(&HELD);
         let (s, s_mean, s_max) = take(&SEEN);
-        let early = EARLY[0].swap(0, Relaxed);
         format!(
             "{w} status entries written {w_mean:.1} ms after their enqueue on average (longest {w_max:.0}); \
-             {early} of them before copies asked earlier were done, not theirs (VICTORY_ALIAS_PRECISE); \
              {h} of them held for page-mapping copies {h_mean:.1} ms on average (longest {h_max:.0}); \
              the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0})"
         )
@@ -1111,8 +1100,8 @@ impl Lane {
             }
             // The page-mapping copies asked before it, still to be done
             // beside the title: written when they are (`aliases_done_now`).
-            if !super::xmem::status_ready(status.aliases, status.need.as_deref()) {
-                super::xmem::status_held(status.aliases, status.need.as_deref());
+            if status.aliases > super::xmem::aliases_done() {
+                super::xmem::status_waits_for(status.aliases);
                 if let Some((_, status)) = self.statuses.front_mut()
                     && status.held_us == 0
                 {
@@ -1127,7 +1116,6 @@ impl Lane {
                 return;
             };
             let now_us = counts::now_us();
-            counts::early(status.aliases > super::xmem::aliases_done());
             counts::written(now_us.saturating_sub(status.enqueued_us), (status.held_us != 0).then(|| now_us.saturating_sub(status.held_us)));
             status.written_us().store(now_us, Ordering::Relaxed);
             let later = self.failures.split_off(&seq);
@@ -1431,9 +1419,6 @@ struct Status {
     /// it is written only once they are done (the title then uses what the
     /// batch streamed into those pages).
     aliases: u64,
-    /// The copies it waits for (`xmem::status_needs`); `None`: every copy up
-    /// to `aliases`.
-    need: Option<Vec<u64>>,
     /// When it was enqueued, and when it was first held back for those
     /// copies (0: never), [`counts::now_us`].
     enqueued_us: u64,
@@ -1485,9 +1470,8 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     add_ref_instance(array);
     let enqueued = stream_log::now();
     let aliases = super::xmem::aliases_asked();
-    let need = super::xmem::status_needs();
     let enqueued_us = counts::now_us();
-    queue(this, Command::Status(Status { array, index, enqueued, aliases, need, enqueued_us, held_us: 0 }));
+    queue(this, Command::Status(Status { array, index, enqueued, aliases, enqueued_us, held_us: 0 }));
 }
 
 /// Page-mapping copies done beside the title (`xmem::map_aliases_later`):
@@ -2531,7 +2515,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0, aliases: 0, need: None, enqueued_us: counts::now_us(), held_us: 0 })
+            Command::Status(Status { array, index, enqueued: 0, aliases: 0, enqueued_us: counts::now_us(), held_us: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
