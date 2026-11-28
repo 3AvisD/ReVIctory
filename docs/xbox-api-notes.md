@@ -301,7 +301,8 @@ the header's arithmetic.
 ## DirectStorage: ordering and visibility contract
 
 Distilled from `dstorage_xs.h` and the DirectStorage overview and white
-paper. Written for the page-mapping redesign (`VICTORY_SOFT_PAGES`).
+paper. Written for a page-mapping redesign (a software page table, tried on
+2026-11-27 and taken out again: the streaming of c84dac9f is back).
 
 1. **Start order is not guaranteed.** Requests on a queue may start, and
    finish, in any order. The runtime promises nothing about when a request
@@ -469,10 +470,10 @@ members) and 740 method slots, compared area by area with ours below.
    already decodes the same hardware modes in immediate samplers. 6 still
    clamps, as there.
 4. **DirectStorage queue options.** The field the title sets to 1 after the
-   queue name is the queue options, and bit 0 disables auto-submission. It is
-   now kept per queue: with `VICTORY_DSTORAGE_HALF=1`, a queue that disabled
-   auto-submission waits for its submit, as on the console. The default (no
-   half submits) is unchanged.
+   queue name is the queue options, and bit 0 disables auto-submission. Kept
+   per queue for a while (with `VICTORY_DSTORAGE_HALF=1`, such a queue waited
+   for its submit); taken out again with the rest of the 2026-11-27 streaming
+   changes, so the queue options are not read now.
 5. **GameInput device table one slot short.** The header's device interface
    ends at 0xa8 (exclusive raw access given back). Ours ended at 0xa0, so a
    call there would have jumped past the table. Now it logs and answers

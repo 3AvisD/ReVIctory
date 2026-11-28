@@ -209,7 +209,9 @@ pub(crate) fn lane() -> usize {
 /// What a translating thread spends its time on besides translating, for the
 /// line ([`timed`]): making a texture's host copy, making a buffer's (or a
 /// window's), taking staging for an upload, waiting for new memory to be
-/// mapped (inside the others), waiting for the buffer maps' locks.
+/// mapped (inside the others), waiting for the buffer maps' locks; and the
+/// locks it waited for ([`locked`]): a shard of a heap's queue of textures
+/// picked by index, a slot's (`Made`), the map of placed textures.
 #[derive(Clone, Copy)]
 pub(crate) enum Cost {
     Texture,
@@ -217,11 +219,28 @@ pub(crate) enum Cost {
     Staging,
     Mapped,
     Lock,
+    TextureQueue,
+    Slot,
+    Placed,
 }
 
 /// Per [`Cost`]: since the last line, times and microseconds, and the
 /// longest.
-static COSTS: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+static COSTS: [[AtomicU64; 3]; 8] = [const { [const { AtomicU64::new(0) }; 3] }; 8];
+
+/// `m` locked, the wait timed as `cost` on a translating thread when it is
+/// taken by another ([`timed`]; nothing is timed when it is free).
+#[inline]
+pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T> {
+    match m.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _wait = timed(cost);
+            held(m)
+        }
+    }
+}
 
 /// Times the scope it lives in, on a translating thread only.
 pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
@@ -258,7 +277,16 @@ pub(crate) fn translate_here(on: bool) {
 
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
-    const NAMES: [&str; 5] = ["textures made", "buffers made", "staging", "mapped waits (inside those)", "buffer-map lock waits"];
+    const NAMES: [&str; 8] = [
+        "textures made",
+        "buffers made",
+        "staging",
+        "mapped waits (inside those)",
+        "buffer-map lock waits",
+        "texture queue lock waits",
+        "slot lock waits",
+        "placed textures lock waits",
+    ];
     let mut out = String::new();
     for (name, c) in NAMES.iter().zip(&COSTS) {
         let (n, us, most) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed));
