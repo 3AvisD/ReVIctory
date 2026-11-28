@@ -180,31 +180,37 @@ Logs go to `victory-logs\` next to the game.
 
 ## The in-game overlay
 
-- **`F3`**: a stats HUD with frame rate and frame time, GPU busy, the submit thread's
-  time, graphics memory (turns amber above 88%) and late command lists.
-- **`F1`**: the menu. While it is open the game gets no input and the cursor shows;
-  `F1` or `Esc` closes it.
-  - **Stats**: the run's numbers in detail, including the upscaler.
-  - **Game settings**: the game's own quality levels, applied through the game's settings
-    code. In the game the game's own update only runs while loading, so use **Force
-    apply** if a change stays "waiting". The **Upscaling and frame generation** card
-    turns frame generation on and off live and picks an FSR profile for the next start.
-  - **Switches** that change while playing (each change is logged as
-    `menu: NAME = VALUE`), the lighting stand-in's controls (`F6`/`F7` lower or raise
-    it), and the frame-rate cap.
-  - The startup card's on/off switch.
-  - **Cheats** (single player; off until turned on under Switches → Overlay → "Cheats tab",
-    or `VICTORY_CHEATS=1`): heal, clear wanted level, wanted level up or down, repair the
-    vehicle, next weather, time of day, the game's own eight cheat vehicles (numbered, as
-    their names are not in the game's code), add cash (about $100,000 through the game's
-    own reward transaction, so the HUD and the save agree) and god mode (health refilled
-    while on; a hit that kills at once still kills). Each runs the game's own function on
-    the game's thread and reports what it read back; a cheat whose game code differs from
-    the expected is shown as not offered. Armour and infinite ammo are not offered.
+**`F3`** shows the HUD: frame rate, frame time (with the p90 and the longest), GPU busy,
+the submit thread's time, graphics memory (amber 3 points above the target, so above 88%
+by default), late command lists and, while there are any, pipelines being compiled.
 
-Menu choices are saved in `%LOCALAPPDATA%\victory\overlay.txt`. An FSR profile picked
-in the menu applies to **every** later run; delete the `fsr_` lines in that file to go
-back to the game's own upscaler.
+**`F1`** opens the menu; `F1` or `Esc` closes it. While it is open the game gets no input
+and the cursor shows. `Q` and `E` change tabs. The panel at the right describes the
+setting in focus.
+
+| Tab | What is in it |
+|---|---|
+| **Performance** | Frame rate and its history, the frame's steps, command translators, CPU, video memory and RAM, the texture queue, pipelines and caches |
+| **Game Settings** | Upscaling and frame generation, then the game's own quality levels |
+| **Lighting** | The indirect light stand-in, crease shading and indoor reflections. `F6`/`F7` lower or raise the light, `F8` turns crease shading on or off, `F9` goes back to the run's start |
+| **Runtime** | Frame pacing (with 30, 40, 60 fps and uncapped buttons), texture, pipeline and overlay switches, and the run's `VICTORY_…` variables |
+| **Tools** | Write the counters or the video memory breakdown to the log, save the pipeline library and, in a diag build started with `VICTORY_RECORD`, capture a frame |
+| **Cheats** | Only once turned on, see below |
+
+**Game Settings.** Change one or more quality levels, then press **Apply**; **Revert**
+drops changes not applied yet and **Restore all** goes back to the run's start. The game
+takes them when its own settings update runs, which in play it may not do for a long
+time: **Force apply** shows while a change waits.
+
+**Cheats** (story mode). Turn the tab on under Runtime → Overlay & Interface → "Cheats
+tab", or with `VICTORY_CHEATS=1`: heal, god mode, about $100,000, the wanted level,
+vehicle repair, weather, time of day and eight of the game's dormant cheat vehicles
+(numbered: their names are not in its code). Each calls the game's own function, whose
+code is compared first; one that differs is shown as unavailable. God mode refills
+health, so a hit that kills at once still kills. Armour and infinite ammo are not
+offered. *No cheat has been confirmed to work in a logged run yet (2026-11-28).*
+
+Menu choices are saved in `%LOCALAPPDATA%\victory\overlay.txt`.
 
 ## AMD FSR upscaling and frame generation
 
@@ -240,8 +246,9 @@ can also make a frame between each two of the game's (frame generation).
 `-Fsr4K <profile> -FsrVersion 4` uses FSR 4.1.2 where AMD's SDK offers it for the card,
 FSR 3.1 otherwise. The log names the version it picked ("selected PC upscaler").
 
-**From the menu:** `F1` → Game settings → **Upscaling and frame generation** turns frame
-generation on and off live and picks an FSR profile for the next start. A profile
+**From the menu:** `F1` → Game Settings → **Upscaling & Frame Generation**. Frame generation
+turns on and off live in a run that started with it, and otherwise from the next start.
+The FSR profile and version there are for the next start. A profile
 picked there applies to **every** later run, also without `-Fsr3`; delete the `fsr_`
 lines in `%LOCALAPPDATA%\victory\overlay.txt` to go back to the game's own upscaler.
 
