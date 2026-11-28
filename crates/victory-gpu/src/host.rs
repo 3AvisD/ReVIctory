@@ -10057,15 +10057,6 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    // Pages the runtime shows through its table (`crate::soft`): read there.
-    if let Some(done) = crate::soft::through(src as usize, dst, len, false, |at, to, n| read_plain(at as *const u8, to, n)) {
-        return done;
-    }
-    read_plain(src, dst, len)
-}
-
-/// [`read`] of memory the runtime's table does not show.
-fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -10131,42 +10122,25 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
-    let all = |start: usize, len: usize| {
-        if write(start, len) {
-            return;
+    if len == 0 || write(dst as usize, len) {
+        return;
+    }
+    for_pieces(dst as usize, len, 64 << 10, |at, n| {
+        if !write(at, n) {
+            for_pieces(at, n, 4 << 10, |at, n| {
+                if write(at, n) {
+                    return;
+                }
+                // The kernel's write (`VICTORY_SAFE_COPY=0`) fails where a
+                // refresh guarded the block again since the caller opened
+                // it; and any where the runtime was changing a mapping.
+                crate::watch::writing(at, n);
+                if !write(at, n) && !crate::watch::again_after_change(since, || write(at, n)) {
+                    crate::watch::lost("a host copy's bytes", at, n);
+                }
+            });
         }
-        for_pieces(start, len, 64 << 10, |at, n| {
-            if !write(at, n) {
-                for_pieces(at, n, 4 << 10, |at, n| {
-                    if write(at, n) {
-                        return;
-                    }
-                    // The kernel's write (`VICTORY_SAFE_COPY=0`) fails where a
-                    // refresh guarded the block again since the caller opened
-                    // it; and any where the runtime was changing a mapping.
-                    crate::watch::writing(at, n);
-                    if !write(at, n) && !crate::watch::again_after_change(since, || write(at, n)) {
-                        crate::watch::lost("a host copy's bytes", at, n);
-                    }
-                });
-            }
-        });
-    };
-    if len == 0 {
-        return;
-    }
-    // Pages the runtime shows through its table (`crate::soft`): written
-    // there (a page it does not show any more is left alone, as one that
-    // is not mapped); the others as before.
-    if crate::soft::through(dst as usize, src.cast_mut(), len, true, |at, _, n| {
-        all(at, n);
-        true
-    })
-    .is_some()
-    {
-        return;
-    }
-    all(dst as usize, len);
+    });
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
