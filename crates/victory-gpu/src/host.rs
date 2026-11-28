@@ -6479,8 +6479,6 @@ impl Host {
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
-        crate::watchdraw::submitted(runs);
-        #[cfg(feature = "diagnostics")]
         if crate::flash::on() {
             crate::flash::submitted(runs);
         }
@@ -6497,6 +6495,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        // The watched reads against title memory: after the snapshots, which
+        // tell the bytes the card wrote in ranges shaders may write.
+        #[cfg(feature = "diagnostics")]
+        crate::watchdraw::submitted(runs);
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: copies in the card's memory");
@@ -12874,6 +12876,87 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    /// A buffer the title's CPU writes every frame and the card only reads,
+    /// through an unordered access view (the face network's controls in
+    /// capture-1, dispatch 34:5): every submission declares its range as
+    /// written by shaders, so a flight that declared it is nearly always in
+    /// the air when the next submission is prepared, and the refresh leaves
+    /// the range alone (`Shadow::update`). The title's bytes must come in
+    /// all the same (`Shadow::merge_under_writes`): after each preparing the
+    /// copy the card reads holds what title memory holds. For both kinds of
+    /// memory (write-watched, and a view the guards watch, as the controls'
+    /// placeholder region is) and both kinds of copy, with one flight left
+    /// in the air or two. Whichever `crate::shadow::relay` this process has
+    /// (`VICTORY_RELAY=2` for the default of a run: flights counted).
+    #[test]
+    fn title_writes_reach_a_range_shaders_may_write_but_never_do() {
+        // A buffer of 0x6b30 bytes 0x300 into a block, as the controls'.
+        const AT: usize = 0x300;
+        const LEN: usize = 0x6b30;
+        for (view, card, flying) in [(false, false, 1), (true, false, 1), (false, false, 2), (true, false, 2), (false, true, 1), (true, true, 2)] {
+            let region = title(2 * PAGE, view);
+            let at = region + AT;
+            let data = memory(2 * PAGE);
+            let copy = Shadow::unbacked(at as u64, data, LEN as u64, card);
+            let mut air: std::collections::VecDeque<()> = std::collections::VecDeque::new();
+            let land = |copy: &Arc<Shadow>| {
+                if !card {
+                    copy.copy_back(at, LEN);
+                }
+                copy.copy_back_done(&[(at, at + LEN)]);
+            };
+            for round in 0..24u32 {
+                // The title writes this frame's controls: some halves, a
+                // different set each round, and once in a while all of them.
+                // SAFETY (all blocks): the test's own memory.
+                unsafe {
+                    if round % 7 == 3 {
+                        std::ptr::write_bytes(at as *mut u8, round as u8, LEN);
+                    } else {
+                        for k in 0..64usize {
+                            let off = (k * 431 + round as usize * 97) % (LEN / 2) * 2;
+                            ((at + off) as *mut u16).write_volatile(0x3c00 ^ (round as u16) << 3 ^ k as u16);
+                        }
+                    }
+                }
+                // The submission's preparing: the title's bytes under the
+                // flights first, settled where that cannot be done.
+                // (Its number, which the relay counts declared ranges by.)
+                crate::shadow::preparing(0x7e57_0000_0000 + u64::from(round));
+                crate::watch::ask_once(&[(at, at + LEN)]);
+                if copy.writes_pending() {
+                    let mut runs = usize::MAX;
+                    if copy.merge_under_writes(at, LEN, &mut runs) {
+                        while air.pop_front().is_some() {
+                            land(&copy);
+                        }
+                    }
+                }
+                crate::watch::ask_once_end();
+                submission(&[(copy.clone(), at, LEN)], 1);
+                if card {
+                    copy.take_dirty();
+                }
+                // Its dispatch reads the controls through an unordered view.
+                copy.writing(at, LEN);
+                crate::shadow::take_snapshots();
+                air.push_back(());
+                // SAFETY: the copy's memory and title memory, `LEN` bytes.
+                let (held, there) = unsafe { (std::slice::from_raw_parts(data, LEN), std::slice::from_raw_parts(at as *const u8, LEN)) };
+                let first = held.iter().zip(there).position(|(a, b)| a != b);
+                assert_eq!(first, None, "view {view}, card {card}, {flying} in the air, round {round}: the copy the card reads is not title memory");
+                // The card ran the oldest flights; they wrote nothing.
+                while air.len() > flying {
+                    air.pop_front();
+                    land(&copy);
+                }
+            }
+            while air.pop_front().is_some() {
+                land(&copy);
+            }
+        }
     }
 }
 

@@ -1926,8 +1926,11 @@ impl State {
     /// compared with title memory once the submission's refreshes are done:
     /// the views its tables hold (buffer ranges, constant buffers, the
     /// memory of placed textures), its root views, and the vertex and index
-    /// buffers of a draw. Views a shader picks from the heap by index are
-    /// not known here.
+    /// buffers of a draw, and the views it picks from a table by a root
+    /// constant. Unordered views count as any other: their ranges are
+    /// compared beside what the card wrote (`crate::watchdraw`'s
+    /// `look_written`). Views a shader picks from the heap by an index it
+    /// computes are not known here.
     /// With `watched` false, for the stale check alone
     /// (`VICTORY_STALE_DRAW`, `crate::watchdraw::stale_bound`): the buffer
     /// ranges only, not the texture slots and memory.
@@ -2012,6 +2015,32 @@ impl State {
                                 reads.push(read);
                             }
                         }
+                    }
+                }
+                // Views the shader picks from the table by a root constant
+                // (`State::tables`' `selected`) that its entries do not name:
+                // their buffer ranges too, taken at the descriptor's dword.
+                for index in &group.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    if group.entry(k).is_some() {
+                        continue;
+                    }
+                    let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                        continue;
+                    };
+                    let what = What::of_view(&view);
+                    let what = if watched { what.at((number as u8, group.slot, k * 8), program) } else { what };
+                    if !matches!(view, View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_))
+                        && let Some(read) = crate::descriptor::host::buffer_copy_with(&view, |shadow, address, len| {
+                            if shadow.in_place() {
+                                Read::InPlace(address as usize, len as usize, what)
+                            } else {
+                                Read::Copy(shadow.clone(), address as usize, len as usize, what)
+                            }
+                        })
+                    {
+                        reads.push(read);
                     }
                 }
             }
