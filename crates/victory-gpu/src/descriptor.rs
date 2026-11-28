@@ -1410,15 +1410,8 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64
 
 /// Whether a texture whose view the title writes into a slot again, in a
 /// later frame, while the texture still has no host copy is given its host
-/// copy then (`VICTORY_WAITING_AGAIN=1`; off by default: only once more than
+/// copy then (`VICTORY_WAITING_AGAIN`, on; `0`: only once more than
 /// [`wait_for`]'s many slots wait, as before).
-///
-/// Off by default since capture-1 (the lamp flicker in two frames): the two
-/// slots it was made for hold raw buffer views in 28-slot pass tables, not
-/// texture views (the flap watch counted the title's null view as a
-/// texture's), so it never touched the lamp; and since it was on the lamp
-/// lens showed smeared streaks (play-20261127-211902): the textures it made
-/// early may never have been filled.
 ///
 /// The title writes its draws' tables into slots it uses again two frames
 /// later; a texture its shaders pick from the heap by index is never made by
@@ -1434,8 +1427,7 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64
 /// were.
 #[cfg(windows)]
 fn waiting_again() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_WAITING_AGAIN"))
+    crate::toggled!("VICTORY_WAITING_AGAIN")
 }
 
 /// Slot `handle` was written with a view of a texture whose waiting slots
