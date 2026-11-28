@@ -2876,6 +2876,7 @@ mod merge_tests {
     /// changes a mapping; a page that stays away loses it, and nothing else.
     #[test]
     fn a_put_waits_for_a_change_of_mapping() {
+        let _one = crate::watch::one_test_at_a_time();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -5584,6 +5585,7 @@ mod land_tests {
     /// behind the fetch, or have not gone up, left out.
     #[test]
     fn pieces_land_as_the_merge_one_by_one_lands_them() {
+        let _one = crate::watch::one_test_at_a_time();
         assert!(crate::safecopy::on());
         const LEN: usize = 3 * PIECE;
         let mut seed = 0x1234_5678_9abcu64;
@@ -5650,6 +5652,7 @@ mod land_tests {
     /// ones there, which must not be taken for shaders' writes.
     #[test]
     fn landings_and_title_bytes_going_in_keep_each_others_bytes() {
+        let _one = crate::watch::one_test_at_a_time();
         assert!(crate::safecopy::on());
         const BLOCKS: usize = 16;
         const LEN: usize = BLOCKS * PIECE;
