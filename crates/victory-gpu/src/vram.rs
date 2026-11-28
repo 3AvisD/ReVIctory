@@ -347,6 +347,12 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn watch(adapter: &IDXGIAdapter3) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // (What other programs hold of the card, which the budget leaves
+        // out: `crate::others`.)
+        // SAFETY: a plain query of a live adapter's description.
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            crate::others::start((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart), desc.DedicatedVideoMemory as u64);
+        }
         // SAFETY: a plain unnamed auto-reset event, kept for the process's
         // life, and handed to a live adapter.
         unsafe {
@@ -414,6 +420,30 @@ pub(crate) fn keep_first(device: &ID3D12Device, object: &ID3D12Resource) {
     KEPT_FIRST[usize::from(set.is_err())].fetch_add(1, Relaxed);
 }
 
+/// What the policy's line says of "the rest" (`rest` bytes of the `used`
+/// the system counts, past the classes the line names): how much of it the
+/// ledger notes as other objects of ours (`noted`: every byte of the card's
+/// memory it notes, the classes' among them) and how much nobody notes.
+///
+/// At the end of play-20261128-105108-fast-softpages the rest was 2,816 MB:
+/// the ledger noted 8,318 MB of the 10,205 in use, so 1,887 MB was nobody's
+/// (the driver, pipelines, the host lists' command memory, descriptor heaps
+/// before they were noted) and about 930 MB were buffers of ours the
+/// classes leave out (indirect batches 289 MB, alias copies 257 MB, the up
+/// queue's bounce buffer 256 MB, per-list budget words 109 MB). The one
+/// "rest" figure could not tell those apart.
+fn rest_split(rest: u64, used: u64, noted: Option<u64>) -> String {
+    let Some(noted) = noted else {
+        return "the ledger is off (VICTORY_VRAM_LEDGER=0): no split".to_owned();
+    };
+    let nobodys = used.saturating_sub(noted).min(rest);
+    format!(
+        "of it {} MB other objects of ours the ledger notes, by maker in its line; {} MB noted by nobody: the driver, pipelines, command memory",
+        (rest - nobodys) >> 20,
+        nobodys >> 20
+    )
+}
+
 /// Once a second (the sweep): counts the looks over the budget and over the
 /// line, and every five seconds says where the card's memory goes.
 pub(crate) fn tick(memory: Option<[u64; 4]>) {
@@ -465,8 +495,10 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     // (Saturating: counts that tests' threads move at once can wrap.)
     let known = [targets, blocks, outside, buffers, bvh, measured].into_iter().fold(0u64, u64::saturating_add);
     let percent = |part: u64| (part * 100).checked_div(budget).unwrap_or(0);
+    let rest = used.saturating_sub(known);
+    let rest_parts = rest_split(rest, used, crate::ledger::on().then(|| crate::ledger::totals()[0]));
     tracing::info!(
-        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB; in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
+        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
         mb(budget),
         mb(line),
         target_percent(),
@@ -487,7 +519,8 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         mb(buffers),
         mb(bvh),
         mb(measured),
-        mb(used.saturating_sub(known)),
+        mb(rest),
+        rest_parts,
         since[6],
         since[7],
         since[8],
@@ -502,8 +535,9 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     );
     let again = crate::descriptor::AGAIN_KINDS.each_ref().map(|a| a.load(Relaxed));
     let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
+    let pressed = crate::resource::PRESSED.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
-        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN)",
+        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN); copies made with fewer levels than their view shows for the card's pressure (512 from the policy's line, or halfway to the room's with VICTORY_LEVELS_MIDWAY=1): {} at most 1,024 texels a side, {} at 512, {} at 256, {} by VICTORY_TEXTURE_MAX",
         again[0],
         mb(again[1]),
         again[2],
@@ -522,7 +556,16 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         URGENT[0].load(Relaxed),
         mb(URGENT[1].load(Relaxed)),
         crate::descriptor::host::UNKEPT_FULL.load(Relaxed),
+        pressed[0],
+        pressed[1],
+        pressed[2],
+        pressed[3],
     );
+    // (`VICTORY_VRAM_OTHERS`: what other programs hold of the card, the
+    // budget's other side.)
+    if let Some(sample) = crate::others::last() {
+        tracing::info!("{}", crate::others::line(&sample, budget, used));
+    }
     // (`VICTORY_VRAM_LEDGER`: what keeps the textures of sparse blocks in
     // them, and every object by what made it, `crate::ledger`.)
     if crate::ledger::on() {
@@ -706,6 +749,19 @@ mod tests {
         // Under 80 %, or few holes: nothing.
         assert_eq!(repack_order(&copies, &live, BLOCK, budget, budget / 100 * 79, 1_288 * MB, 64 * MB).0, Vec::<usize>::new());
         assert_eq!(repack_order(&copies, &live, BLOCK, budget, used, 3 * BLOCK, 64 * MB).0, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn the_rest_is_split_into_ours_and_nobodys() {
+        // The end of play-20261128-105108-fast-softpages: 10,205 MB in use,
+        // 2,816 MB of it the rest, 8,318 MB noted by the ledger.
+        let line = rest_split(2_816 * MB, 10_205 * MB, Some(8_318 * MB));
+        assert!(line.starts_with("of it 929 MB other objects of ours"), "{line}");
+        assert!(line.contains("1887 MB noted by nobody"), "{line}");
+        // Counts taken a moment apart: nobody's never more than the rest.
+        let line = rest_split(100 * MB, 10_205 * MB, Some(8_318 * MB));
+        assert!(line.starts_with("of it 0 MB"), "{line}");
+        assert!(rest_split(MB, MB, None).contains("no split"));
     }
 
     #[test]

@@ -11566,6 +11566,9 @@ impl Host {
                 last[2] >> 20
             );
             self.log_video_memory("right after that change");
+            // What other programs hold of the card now, said by the
+            // sampler's thread once it has looked (`crate::others`).
+            crate::others::nudge();
         }
         groups
     }

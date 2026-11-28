@@ -1333,7 +1333,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| pressure_side(video_memory_percent(), crate::vram::on().then(crate::vram::target_percent), room_percent()));
+    let max = set.unwrap_or_else(|| pressure_side_now(video_memory_percent()));
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
@@ -1342,6 +1342,66 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         skip += 1;
     }
     skip
+}
+
+/// [`pressure_side`] at `percent` of the budget in use with the lines as
+/// they are set: the policy's (`crate::vram::target_percent`), moved
+/// halfway to the room's with `VICTORY_LEVELS_MIDWAY=1` ([`midway`]).
+#[cfg(windows)]
+fn pressure_side_now(percent: u64) -> u64 {
+    static MIDWAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *MIDWAY.get_or_init(|| crate::switch::on("VICTORY_LEVELS_MIDWAY"));
+    let stop = room_percent();
+    let line = crate::vram::on().then(crate::vram::target_percent);
+    pressure_side(percent, line.map(|line| midway(line, stop, on)), stop)
+}
+
+/// Where the 512-texel step of [`pressure_side`] begins: at the policy's
+/// `line`, or with `on` halfway from it to `stop`, the line new textures
+/// stop at (`VICTORY_LEVELS_MIDWAY=1`; off by default).
+///
+/// The sweep holds what is in use at its line, not under it: after the
+/// budget fell to 11,810 MB in play-20261128-105108-fast-softpages every one
+/// of the policy's looks for the remaining three and a half minutes was over
+/// the line, at 85 to 88 % of the budget, so with the step at the line every
+/// copy made in that time got at most 512 texels a side, a quarter of the
+/// texels of one at 1,024, and kept them until it was let go (only a new
+/// view of the title's, `want_level`, makes it again). Halfway (87 % at 85
+/// and 90) the step falls where the room new textures take is short. It
+/// spends up to four times the memory on a copy made between the two lines,
+/// which the sweep takes back from idle copies; off until a session shows
+/// that the card then stays under the line where new textures stop.
+#[cfg(any(windows, test))]
+fn midway(line: u64, stop: u64, on: bool) -> u64 {
+    if on && stop > line { line + (stop - line) / 2 } else { line }
+}
+
+/// Since the start: host copies made with fewer levels than their view
+/// shows because of the card's pressure ([`over_cap`]), by the largest side
+/// they got: 1,024, 512, 256 (or another, set by `VICTORY_TEXTURE_MAX`).
+#[cfg(windows)]
+pub(crate) static PRESSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts a copy of `desc` made from level `base` for views from `first`
+/// in [`PRESSED`], if the card's pressure took levels from it.
+#[cfg(windows)]
+fn note_pressed(desc: &ResourceDesc, first: u32, base: u32) {
+    if base <= first || over_cap(desc) <= first {
+        return;
+    }
+    // (`VICTORY_TEXTURE_MAX` set: the fourth count.)
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let slot = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_MAX").is_some()) {
+        3
+    } else {
+        match pressure_side_now(video_memory_percent()) {
+            1024 => 0,
+            512 => 1,
+            256 => 2,
+            _ => 3,
+        }
+    };
+    PRESSED[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The largest side a new host copy of a streamed placed texture gets at
@@ -1779,6 +1839,7 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
                 base = 0;
                 prefill = Some(found);
             }
+            note_pressed(&r.desc, if first == u32::MAX { 0 } else { first }, base);
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -1903,22 +1964,48 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`VICTORY_ROOM_HOLES`: and the holes of sparse blocks while the
         // card is under 95 % of its budget, [`policy_free`].)
         Some([budget, used, ..]) => {
-            let kept = crate::shadow::card_room_kept() + targets_room_kept();
-            let line = budget / 100 * room_percent();
-            let free = if crate::vram::on() {
-                let (usable, sparse) = crate::pool::room_parts();
-                let free = policy_free(budget, used, kept, usable, sparse, room_holes());
-                // How often only the holes said yes (for the line).
-                if used.saturating_sub(usable) + kept >= line && used.saturating_sub(free) + kept < line {
-                    ROOM_BY_HOLES.fetch_add(1, Relaxed);
-                }
-                free
-            } else {
-                crate::pool::texture_room()
-            };
-            used.saturating_sub(free) + kept < line
+            let (line, need) = room_need(budget, used, true);
+            need < line
         }
         None => filled < WITHOUT_BUDGET,
+    }
+}
+
+/// [`room`]'s measure with the card's `budget` and the `used` the system
+/// counts: the line new textures stop at, and what counts against it (what
+/// is in use less the room blocks have for new textures, with what is kept
+/// for card copies of buffers and render targets not made yet). `count`:
+/// note the askings only the holes answered.
+#[cfg(windows)]
+fn room_need(budget: u64, used: u64, count: bool) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let kept = crate::shadow::card_room_kept() + targets_room_kept();
+    let line = budget / 100 * room_percent();
+    let free = if crate::vram::on() {
+        let (usable, sparse) = crate::pool::room_parts();
+        let free = policy_free(budget, used, kept, usable, sparse, room_holes());
+        // How often only the holes said yes (for the line).
+        if count && used.saturating_sub(usable) + kept >= line && used.saturating_sub(free) + kept < line {
+            ROOM_BY_HOLES.fetch_add(1, Relaxed);
+        }
+        free
+    } else {
+        crate::pool::texture_room()
+    };
+    (line, used.saturating_sub(free) + kept)
+}
+
+/// The bytes new textures may still take before [`room`] says no (0 with
+/// no budget known or past the line): what textures made small on a full
+/// card may take back for their levels (`draw::regrow_small`).
+#[cfg(windows)]
+pub(crate) fn room_left(memory: Option<[u64; 4]>) -> u64 {
+    match memory {
+        Some([budget, used, ..]) if budget > 0 => {
+            let (line, need) = room_need(budget, used, false);
+            line.saturating_sub(need)
+        }
+        _ => 0,
     }
 }
 
@@ -1991,7 +2078,50 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    if !crate::toggled!("VICTORY_TARGETS_ROOM_SETTLE") {
+        return most.saturating_sub(targets);
+    }
+    // When the targets first reached half of what is kept for them, plus
+    // one (0: they are under it).
+    static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let since = if targets >= most / 2 {
+        match SINCE.compare_exchange(0, now + 1, Relaxed, Relaxed) {
+            Ok(_) => now + 1,
+            Err(was) => was,
+        }
+    } else {
+        SINCE.store(0, Relaxed);
+        0
+    };
+    targets_kept(most, targets, since.checked_sub(1), now)
+}
+
+/// [`targets_room_kept`] with `most` kept for the targets, `targets` bytes
+/// of them made, since `settled` (ms) at half of `most` or more, at `now`
+/// (`VICTORY_TARGETS_ROOM_SETTLE`, on; `0`: what is left of `most` always,
+/// as before).
+///
+/// The room is kept for the burst of a world's first frame: in
+/// play-20261128-105108-fast-softpages the targets went from 476 to 2,169 MB
+/// in the five seconds of frame 639, then grew by at most 249 MB in any five
+/// seconds after (to 3,209 MB in four minutes). Kept whole, the 761 to 903
+/// MB left of the 3,072 counted as used for minutes: with the budget cut to
+/// 11,817 MB at that frame, 10,173 MB in use and 761 kept passed the line
+/// new textures stop at (10,635) where 10,173 alone did not, and 11,337
+/// textures were made small in the next ten seconds. Ten seconds after the
+/// targets reach half of `most` the world is up, and what is kept is the
+/// most they grew by in five seconds since, 256 MB; under half (a new
+/// world) all of it again.
+#[cfg(any(windows, test))]
+fn targets_kept(most: u64, targets: u64, settled: Option<u64>, now: u64) -> u64 {
+    const SETTLE_MS: u64 = 10_000;
+    const SETTLED: u64 = 256 << 20;
+    let left = most.saturating_sub(targets);
+    match settled {
+        Some(at) if now >= at + SETTLE_MS => left.min(SETTLED),
+        _ => left,
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3973,6 +4103,36 @@ mod tests {
         assert_eq!(pressure_side(91, None, 90), 1024);
         assert_eq!(pressure_side(92, None, 90), 512);
         assert_eq!(pressure_side(97, None, 90), 256);
+    }
+
+    #[test]
+    fn the_512_step_moves_halfway_to_the_room_line_when_asked() {
+        // Off: at the policy's line, as before.
+        assert_eq!(midway(85, 90, false), 85);
+        assert_eq!(pressure_side(86, Some(midway(85, 90, false)), 90), 512);
+        // On: from 87 %, where play-20261128-105108-fast-softpages stood at
+        // 85 to 88 % for minutes.
+        assert_eq!(midway(85, 90, true), 87);
+        assert_eq!(pressure_side(86, Some(midway(85, 90, true)), 90), 1024);
+        assert_eq!(pressure_side(87, Some(midway(85, 90, true)), 90), 512);
+        assert_eq!(pressure_side(90, Some(midway(85, 90, true)), 90), 256);
+        // A line at or above the stop is left where it is.
+        assert_eq!(midway(95, 90, true), 95);
+    }
+
+    #[test]
+    fn the_targets_room_settles_once_the_world_is_up() {
+        const MB: u64 = 1 << 20;
+        let most = 3_072 * MB;
+        // Under half of it: what is left, however long.
+        assert_eq!(targets_kept(most, 476 * MB, None, 60_000), most - 476 * MB);
+        // Past half (frame 639's 2,169 MB): all of what is left for ten
+        // seconds, then at most 256 MB.
+        assert_eq!(targets_kept(most, 2_169 * MB, Some(26_000), 30_000), most - 2_169 * MB);
+        assert_eq!(targets_kept(most, 2_311 * MB, Some(26_000), 36_000), 256 * MB);
+        // Less left than that: what is left.
+        assert_eq!(targets_kept(most, 2_905 * MB, Some(26_000), 120_000), 167 * MB);
+        assert_eq!(targets_kept(most, 3_209 * MB, Some(26_000), 240_000), 0);
     }
 
     #[test]

@@ -121,6 +121,8 @@ mod upload;
 #[cfg(windows)]
 mod vram;
 #[cfg(windows)]
+mod others;
+#[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;

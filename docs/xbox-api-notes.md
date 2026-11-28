@@ -594,11 +594,57 @@ Under pressure, in this order, and never someone else's bytes:
   Of the same description is most often another texture streamed into the
   place: roads showed other roads' surfaces in play-20261128-011753.
 
+**Why the budget falls** (play-20261128-105108-fast-softpages). The budget
+was 15,419 MB of the card's 16,191 until frame 639, the first world frame,
+when our own use went from 3,479 to 8,979 MB in five seconds; it fell to
+11,810 MB there and stayed at 11,538 to 11,849. 16,191 - 11,810 = 4,381 MB,
+and the desktop, a chat program, a browser and a local assistant held
+3,699 MB of the card later that day with the title not running (the
+system's "GPU Adapter Memory" counter). The fit is a budget of the card less
+a reserve less what other programs hold, applied once our demand makes the
+system share the card. Our memory in the PC's shared with the card does not
+enter it: that went from 7.3 to 14.1 GB and back to 11.6 GB while the budget
+stayed within 300 MB. `VICTORY_VRAM_OTHERS` (on) reads the counters on a
+thread of its own and says, every five seconds and right after a budget
+change, the card's memory in use by every program, ours, the others', and
+the four other programs that hold the most. Closing or turning off hardware
+acceleration in those programs is what gives the title the card back; the
+layer cannot take it.
+
+**What feeds the blur after the cut** (same session). 11,337 of the
+session's 11,989 small copies were made in the 32 seconds after the cut;
+10,924 got their levels by 16:52:19.
+- The room kept for render targets not made yet (3,072 MB less what the
+  targets hold) still counted 761 MB as used a minute after the world's
+  first frame, which alone closed the room line (10,173 + 761 MB against
+  10,635). `VICTORY_TARGETS_ROOM_SETTLE` (on): ten seconds after the
+  targets reach half of it, at most 256 MB is kept (the most they grew by
+  in any five seconds after that frame); all of it again if they fall under
+  half (a new world).
+- A small copy asked the sweep for nothing (10 sweeps for room in four
+  minutes). `VICTORY_SMALL_ASKS_ROOM` (on): its levels ask the next sweep to
+  let go of as much of copies nothing holds and nothing used for half a
+  second, as a texture held back does. What a slot shows now wins over what
+  nothing showed.
+- The small ones got their levels only under the policy's line, where the
+  card seldom was (85 to 88 % for minutes). `VICTORY_REGROW_BY_ROOM` (on):
+  as many as half the room left before new textures stop takes, at most 256
+  at a time, latest first; the other half stays for new textures, so they do
+  not fill the card back to where copies are made small again.
+- The 512-texel step begins at the policy's line, so every copy made while
+  the card sat just over it got at most 512 texels a side and kept that
+  until it was let go. `VICTORY_LEVELS_MIDWAY=1` (off) moves the step
+  halfway to the room's line; the residency line now counts the copies held
+  down at each step, which says whether that is worth turning on.
+
 **What to read in the log.** The policy's line every five seconds (budget,
-the line, in use and its percentage, each class, "the rest"); the residency
-line under it (copies made and left waiting by `VICTORY_WAITING_AGAIN`,
-textures made small, sweeps for room, slots given the stand-in); with the
-ledger, what each maker holds and what was measured.
+the line, in use and its percentage, each class, "the rest" with how much of
+it the ledger notes as ours and how much nobody notes); the residency line
+under it (copies made and left waiting by `VICTORY_WAITING_AGAIN`, textures
+made small, sweeps for room, slots given the stand-in, copies held down by
+pressure at each step); `VICTORY_VRAM_OTHERS`' line (other programs' use of
+the card beside the budget); with the ledger, what each maker holds
+(shader-visible descriptor heaps among them now) and what was measured.
 
 ## Second sweep: every value as the compiler sees it
 

@@ -981,6 +981,46 @@ fn small_on_full_card(view: &View, memory: Option<[u64; 4]>, spent: u64) -> Opti
     (bytes > 0 && bytes <= most).then_some(bytes)
 }
 
+#[cfg(test)]
+mod regrow_tests {
+    use super::regrow_count;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_small_ones_take_back_half_the_room_latest_first() {
+        // 300 textures of 400 KB whole: 256 at most, here 117 MB of them.
+        let made: Vec<(u64, u64)> = (0..300).map(|i| (i, 400 << 10)).collect();
+        assert_eq!(regrow_count(&made, 2_000 * MB), 256);
+        // 590 MB left (85 to 90 % of 11,817 MB): 256 of them, 100 MB.
+        assert_eq!(regrow_count(&made, 590 * MB), 256);
+        // 40 MB left: 20 MB of them, 51.
+        assert_eq!(regrow_count(&made, 40 * MB), 51);
+        // No room, or one too large for half of it: none.
+        assert_eq!(regrow_count(&made, 0), 0);
+        assert_eq!(regrow_count(&[(0, 64 * MB)], 100 * MB), 0);
+        assert_eq!(regrow_count(&[], 100 * MB), 0);
+    }
+}
+
+/// Whether a texture made small on a full card ([`small_on_full_card`])
+/// asks the next sweep to let go of as much of copies nothing holds and
+/// nothing used for half a second as its levels would take
+/// (`crate::vram::want_room`, as a texture held back does;
+/// `VICTORY_SMALL_ASKS_ROOM`, on; `0`: it waits for the line's own drain).
+///
+/// A texture made small is one a slot shows now; the copies the sweep lets
+/// go for it are ones nothing showed for half a second. In
+/// play-20261128-105108-fast-softpages 11,337 textures were made small in
+/// the 32 seconds after the budget fell, and the sweep let go for textures
+/// held back 10 times in four minutes (459 MB): a small copy asked nothing,
+/// so its levels waited until the card was back under the policy's line
+/// ([`regrow_small`]), while the line's drain let go of 3.8 GB of idle
+/// copies by its own order in those seconds.
+fn small_asks_room() -> bool {
+    crate::toggled!("VICTORY_SMALL_ASKS_ROOM")
+}
+
 /// The bytes a slot's texture the card had no room for would take
 /// (`crate::vram::want_room`): its title memory from the level it is viewed
 /// from, an estimate of its copy.
@@ -1011,20 +1051,27 @@ fn note_small(at: u64, len: u64) {
     }
 }
 
-/// The card has room, and is under the policy's line (the levels of new
-/// copies are not held down, `resource::over_cap`): up to 256 of the
-/// textures made small on a full card are due again from the next frame,
+/// The card has room: as many of the textures made small on a full card as
+/// half the room left takes ([`regrow_count`], `VICTORY_REGROW_BY_ROOM`;
+/// with `0`, 256 of them while under the policy's line) are due again from
+/// the next frame,
 /// as memory the runtime mapped under them would make them
 /// (`descriptor::host::remapped`); the pass then makes their copy again with
 /// the levels their view shows, and the slot shows the small one until that
 /// one is uploaded (`resource::want_level`).
 fn regrow_small(memory: Option<[u64; 4]>) {
     let Some([budget, used, ..]) = memory else { return };
-    let line = crate::vram::on().then(crate::vram::target_percent).unwrap_or(85);
-    if budget == 0 || u128::from(used) * 100 >= u128::from(budget) * u128::from(line) {
-        return;
-    }
-    let due: Vec<(u64, u64)> = {
+    let due: Vec<(u64, u64)> = if regrow_by_room() {
+        let room = crate::resource::room_left(memory);
+        let mut made = SMALL_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = regrow_count(&made, room);
+        let keep = made.len() - n;
+        made.split_off(keep)
+    } else {
+        let line = crate::vram::on().then(crate::vram::target_percent).unwrap_or(85);
+        if budget == 0 || u128::from(used) * 100 >= u128::from(budget) * u128::from(line) {
+            return;
+        }
         let mut made = SMALL_MADE.lock().unwrap_or_else(|e| e.into_inner());
         let keep = made.len().saturating_sub(256);
         made.split_off(keep)
@@ -1033,6 +1080,38 @@ fn regrow_small(memory: Option<[u64; 4]>) {
     for (at, len) in due {
         crate::descriptor::host::remapped(at as usize, len as usize);
     }
+}
+
+/// Whether [`regrow_small`] gives the textures made small their levels by
+/// the room new textures have (`VICTORY_REGROW_BY_ROOM`, on; `0`: only
+/// under the policy's line, 256 at a time, as before): [`regrow_count`].
+///
+/// The sweep holds what is in use at the policy's line (85 %), and new
+/// textures are made up to the room's (90 %): in
+/// play-20261128-105108-fast-softpages the card stood at 85 to 88 % for
+/// minutes, so the small ones got their levels only in the moments the
+/// card dipped under 85 %, while new textures were made whole beside them.
+fn regrow_by_room() -> bool {
+    crate::toggled!("VICTORY_REGROW_BY_ROOM")
+}
+
+/// How many of the textures made small (`made`: title memory start and
+/// bytes from the level viewed, the latest last) are due again now with
+/// `room` bytes left before new textures stop (`resource::room_left`): the
+/// latest first, at most 256, whose whole bytes come to at most half of
+/// that room. The other half is left to new textures, so the levels of
+/// those made small do not fill the card back to the line where textures
+/// are made small again.
+fn regrow_count(made: &[(u64, u64)], room: u64) -> usize {
+    let mut taken = 0u64;
+    made.iter()
+        .rev()
+        .take(256)
+        .take_while(|&&(_, len)| {
+            taken = taken.saturating_add(len);
+            taken <= room / 2
+        })
+        .count()
 }
 
 /// Whether textures picked by index are looked at again after their upload
@@ -3373,6 +3452,11 @@ impl State {
                         small_spent += bytes;
                         HEAP_TEXTURES_SMALL[0].fetch_add(1, Ordering::Relaxed);
                         HEAP_TEXTURES_SMALL[1].fetch_add(bytes, Ordering::Relaxed);
+                        // Its levels ask the next sweep for room, as a
+                        // texture held back does ([`small_asks_room`]).
+                        if small_asks_room() {
+                            crate::vram::want_room(wanted_bytes(&view).saturating_sub(bytes));
+                        }
                         if let View::Placed(false, resource, desc) = &view {
                             let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                             let first = crate::resource::first_mip(desc);

@@ -2532,6 +2532,17 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
+        // For the policy's "rest" (`crate::vram::tick`): a view heap is made
+        // for 2^21 slots, twice that with raw twins, whatever the title's
+        // count; the driver keeps shader-visible heaps in the card's memory.
+        // Noted at the slots' size, the least the driver can take for them.
+        {
+            static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let slot = crate::ledger::slot_in(&SLOT, "descriptor heaps the shaders see (slots times their size)", true);
+            crate::ledger::note(&heap, slot, u64::from(size) * u64::from(step), || {
+                format!("a {} heap of {size} slots", if sampler { "sampler" } else { "view" })
+            });
+        }
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
