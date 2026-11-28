@@ -2193,10 +2193,9 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     }
     for view in shown.iter().filter(|&&view| view != 0) {
         PUBLISHED.clear(view / BLOCK);
+        // (A page the runtime's table shows: its change is a stamp.)
+        crate::soft::changed_by_alias(*view, BLOCK);
     }
-    // The bytes are in: the runtime's table's pages of this physical page
-    // (`crate::soft`).
-    crate::soft::bytes_changed(block * BLOCK, BLOCK);
     Beside::Done
 }
 
@@ -2930,7 +2929,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     for &(at, len) in spans {
         // The runtime's table's pages there or at the same pages elsewhere
         // (`crate::soft`): not in the journal, stamped.
-        crate::soft::bytes_changed(at, len);
+        crate::soft::written(at, len);
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
     }
@@ -3363,10 +3362,10 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 /// nothing, and only the first write stamped the table's page. As [`guard`]
 /// tells a block it makes read-only as written, so is the table's page whose
 /// view is made read-only again. Each with whether a view of it was open
-/// until now, and whether all of its views are guarded now (not: one rests
-/// open, the kernel writes it, or another holds its claim). With view
-/// guarding off (`VICTORY_VIEW_GUARD=0`), nothing.
-pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool, bool)> {
+/// until now (`false`: one only cannot be guarded now, while it rests or
+/// the kernel writes it). With view guarding off (`VICTORY_VIEW_GUARD=0`),
+/// nothing.
+pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool)> {
     if !view_guard() || end <= start {
         return Vec::new();
     }
@@ -3394,7 +3393,7 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<(usize, bool, 
                 opened |= now && !guarded;
             }
             if !covered || opened {
-                written.push((*page, opened, covered));
+                written.push((*page, opened));
             }
         }
     };
@@ -3564,16 +3563,15 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
         let one = open_one_view();
         for block in aliased {
             g.aliased.remove(block);
-            // A view the runtime's table's pages of this physical page are
-            // guarded through (`crate::soft`, [`guard_soft_aliases`]) is
-            // opened for writing: those pages are looked at again once it is
-            // guarded again.
-            crate::soft::view_opened(block * BLOCK, BLOCK);
             let others: Vec<usize> = match given {
                 Some(given) => given.to_vec(),
                 None => crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect(),
             };
             for other in others {
+                // A page the runtime's table shows (`crate::soft`) is never
+                // guarded itself: this view of its physical page was, on its
+                // behalf ([`guard_soft_aliases`]). Its change is a stamp.
+                crate::soft::changed_by_alias(other * BLOCK, BLOCK);
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
@@ -3630,7 +3628,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    crate::soft::bytes_changed(at, len);
+    crate::soft::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3745,7 +3743,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let end = at.saturating_add(len);
     // The runtime's table's pages there and at other addresses of the same
     // physical pages (`crate::soft`).
-    crate::soft::bytes_changed(at, len);
+    crate::soft::written(at, len);
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);

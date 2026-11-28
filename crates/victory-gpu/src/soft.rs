@@ -9,10 +9,9 @@
 //! What reads or writes those pages here goes through the runtime's table
 //! instead of the address ([`through`]): the kernel's copies of title memory
 //! (`crate::host`'s `read` and `write_mapped`) and the texture refreshes
-//! that would read in place. What changes those pages reaches them through
-//! one way in ([`note`]: the invariant it keeps is written above
-//! [`STAMPS`], and in docs/xbox-api-notes.md); [`writes`] answers from the
-//! stamps it leaves, and the texture pass is told of each.
+//! that would read in place. Their writes are known only by the runtime's
+//! notices (a mapping changed, DirectStorage wrote the pages), which stamp
+//! the pages ([`changed`]); [`writes`] answers from those stamps.
 //!
 //! A bit per 64 KiB page: set while the page is shown by the table and not
 //! mapped (once mapped by a fault it is ordinary view memory again, guarded
@@ -104,38 +103,6 @@ impl Bits {
 
 static SOFT: Bits = Bits::new();
 
-// What the table keeps true, and the one way a change gets in
-// (docs/xbox-api-notes.md, "The soft page table's invariant").
-//
-// A table page T shows physical page X. When the bytes T shows may have
-// changed (T's mapping changed, or X's bytes were written by anyone, through
-// any view of X or none), then before anything ordered after that change
-// reads T:
-// (a) every host copy of title memory over T takes T again: T's stamp is
-//     newer than the asking at which the copy last took it ([`writes`],
-//     [`merge`]);
-// (b) every texture slot over T is due again: the texture pass was told of
-//     T ([`tell_textures`]);
-// and every read of T, anywhere, goes through the table ([`through`]), never
-// the address (which shows nothing).
-//
-// Every source of a change ends in [`note`], as one of three:
-// - [`Seen::Done`]: the change is complete and the bytes are there (a change
-//   of mapping, a write told once it landed, a store done beside a guard, our
-//   own write through the table, what came through a view found open when it
-//   is made read-only again): stamped and told now.
-// - [`Seen::Opening`]: another view of X is opened for writing (a write
-//   faulted on its guard, the kernel is about to write it, a fault mapped a
-//   table page as a view): writes go on through it unseen, so nothing is
-//   stamped yet. T goes into [`PENDING`]; the view is made read-only again at
-//   the next asking about T or at the next frame, whichever comes first, and
-//   T is stamped and told then (`Seen::Done`).
-// - [`Seen::Open`]: the view cannot be made read-only now (it rests open
-//   after the title's last write, the kernel writes it, another holds its
-//   claim). At an asking T counts as written (the copies take it again, as
-//   the guards count a block they cannot cover); it stays in [`PENDING`], and
-//   the texture pass is told of it once a frame until the view is guarded.
-
 /// The last change of each page the table shows, by the guards' askings
 /// (`crate::watch`'s numbers): what [`writes`] answers with. A page has one
 /// while the table shows it (unmapped or mapped by a fault, the guards and
@@ -144,126 +111,51 @@ static SOFT: Bits = Bits::new();
 static STAMPS: RwLock<std::collections::BTreeMap<usize, u64>> =
     RwLock::new(std::collections::BTreeMap::new());
 
-/// The frame of each table page's last stamp (diagnostics: the texture
-/// pass's warning of a texture changed after its upload says it,
-/// `crate::draw`).
-static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
-    RwLock::new(std::collections::BTreeMap::new());
-
-/// Table pages (page numbers) another view of which was opened, or could not
-/// be made read-only: looked at again once a frame ([`each_frame`]), whether
-/// anyone asks about them or not. A texture shaders pick by index is filled
-/// once, asking nothing (`texture.rs` `once`), and the title may write its
-/// pool view for a long time after: this is what guards that view again and
-/// tells the texture pass of what came through it.
-static PENDING: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// The longest range of a notice looked at for other addresses of its pages
-/// ([`shown_with`]): the title's `fread` lengths are saturated products.
+/// The longest notice of a write looked at for other addresses of its
+/// pages ([`written`]): the title's `fread` lengths are saturated products.
 const NOTICE_MOST: usize = 4 << 30;
 
 /// Since the last asking ([`soft_counts`]): pages read and written through
-/// the table by us, faults handled, table pages noted done by a write told
-/// or done at another address of their physical pages ([`bytes_changed`]),
-/// table pages noted opening (another view of theirs opened for writing,
-/// [`view_opened`]), and pages put in the table that lie in memory only the
-/// GPU uses (`crate::watch::gpu_only`).
+/// the table by us, faults handled, the table's pages stamped by a write
+/// told at another address of their physical pages ([`written_elsewhere`]),
+/// and by a write through another view that faulted on a guard set on their
+/// behalf ([`changed_by_alias`]), and pages put in the table that lie in
+/// memory only the GPU uses (`crate::watch::gpu_only`).
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// For the runtime's line: see [`COUNTS`]; since the last call.
+/// For the runtime's line: pages read through the table, pages written
+/// through it, faults the guards' handler passed on to it, pages stamped by
+/// a write told elsewhere, pages stamped by a write through another view,
+/// pages put in the table in memory only the GPU uses; since the last call.
 pub fn soft_counts() -> [u64; 6] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
-/// How a change of table pages was seen ([`note`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Seen {
-    /// Complete: the bytes are there.
-    Done,
-    /// Another view of their pages was opened for writing.
-    Opening,
-    /// Another view of their pages cannot be made read-only now.
-    Open,
-}
-
-/// The one way in: table `pages` (page numbers, in order) changed as `seen`
-/// says (see the comment above [`STAMPS`]).
-fn note(pages: &[usize], seen: Seen) {
-    if pages.is_empty() {
+/// The runtime's table shows `[at, at + len)` (whole pages) from now on
+/// (`soft`), with new contents, or no longer (unmapped, or mapped by a
+/// fault: ordinary memory again).
+pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
+    if len == 0 {
         return;
     }
-    match seen {
-        Seen::Done => {
-            stamp(pages);
-            tell_textures(pages);
-        }
-        Seen::Opening => pending(pages),
-        Seen::Open => {
-            stamp(pages);
-            pending(pages);
-        }
+    if soft {
+        ANY.store(true, Ordering::Release);
     }
-}
-
-/// Stamps `pages` (page numbers) changed as of now.
-fn stamp(pages: &[usize]) {
-    let now = crate::watch::next_asking();
-    {
-        let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
-        for &page in pages {
-            stamps.insert(page, now);
-        }
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        SOFT.set(page, soft);
     }
-    let frame = crate::frame::current();
-    let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
-    for &page in pages {
-        frames.insert(page, frame);
+    if soft && crate::watch::gpu_only(at, at.saturating_add(len)) {
+        COUNTS[5].fetch_add(len.div_ceil(PAGE) as u64, Ordering::Relaxed);
     }
-}
-
-/// Textures placed in the table's `pages` (page numbers, in order) that
-/// shaders pick by index are due again from the next frame
-/// (`crate::descriptor::host::remapped`, as for a mapping or a write the
-/// runtime tells at the address). The texture pass learns of changes only by
-/// such notices, and those the guards and the runtime give reach the address
-/// written, never the table's. (`page_written` makes nothing due unless
-/// `VICTORY_PAGE_WRITES` asks for it.)
-fn tell_textures(pages: &[usize]) {
-    #[cfg(test)]
-    TOLD.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(pages.iter().copied());
-    let mut run: Option<(usize, usize)> = None;
-    for &page in pages {
-        match run {
-            Some((first, last)) if last == page => run = Some((first, page + 1)),
-            _ => {
-                if let Some((first, last)) = run {
-                    crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
-                }
-                run = Some((page, page + 1));
-            }
-        }
+    if soft {
+        changed(at, len);
+    } else {
+        unstamp(at, len);
     }
-    if let Some((first, last)) = run {
-        crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
-    }
-}
-
-/// The pages told to the texture pass, for the tests.
-#[cfg(test)]
-static TOLD: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-
-fn pending(pages: &[usize]) {
-    PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(pages.iter().copied());
 }
 
 /// The pages of `[at, at + len)` are not the table's any more: their stamps
-/// go (the guards and the runtime's notes of the mapping answer for them).
+/// go.
 fn unstamp(at: usize, len: usize) {
     if !ANY.load(Ordering::Acquire) {
         return;
@@ -283,97 +175,91 @@ fn unstamp(at: usize, len: usize) {
     }
 }
 
-/// The table's pages that show the physical pages of `[at, at + len)`: those
-/// of the range itself, and those at other addresses (the runtime's census,
-/// `crate::inplace`, however many views show a page), in order.
-fn shown_with(at: usize, len: usize) -> Vec<usize> {
-    if !ANY.load(Ordering::Acquire) || len == 0 {
-        return Vec::new();
-    }
-    let end = at.saturating_add(len.min(NOTICE_MOST));
-    let mut pages: Vec<usize> = (at / PAGE..end.div_ceil(PAGE))
-        .filter(|&page| SOFT.get(page))
-        .collect();
-    pages.extend(
-        crate::inplace::shown_elsewhere_up_to(at, end, usize::MAX)
-            .into_iter()
-            .flat_map(|(_, others)| others)
-            .map(|other| other / PAGE)
-            .filter(|&page| SOFT.get(page)),
-    );
-    pages.sort_unstable();
-    pages.dedup();
-    pages
-}
-
-/// The runtime's table shows `[at, at + len)` (whole pages) from now on
-/// (`soft`), with new contents (a change of mapping: [`Seen::Done`]), or no
-/// longer (unmapped, or mapped by a fault: ordinary memory again).
-pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
-    if len == 0 {
-        return;
-    }
-    if soft {
-        ANY.store(true, Ordering::Release);
-    }
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        SOFT.set(page, soft);
-    }
-    if !soft {
-        unstamp(at, len);
-        return;
-    }
-    if crate::watch::gpu_only(at, at.saturating_add(len)) {
-        COUNTS[5].fetch_add(len.div_ceil(PAGE) as u64, Ordering::Relaxed);
-    }
-    let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).collect();
-    note(&pages, Seen::Done);
-}
-
 /// A fault had the runtime map `[at, at + len)` (whole pages), a view of
 /// the physical bytes `[offset, offset + len)` of `section`: ordinary view
-/// memory from now on, writable and not guarded, so the same bytes guarded
-/// at another view are looked at again (as for any view mapped,
-/// `crate::watch::views_mapped`), what the guards noted of the address while
-/// nothing was mapped there no longer holds, and the table's other pages of
-/// the same physical pages see what is written here ([`Seen::Opening`]).
-/// Called from the fault's handling.
+/// memory from now on, and writable, so the same bytes guarded at another
+/// view are looked at again (as for any view mapped,
+/// `crate::watch::views_mapped`). Called from the fault's handling: takes
+/// only the guards' lock.
 pub fn title_memory_soft_mapped(at: usize, len: usize, section: usize, offset: u64) {
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         SOFT.set(page, false);
     }
     crate::watch::views_mapped(section, offset, len);
+    // A view now, writable and not guarded: what the guards noted of the
+    // address while nothing was mapped there (absent, a known hole) no
+    // longer holds, and the table's other addresses of the same pages see
+    // whatever is written here (told now; guarded again at their next
+    // asking, [`writes`]).
     crate::watch::soft_page_mapped(at, len);
     unstamp(at, len);
-    view_opened(at, len);
+    written_elsewhere(at, len);
 }
 
-/// Bytes of title memory `[at, at + len)` were written and are there (the
-/// kernel's, DirectStorage's, a store done beside a guard, a landing of
-/// ours), or are about to be with the guards there opened: the table's pages
-/// there and those showing the same physical pages elsewhere,
-/// [`Seen::Done`].
-pub(crate) fn bytes_changed(at: usize, len: usize) {
-    if !ANY.load(Ordering::Acquire) || len == 0 {
-        return;
-    }
-    let pages = shown_with(at, len);
-    COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
-    note(&pages, Seen::Done);
+/// Whether a page of `[start, end)` is shown by the table.
+pub(crate) fn any(start: usize, end: usize) -> bool {
+    ANY.load(Ordering::Acquire) && (start / PAGE..end.div_ceil(PAGE)).any(|page| SOFT.get(page))
 }
 
-/// A view at `[at, at + len)` (not the table's) was opened for writing: a
-/// write faulted on a guard set on behalf of the table's pages that show its
-/// physical pages, or the kernel is about to write it. [`Seen::Opening`] for
-/// those table pages.
-pub(crate) fn view_opened(at: usize, len: usize) {
-    if !ANY.load(Ordering::Acquire) || len == 0 {
+/// Whether every page of `[start, end)` is shown by the table.
+pub(crate) fn all(start: usize, end: usize) -> bool {
+    ANY.load(Ordering::Acquire)
+        && end > start
+        && (start / PAGE..end.div_ceil(PAGE)).all(|page| SOFT.get(page))
+}
+
+/// The pages of `[at, at + len)` the table shows have new contents: a
+/// change of mapping, or a write to their physical pages the guards do not
+/// see (DirectStorage's).
+pub(crate) fn changed(at: usize, len: usize) {
+    if !any(at, at.saturating_add(len)) {
         return;
     }
-    let pages = shown_with(at, len);
-    COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
-    note(&pages, Seen::Opening);
+    let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    stamp(&pages);
 }
+
+/// Stamps `pages` (page numbers, in order) changed now, and tells the
+/// texture pass of them ([`tell_textures`]): whatever changed them (a change
+/// of mapping, a write told at their address or at another of their
+/// physical pages, one through another view), textures there are looked at
+/// again.
+fn stamp(pages: &[usize]) {
+    stamp_quietly(pages);
+    tell_textures(pages);
+}
+
+/// [`stamp`] without telling the texture pass: for pages whose other view
+/// cannot be guarded while it rests, stamped at every asking until it can be
+/// (each copy of them takes them each time); the pass is told once, when the
+/// view is guarded again ([`guard_elsewhere`]), not made to upload the
+/// textures there at every frame meanwhile.
+fn stamp_quietly(pages: &[usize]) {
+    if pages.is_empty() {
+        return;
+    }
+    let now = crate::watch::next_asking();
+    {
+        let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+        for &page in pages {
+            stamps.insert(page, now);
+        }
+    }
+    {
+        let frame = crate::frame::current();
+        let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
+        for &page in pages {
+            frames.insert(page, frame);
+        }
+    }
+}
+
+/// The frame of each table page's last stamp (diagnostics: the texture
+/// pass's warning of a texture changed after its upload says it, `crate::draw`).
+static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
+    RwLock::new(std::collections::BTreeMap::new());
 
 /// Of title memory `[at, at + len)` (a texture's): how many of its 64 KiB
 /// pages the table shows, and the frame of the newest stamp among them.
@@ -392,16 +278,81 @@ pub(crate) fn texture_pages(at: usize, len: usize) -> (usize, Option<u64>) {
     (shown, newest)
 }
 
-/// Whether a page of `[start, end)` is shown by the table.
-pub(crate) fn any(start: usize, end: usize) -> bool {
-    ANY.load(Ordering::Acquire) && (start / PAGE..end.div_ceil(PAGE)).any(|page| SOFT.get(page))
+/// A write of title memory `[at, at + len)` is told (the kernel's, ours,
+/// DirectStorage's): the table's pages there have new contents, and so do
+/// the table's pages at other addresses that show the same physical pages.
+/// The title's page pool is a view of them: a read into the pool, or the
+/// title writing it, changes what its tiled heap shows through the table,
+/// and nothing faults there.
+pub(crate) fn written(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let len = len.min(NOTICE_MOST);
+    changed(at, len);
+    written_elsewhere(at, len);
 }
 
-/// Whether every page of `[start, end)` is shown by the table.
-pub(crate) fn all(start: usize, end: usize) -> bool {
-    ANY.load(Ordering::Acquire)
-        && end > start
-        && (start / PAGE..end.div_ceil(PAGE)).all(|page| SOFT.get(page))
+/// Stamps the table's pages at other addresses than `[at, at + len)` that
+/// show its physical pages (the runtime's census, `crate::inplace`).
+pub(crate) fn written_elsewhere(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len.min(NOTICE_MOST));
+    let mut pages: Vec<usize> = crate::inplace::shown_elsewhere_up_to(at, end, usize::MAX)
+        .into_iter()
+        .flat_map(|(_, others)| others)
+        .map(|other| other / PAGE)
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    stamp(&pages);
+}
+
+/// The table's `pages` (page numbers, in order) changed ([`stamp`]): textures
+/// placed there that shaders pick by index are due again from the next frame
+/// (`crate::descriptor::host::remapped`, as for a mapping or a write the
+/// runtime tells at the address; its `page_written` makes nothing due unless
+/// `VICTORY_PAGE_WRITES` asks, so 833c63c5 and 7677ff6c told the pass in vain:
+/// play-20261127-235743). The texture pass learns of changes only by notices,
+/// and those of the guards and of writes told elsewhere reach the address
+/// written, never the table's: it found them only in its few looks after an
+/// upload ("changed after its upload with nothing to tell of it"), and a
+/// texture filled after its page was copied stayed as first uploaded, black.
+fn tell_textures(pages: &[usize]) {
+    let mut run: Option<(usize, usize)> = None;
+    for &page in pages {
+        match run {
+            Some((first, last)) if last == page => run = Some((first, page + 1)),
+            _ => {
+                if let Some((first, last)) = run {
+                    crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
+                }
+                run = Some((page, page + 1));
+            }
+        }
+    }
+    if let Some((first, last)) = run {
+        crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
+    }
+}
+
+/// A write through another view of the physical page the table shows at
+/// `[at, at + len)` faulted on a guard set on the table page's behalf
+/// (`crate::watch::guard_soft_aliases`), or was done beside it: as
+/// [`changed`], counted.
+pub(crate) fn changed_by_alias(at: usize, len: usize) {
+    if !any(at, at.saturating_add(len)) {
+        return;
+    }
+    let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    stamp(&pages);
 }
 
 /// Whether the table shows a page of `[start, end)` (it has a stamp): the
@@ -430,93 +381,27 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
         .copied()
 }
 
-/// The other views of the table's pages in `[start, end)` are made read-only
-/// (`crate::watch::guard_soft_aliases`), and each table page answered: one a
-/// view of which was open until now is [`Seen::Done`] (unless `told` is
-/// false: stamped, the texture pass not told), one a view of which cannot
-/// be guarded now is [`Seen::Open`].
-fn guard_views(start: usize, end: usize, told: bool) {
-    let (mut done, mut open) = (Vec::new(), Vec::new());
-    for (page, opened, covered) in crate::watch::guard_soft_aliases(start, end) {
-        if opened {
-            done.push(page / PAGE);
-        }
-        if !covered {
-            open.push(page / PAGE);
-        }
-    }
-    if told {
-        note(&done, Seen::Done);
-    } else if !done.is_empty() {
-        stamp(&done);
-    }
-    note(&open, Seen::Open);
-}
-
-/// Before an answer about `[start, end)` ([`writes`], [`before_merge`]):
-/// [`guard_views`], told.
+/// Before an answer about `[start, end)`: the other views of the physical
+/// pages the table shows there (the title's page pool) are guarded, so that
+/// a write through them faults and stamps the table's page
+/// (`crate::watch::guard_soft_aliases`). A page one of whose views was open
+/// until now (written since without a fault) is stamped now, and one whose
+/// view cannot be guarded at every asking until it can be (as the guards
+/// do with a block they make read-only, or cannot cover).
 fn guard_elsewhere(start: usize, end: usize) {
     if every_time() {
         let pages: Vec<usize> = (start / PAGE..end.div_ceil(PAGE))
             .filter(|&page| SOFT.get(page))
             .collect();
-        note(&pages, Seen::Done);
+        stamp(&pages);
         return;
     }
-    guard_views(start, end, true);
-}
-
-/// A texture picked by index is filled from title memory `[start, end)`
-/// now, once (`texture.rs` `once`: no asking, no guard of its own memory):
-/// [`guard_views`] all the same, so that writes through the title's pool
-/// make it due again. A view open until now is not told to the texture pass:
-/// the texture is filled after this, and would be uploaded twice.
-pub(crate) fn guard_for_upload(start: usize, end: usize) {
-    if !any(start, end) || every_time() {
-        return;
+    let (mut told, mut quiet) = (Vec::new(), Vec::new());
+    for (page, opened) in crate::watch::guard_soft_aliases(start, end) {
+        if opened { &mut told } else { &mut quiet }.push(page / PAGE);
     }
-    guard_views(start, end, false);
-}
-
-/// Once a frame, from the texture pass before it takes the runtime's notices:
-/// the [`PENDING`] pages' other views are made read-only again. A page one of
-/// whose views was open is [`Seen::Done`]; one whose view still cannot be
-/// guarded is too (told once a frame: the title is writing it, and a texture
-/// there is uploaded again as it is written) and stays in the set; one whose
-/// views were all read-only leaves it.
-pub(crate) fn each_frame() {
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    if !ANY.load(Ordering::Acquire) {
-        return;
-    }
-    let frame = crate::frame::current();
-    if LAST.swap(frame, Ordering::Relaxed) == frame {
-        return;
-    }
-    look_again();
-}
-
-/// [`each_frame`]'s work, whatever the frame.
-fn look_again() {
-    let pages: Vec<usize> = {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *pending).into_iter().collect()
-    };
-    let (mut done, mut still) = (Vec::new(), Vec::new());
-    for page in pages.into_iter().filter(|&page| SOFT.get(page)) {
-        let at = page * PAGE;
-        for (_, _, covered) in crate::watch::guard_soft_aliases(at, at + PAGE) {
-            done.push(page);
-            if !covered {
-                still.push(page);
-            }
-        }
-    }
-    note(&done, Seen::Done);
-    pending(&still);
+    stamp(&told);
+    stamp_quietly(&quiet);
 }
 
 /// Diagnostic (`VICTORY_SOFT_EVERY_TIME=1`; off by default): every page the
@@ -619,10 +504,6 @@ pub(crate) fn through(
                 // Not the table's any more (unmapped meanwhile): as a page
                 // that is not there.
                 ok &= plain(piece, host_at, next - piece);
-            } else if write {
-                // Our own write, there now: this page and the others showing
-                // its physical page.
-                bytes_changed(piece, next - piece);
             }
             COUNTS[usize::from(write)].fetch_add(1, Ordering::Relaxed);
         } else if run.is_none() {
@@ -672,7 +553,7 @@ mod tests {
         // Nothing new: nothing past the asking.
         let (second, again) = writes(base + PAGE, base + 3 * PAGE).unwrap();
         assert!(again.iter().all(|&(_, w)| w <= second));
-        bytes_changed(base + 2 * PAGE, 1);
+        changed(base + 2 * PAGE, 1);
         let (_, after) = writes(base + PAGE, base + 3 * PAGE).unwrap();
         assert!(
             after
@@ -978,165 +859,18 @@ mod tests {
         let kernel = crate::watch::kernel_writing(pool, 8);
         assert_eq!(
             crate::watch::guard_soft_aliases(heap, heap + PAGE),
-            vec![(heap, false, false)]
+            vec![(heap, false)]
         );
-        // An asking while the view cannot be guarded leaves the page to be
-        // looked at again once a frame, whether anyone asks or not (a
-        // texture picked by index asks nothing after its upload); then,
-        // guarded, it is stamped and told, and leaves the set.
-        let asked = crate::watch::writes(heap, heap + PAGE, true).unwrap();
-        assert!(PENDING.lock().unwrap().contains(&page));
         drop(kernel);
-        look_again();
-        assert!(
-            stamp_of(page).is_some_and(|w| w > asked.0),
-            "told once guarded"
+        assert_eq!(
+            crate::watch::guard_soft_aliases(heap, heap + PAGE),
+            vec![(heap, true)]
         );
-        assert!(!PENDING.lock().unwrap().contains(&page));
         assert!(crate::watch::guard_soft_aliases(heap, heap + PAGE).is_empty());
 
         crate::watch::title_memory_unmapping(heap, 2 * PAGE);
         title_memory_soft(heap, PAGE, false);
         crate::watch::title_memory_unmapping(pool, 2 * PAGE);
-        // SAFETY: ours, and nothing uses them any more.
-        unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: pool as *mut _,
-            });
-            CloseHandle(section);
-            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
-        }
-    }
-
-    /// The invariant (above [`STAMPS`]), source by source: after each way
-    /// the bytes a table page shows can change, the next asking of a copy of
-    /// it answers the page as written since the asking before (copies take
-    /// it again), and the texture pass has been told of it, at once or by
-    /// the next frame's look ([`each_frame`]).
-    #[test]
-    fn every_change_of_a_table_page_reaches_the_copies_and_the_texture_pass() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
-            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
-            VirtualAlloc, VirtualFree,
-        };
-        use_soft_pages(SoftHooks {
-            read_write: fake_read_write,
-            fault: fake_fault,
-        });
-        // One physical page, at the pool (an ordinary view) and, through the
-        // table, at the heap.
-        // SAFETY: a pagefile-backed section of our own.
-        let section = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                PAGE as u32,
-                std::ptr::null(),
-            )
-        };
-        assert!(!section.is_null());
-        // SAFETY: the whole of it.
-        let pool = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE) }.Value as usize;
-        assert_ne!(pool, 0);
-        // SAFETY: a plain reservation of our own.
-        let heap =
-            unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(heap, 0);
-        crate::inplace::title_memory_view(pool, PAGE, section as usize, 0);
-        FAKE.lock()
-            .unwrap()
-            .get_or_insert_with(Default::default)
-            .insert(heap, vec![0; PAGE]);
-        crate::watch::title_memory_unmapping(heap, PAGE);
-        title_memory_soft(heap, PAGE, true);
-        crate::watch::title_memory_remapped(heap, PAGE);
-        crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
-        let page = heap / PAGE;
-        let told = || TOLD.lock().unwrap().contains(&page);
-        let reaches = |what: &str, change: &dyn Fn()| {
-            let before = crate::watch::writes(heap, heap + PAGE, true)
-                .expect("the table's")
-                .0;
-            TOLD.lock().unwrap().retain(|&p| p != page);
-            change();
-            look_again();
-            let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
-            assert!(
-                after.1.iter().any(|&(p, w)| p == page && w > before),
-                "{what}: a copy takes the page again"
-            );
-            assert!(told(), "{what}: the texture pass is told");
-        };
-        let word = |at: usize, k: usize| (at as *mut u64).wrapping_add(k);
-        reaches("a change of mapping", &|| {
-            title_memory_soft(heap, PAGE, true)
-        });
-        reaches(
-            "a write told at the table's address (DirectStorage to physical pages)",
-            &|| crate::watch::writing(heap + 16, 8),
-        );
-        reaches("a write told at the pool (a read into the pool)", &|| {
-            crate::watch::writing(pool + 16, 8)
-        });
-        reaches("the title's processor through the pool", &|| {
-            // SAFETY: mapped read-write (read-only by a guard of ours, which
-            // the fault opens).
-            unsafe { word(pool, 3).write_volatile(1) }
-        });
-        reaches(
-            "the kernel through the pool, with nothing told after",
-            &|| {
-                let kernel = crate::watch::kernel_writing(pool, 64);
-                // SAFETY: open while the kernel writes it.
-                unsafe { word(pool, 4).write_volatile(2) };
-                drop(kernel);
-            },
-        );
-        reaches(
-            "the title's processor through the pool while it rests open",
-            &|| {
-                // SAFETY: as above.
-                unsafe { word(pool, 5).write_volatile(3) };
-                // An asking meanwhile, then more writes through the open view.
-                let _ = crate::watch::writes(heap, heap + PAGE, true);
-                // SAFETY: as above.
-                unsafe { word(pool, 6).write_volatile(4) };
-            },
-        );
-        reaches("our own write through the table", &|| {
-            let bytes = [5u8; 8];
-            crate::host::write_mapped((heap + 64) as *mut u8, bytes.as_ptr(), bytes.len());
-        });
-        reaches("a landing of ours beside the guard", &|| {
-            let _ = crate::watch::landed_beside(&[pool / 4096], &[(pool, 8)]);
-        });
-
-        // A texture picked by index is filled once and asks nothing after
-        // (`texture.rs` `once`): no copy's asking ever guards the pool view
-        // for it. Here the pool view is open, nothing is pending, and no
-        // asking comes; the fill guards the view, a later write through it
-        // faults, and the next frame's look tells the texture pass. (Before:
-        // nothing guarded the view, the write went unseen, and the texture
-        // stayed as filled: the black buildings, billboards and signs of
-        // play-20261128-000452.)
-        let kernel = crate::watch::kernel_writing(pool, 8);
-        drop(kernel);
-        PENDING.lock().unwrap().clear();
-        guard_for_upload(heap, heap + PAGE);
-        TOLD.lock().unwrap().retain(|&p| p != page);
-        // SAFETY: as above.
-        unsafe { word(pool, 7).write_volatile(6) };
-        assert!(!told(), "not before the write is done");
-        look_again();
-        assert!(told(), "a write through the pool after a fill once is told");
-
-        crate::watch::title_memory_unmapping(heap, PAGE);
-        title_memory_soft(heap, PAGE, false);
-        crate::watch::title_memory_unmapping(pool, PAGE);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
