@@ -103,18 +103,30 @@ impl Bits {
 
 static SOFT: Bits = Bits::new();
 
-/// The last change of each page the table showed, by the guards' askings
-/// (`crate::watch`'s numbers): what [`writes`] answers with.
-static STAMPS: RwLock<Option<std::collections::HashMap<usize, u64>>> = RwLock::new(None);
+/// The last change of each page the table shows, by the guards' askings
+/// (`crate::watch`'s numbers): what [`writes`] answers with. A page has one
+/// while the table shows it (unmapped or mapped by a fault, the guards and
+/// the runtime's notes of a mapping answer for it). A leaf lock: nothing
+/// else is taken with it held.
+static STAMPS: RwLock<std::collections::BTreeMap<usize, u64>> =
+    RwLock::new(std::collections::BTreeMap::new());
 
-/// Since the last asking ([`counts`]): pages read and written through the
-/// table by us, and faults handled.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The longest notice of a write looked at for other addresses of its
+/// pages ([`written`]): the title's `fread` lengths are saturated products.
+const NOTICE_MOST: usize = 4 << 30;
+
+/// Since the last asking ([`soft_counts`]): pages read and written through
+/// the table by us, faults handled, the table's pages stamped by a write
+/// told at another address of their physical pages ([`written_elsewhere`]),
+/// and by a write through another view that faulted on a guard set on their
+/// behalf ([`changed_by_alias`]).
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// For the runtime's line: pages read through the table, pages written
-/// through it, faults the guards' handler passed on to it; since the last
-/// call.
-pub fn soft_counts() -> [u64; 3] {
+/// through it, faults the guards' handler passed on to it, pages stamped by
+/// a write told elsewhere, pages stamped by a write through another view;
+/// since the last call.
+pub fn soft_counts() -> [u64; 5] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
@@ -133,6 +145,24 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
     }
     if soft {
         changed(at, len);
+    } else {
+        unstamp(at, len);
+    }
+}
+
+/// The pages of `[at, at + len)` are not the table's any more: their stamps
+/// go.
+fn unstamp(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+    let pages: Vec<usize> = stamps
+        .range(at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+        .map(|(&page, _)| page)
+        .collect();
+    for page in pages {
+        stamps.remove(&page);
     }
 }
 
@@ -147,6 +177,14 @@ pub fn title_memory_soft_mapped(at: usize, len: usize, section: usize, offset: u
         SOFT.set(page, false);
     }
     crate::watch::views_mapped(section, offset, len);
+    // A view now, writable and not guarded: what the guards noted of the
+    // address while nothing was mapped there (absent, a known hole) no
+    // longer holds, and the table's other addresses of the same pages see
+    // whatever is written here (told now; guarded again at their next
+    // asking, [`writes`]).
+    crate::watch::soft_page_mapped(at, len);
+    unstamp(at, len);
+    written_elsewhere(at, len);
 }
 
 /// Whether a page of `[start, end)` is shown by the table.
@@ -168,12 +206,111 @@ pub(crate) fn changed(at: usize, len: usize) {
     if !any(at, at.saturating_add(len)) {
         return;
     }
+    let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    stamp(&pages);
+}
+
+/// Stamps `pages` (page numbers) changed now.
+fn stamp(pages: &[usize]) {
+    if pages.is_empty() {
+        return;
+    }
     let now = crate::watch::next_asking();
     let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
-    let stamps = stamps.get_or_insert_with(Default::default);
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+    for &page in pages {
         stamps.insert(page, now);
     }
+}
+
+/// A write of title memory `[at, at + len)` is told (the kernel's, ours,
+/// DirectStorage's): the table's pages there have new contents, and so do
+/// the table's pages at other addresses that show the same physical pages.
+/// The title's page pool is a view of them: a read into the pool, or the
+/// title writing it, changes what its tiled heap shows through the table,
+/// and nothing faults there.
+pub(crate) fn written(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let len = len.min(NOTICE_MOST);
+    changed(at, len);
+    written_elsewhere(at, len);
+}
+
+/// Stamps the table's pages at other addresses than `[at, at + len)` that
+/// show its physical pages (the runtime's census, `crate::inplace`).
+pub(crate) fn written_elsewhere(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len.min(NOTICE_MOST));
+    let mut pages: Vec<usize> = crate::inplace::shown_elsewhere(at, end)
+        .into_iter()
+        .flat_map(|(_, others)| others)
+        .map(|other| other / PAGE)
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    stamp(&pages);
+}
+
+/// A write through another view of the physical page the table shows at
+/// `[at, at + len)` faulted on a guard set on the table page's behalf
+/// (`crate::watch::guard_soft_aliases`), or was done beside it: as
+/// [`changed`], counted.
+pub(crate) fn changed_by_alias(at: usize, len: usize) {
+    if !any(at, at.saturating_add(len)) {
+        return;
+    }
+    let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    stamp(&pages);
+}
+
+/// Whether the table shows a page of `[start, end)` (it has a stamp): the
+/// guards' quick answers ("nothing new" from their bits and notes) do not
+/// know of its changes, which only [`writes`] and [`merge`] answer with.
+pub(crate) fn involved(start: usize, end: usize) -> bool {
+    ANY.load(Ordering::Acquire)
+        && end > start
+        && STAMPS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(start / PAGE..end.div_ceil(PAGE))
+            .next()
+            .is_some()
+}
+
+/// The stamp of `page` (a page number), if the table shows it.
+pub(crate) fn stamp_of(page: usize) -> Option<u64> {
+    if !ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    STAMPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&page)
+        .copied()
+}
+
+/// Before an answer about `[start, end)`: the other views of the physical
+/// pages the table shows there (the title's page pool) are guarded, so that
+/// a write through them faults and stamps the table's page
+/// (`crate::watch::guard_soft_aliases`); a page one of whose views could
+/// not be guarded is stamped now, and so taken again at every asking until
+/// it can be (as the guards do with a page they cannot cover).
+fn guard_elsewhere(start: usize, end: usize) {
+    let uncovered: Vec<usize> = crate::watch::guard_soft_aliases(start, end)
+        .into_iter()
+        .map(|page| page / PAGE)
+        .collect();
+    stamp(&uncovered);
 }
 
 /// As `crate::watch::writes`, for a range all of whose pages the table
@@ -183,17 +320,47 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     if !all(start, end) {
         return None;
     }
+    guard_elsewhere(start, end);
     let now = crate::watch::next_asking();
     let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
-    let written = (start / PAGE..end.div_ceil(PAGE))
-        .filter_map(|page| {
-            stamps
-                .as_ref()
-                .and_then(|s| s.get(&page))
-                .map(|&w| (page, w))
-        })
+    let written = stamps
+        .range(start / PAGE..end.div_ceil(PAGE))
+        .map(|(&page, &w)| (page, w))
         .collect();
     Some((now, written))
+}
+
+/// Before the guards are asked about `[start, end)`, part of which the
+/// table shows ([`merge`]): its other views are guarded ([`guard_elsewhere`]).
+pub(crate) fn before_merge(start: usize, end: usize) {
+    if any(start, end) {
+        guard_elsewhere(start, end);
+    }
+}
+
+/// The guards' answer about `[start, end)`, part of which is shown
+/// by the table ([`involved`]), with the table's stamps put in. A page the
+/// table shows is not guarded: the guards note it absent (nothing mapped
+/// there), tell it written once and never again, so its changes are the
+/// stamps. `answer`: a fresh asking number, and pages with the asking that
+/// last found each written, in page order.
+pub(crate) fn merge(
+    start: usize,
+    end: usize,
+    answer: (u64, Vec<(usize, u64)>),
+) -> (u64, Vec<(usize, u64)>) {
+    let (now, pages) = answer;
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut stamped = stamps.range(start / PAGE..end.div_ceil(PAGE)).peekable();
+    if stamped.peek().is_none() {
+        return (now, pages);
+    }
+    let mut all: std::collections::BTreeMap<usize, u64> = pages.into_iter().collect();
+    for (&page, &w) in stamped {
+        let at = all.entry(page).or_insert(0);
+        *at = (*at).max(w);
+    }
+    (now, all.into_iter().collect())
 }
 
 /// Copies between title memory `[at, at + len)` and host memory at `host`
@@ -264,8 +431,8 @@ mod tests {
 
     #[test]
     fn bits_and_stamps_follow_the_table() {
-        // Far from any real memory.
-        let base = 0x7e00_0000_0000usize;
+        // Far from any real memory (and from the GPU-only test's, at 0x7e00...).
+        let base = 0x7c00_0000_0000usize;
         assert!(!any(base, base + 4 * PAGE));
         title_memory_soft(base + PAGE, 2 * PAGE, true);
         assert!(any(base, base + 2 * PAGE));
@@ -383,5 +550,135 @@ mod tests {
         title_memory_soft(base + PAGE, PAGE, false);
         // SAFETY: our reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The title's page pool is a view of the physical pages its page-mapping
+    /// copies put in its tiled heap, which the table shows there. What is
+    /// written through the pool (by the title's processor, which faults on a
+    /// guard of the pool's page set on the table page's behalf, or told: a
+    /// read into the pool) is a change of the table's page at the heap: the
+    /// GPU side's copies of the heap take it again, also where the table
+    /// shows only part of what they ask about, and the guards' quick answers
+    /// ("nothing new") leave such memory to them.
+    ///
+    /// Before: nothing guarded the pool for a table page (the table page is
+    /// never guarded itself, and `cover` starts from guarded blocks), and a
+    /// notice of a write at the pool stamped only table pages at the pool:
+    /// the heap's copies kept what the page held when they first took it
+    /// (streamed vertex data, broken characters and black screens, run
+    /// play-20261127-214907).
+    #[test]
+    fn writes_through_the_pool_are_changes_of_the_table_pages_that_show_its_pages() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // Two physical pages; the pool: a view of both; the heap: two pages
+        // reserved, the first of which the table shows (the pool's first
+        // page), the second nothing.
+        // SAFETY: a pagefile-backed section of our own.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * PAGE) as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: the whole of it.
+        let pool = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE) }.Value as usize;
+        assert_ne!(pool, 0);
+        // SAFETY: a plain reservation of our own.
+        let heap = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(heap, 0);
+        // As the runtime tells it (`xmem`'s `map` and `soft::apply`).
+        crate::inplace::title_memory_view(pool, 2 * PAGE, section as usize, 0);
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(heap, vec![0; PAGE]);
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, true);
+        crate::watch::title_memory_remapped(heap, PAGE);
+        crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
+        let page = heap / PAGE;
+        let newer = |answer: &(u64, Vec<(usize, u64)>), than: u64| {
+            answer.1.iter().any(|&(p, w)| p == page && w > than)
+        };
+
+        // A copy of the heap's table page takes it.
+        let first = crate::watch::writes(heap, heap + PAGE, true).expect("the table's");
+        let again = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(!newer(&again, first.0), "nothing new");
+        // The title's processor writes the pool's page: a fault, the pool's
+        // guard opened, the heap's page stamped.
+        // SAFETY: the pool is mapped read-write (read-only for the moment by
+        // a guard of ours, which the fault opens).
+        unsafe { (pool as *mut u64).write_volatile(0x5eed) };
+        let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(
+            newer(&after, again.0),
+            "a write through the pool is a change of the heap's page"
+        );
+        // A read into the pool, told: the same.
+        crate::watch::writing(pool + 64, 8);
+        let told = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(
+            newer(&told, after.0),
+            "a told write at the pool stamps the heap's page"
+        );
+
+        // A copy that holds the table page and a page the table does not
+        // show: the guards answer for the other, the table's stamps for it.
+        let mixed = crate::watch::writes(heap, heap + 2 * PAGE, true).expect("view memory");
+        let quiet = crate::watch::writes(heap, heap + 2 * PAGE, true).unwrap();
+        assert!(!newer(&quiet, mixed.0), "nothing new");
+        // SAFETY: as above.
+        unsafe { (pool as *mut u64).add(1).write_volatile(0xfeed) };
+        let changed = crate::watch::writes(heap, heap + 2 * PAGE, true).unwrap();
+        assert!(
+            newer(&changed, quiet.0),
+            "the table's page in a copy of more is taken again"
+        );
+        // A page taken before and changed since is taken whole.
+        assert_eq!(
+            crate::watch::parts_written(&[(page, quiet.0)]),
+            vec![u16::MAX]
+        );
+        // The quick answers do not speak for it.
+        assert_eq!(
+            crate::watch::nothing_new_quick(heap, heap + 2 * PAGE, u64::MAX),
+            Some(false)
+        );
+        assert!(!crate::watch::nothing_new(
+            heap,
+            heap + 2 * PAGE,
+            page,
+            &[u64::MAX, u64::MAX],
+            u64::MAX
+        ));
+        assert!(crate::watch::asked(heap, heap + PAGE).is_none());
+
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, false);
+        crate::watch::title_memory_unmapping(pool, 2 * PAGE);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool as *mut _,
+            });
+            CloseHandle(section);
+            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
