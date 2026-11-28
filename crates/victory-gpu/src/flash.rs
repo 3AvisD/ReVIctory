@@ -43,6 +43,15 @@
 //! branch, frond, palm): each such pipeline is logged when first seen, and
 //! flagged ones are marked `[veg]`.
 //!
+//! Direct draws and mesh dispatches are counted by pipeline too (their
+//! counts as the title gave them): a pipeline whose direct work falls the
+//! same way in a frame that issued as many direct calls is logged apart, as
+//! work the title's CPU side left out (which points at what it read back).
+//! Flagged frames carry their time (`crate::host::now_ms`, as the pop
+//! watch's, `VICTORY_POP_WATCH`): a blip the pop watch saw with no flag near
+//! it ran its usual work, so its cause is in what the work read (instance
+//! data, views, textures), not in the culling's counts.
+//!
 //! The frame recorder cannot be armed for a flagged frame: a flag is known
 //! some frames after the frame ran, and the recorder starts a few frames
 //! after its trigger, once per process. So there is no capture switch.
@@ -541,6 +550,8 @@ struct FrameAgg {
     direct: HashMap<usize, PipeAgg>,
     direct_draws: u64,
     looked: bool,
+    /// When it was first noted (`crate::host::now_ms`, as the pop watch's times).
+    ms: u64,
 }
 
 static FRAMES: Mutex<BTreeMap<u64, FrameAgg>> = Mutex::new(BTreeMap::new());
@@ -554,7 +565,7 @@ fn with_frame(frame: u64, f: impl FnOnce(&mut FrameAgg)) {
     {
         return;
     }
-    f(frames.entry(frame).or_default());
+    f(frames.entry(frame).or_insert_with(|| FrameAgg { ms: crate::host::now_ms(), ..FrameAgg::default() }));
 }
 
 /// A pipeline that ran far less work in a frame than in both neighbours.
@@ -715,8 +726,9 @@ fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
     }
     if !missing.is_empty() {
         tracing::warn!(
-            "flash watch: frame {f}: the title issued far less direct work of {} pipelines than in the frames before and after \
+            "flash watch: frame {f} (at {:.2} s): the title issued far less direct work of {} pipelines than in the frames before and after \
              ({veg_missing} vegetation; direct draws and mesh dispatches {} / {} / {}): its CPU side left them out",
+            n.ms as f64 / 1e3,
             missing.len(),
             b.direct_draws,
             n.direct_draws,
@@ -739,10 +751,11 @@ fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
         return;
     }
     tracing::warn!(
-        "flash watch: frame {f}: {} pipelines ran far less work than in the frames before and after ({veg} vegetation); \
+        "flash watch: frame {f} (at {:.2} s): {} pipelines ran far less work than in the frames before and after ({veg} vegetation); \
          mesh groups {} (before {}, after {}), vertex instances {} ({}, {}), dispatch groups {} ({}, {}); \
          lists {} ({} let go of unsubmitted), executions not read {}, records refused by budgets {} ({}, {}), \
          value waits recorded {} ({} met when recorded; before {}/{}, after {}/{})",
+        n.ms as f64 / 1e3,
         found.len(),
         n.totals[2],
         b.totals[2],
