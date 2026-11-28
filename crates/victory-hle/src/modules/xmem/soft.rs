@@ -624,7 +624,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
         return None;
     }
     let n: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    let [read, written, passed, told_elsewhere, through_other] = victory_gpu::soft_counts();
+    let [read, written, passed] = victory_gpu::soft_counts();
     let (pages, mapped) = {
         let table = table();
         (table.len(), table.values().filter(|e| e.mapped).count())
@@ -633,8 +633,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     Some(format!(
         "streamed pages in our table (VICTORY_SOFT_PAGES={}) per second: {:.0} pages changed ({:.0} of them the same page again) by {:.1} page-mapping copies and {:.1} maps of the title's; \
          {:.1} pages touched and mapped ({:.1} by the title's code, the rest by ours; {:.2} ms in those faults; the GPU side's handler passed {:.1}; {:.1} could not be mapped), {:.1} so mapped unmapped again, \
-         {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write; our GPU side read {:.0} and wrote {:.0} pages through it; \
-         {:.1} pages written through the title's other view of them (its page pool: {:.1} told, {:.1} faulted on a guard set for them); now {} pages in it, {} of them mapped",
+         {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write; our GPU side read {:.0} and wrote {:.0} pages through it; now {} pages in it, {} of them mapped",
         level(),
         per(n[0]),
         per(n[1]),
@@ -651,9 +650,6 @@ pub(super) fn line(secs: f64) -> Option<String> {
         per(n[9]),
         per(read),
         per(written),
-        per(told_elsewhere + through_other),
-        per(told_elsewhere),
-        per(through_other),
         pages,
         mapped
     ))
