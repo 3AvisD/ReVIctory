@@ -1513,6 +1513,13 @@ fn needs_of(order: &mut Order, me: u32, asked: u64) -> Option<Vec<u64>> {
     if !precise() || !order.askers.contains(&me) {
         return None;
     }
+    // No copy asked since this thread's last status: nothing to wait for. (A
+    // range `since + 1..=since` starts after it ends, which BTreeMap::range
+    // panics on: on a title thread, in a function that cannot unwind, that
+    // aborted the process, play-20261127-190134.)
+    if asked <= since {
+        return Some(Vec::new());
+    }
     Some(order.pending.range(since + 1..=asked).filter(|entry| *entry.1 == me).map(|entry| *entry.0).collect())
 }
 
@@ -3560,6 +3567,13 @@ mod tests {
             order.last_entry.insert(me, 2_000_000);
         }
         let need = needs_of(&mut order(), me, n2);
+        // A second status with no copy asked in between waits for nothing
+        // (the range would start after it ends: it panicked, and aborted the
+        // process from a title thread).
+        let again = needs_of(&mut order(), me, n2);
+        if precise() {
+            assert_eq!(again, Some(Vec::new()), "nothing new since the last status");
+        }
         if precise() {
             assert_eq!(need, Some(vec![n2]), "only this thread's copy");
             assert!(!status_ready(n2, need.as_deref()));
