@@ -144,7 +144,6 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            recording.queued_at.store(micros_now(), Relaxed);
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
         }
@@ -210,11 +209,7 @@ pub(crate) fn lane() -> usize {
 /// What a translating thread spends its time on besides translating, for the
 /// line ([`timed`]): making a texture's host copy, making a buffer's (or a
 /// window's), taking staging for an upload, waiting for new memory to be
-/// mapped (inside the others), waiting for the buffer maps' locks; and the
-/// locks it waited for ([`locked`]): a shard of a heap's queue of textures
-/// picked by index, a slot's (`Made`), the map of placed textures, the
-/// runtime's changes of mapping (a texture copied back); and read-back
-/// buffers made by the driver (it waits for the card's paging there).
+/// mapped (inside the others), waiting for the buffer maps' locks.
 #[derive(Clone, Copy)]
 pub(crate) enum Cost {
     Texture,
@@ -222,30 +217,11 @@ pub(crate) enum Cost {
     Staging,
     Mapped,
     Lock,
-    TextureQueue,
-    Slot,
-    Placed,
-    Mapping,
-    ReadBack,
 }
 
 /// Per [`Cost`]: since the last line, times and microseconds, and the
 /// longest.
-static COSTS: [[AtomicU64; 3]; 10] = [const { [const { AtomicU64::new(0) }; 3] }; 10];
-
-/// `m` locked, the wait timed as `cost` on a translating thread when it is
-/// taken by another ([`timed`]; nothing is timed when it is free).
-#[inline]
-pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T> {
-    match m.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _wait = timed(cost);
-            held(m)
-        }
-    }
-}
+static COSTS: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
 
 /// Times the scope it lives in, on a translating thread only.
 pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
@@ -282,18 +258,7 @@ pub(crate) fn translate_here(on: bool) {
 
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
-    const NAMES: [&str; 10] = [
-        "textures made",
-        "buffers made",
-        "staging",
-        "mapped waits (inside those)",
-        "buffer-map lock waits",
-        "texture queue lock waits",
-        "slot lock waits",
-        "placed textures lock waits",
-        "mapping lock waits",
-        "read-back buffers made",
-    ];
+    const NAMES: [&str; 5] = ["textures made", "buffers made", "staging", "mapped waits (inside those)", "buffer-map lock waits"];
     let mut out = String::new();
     for (name, c) in NAMES.iter().zip(&COSTS) {
         let (n, us, most) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed));
@@ -353,30 +318,7 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
     /// When the title submitted it ([`micros_now`]; 0: not yet).
     submitted_at: AtomicU64,
-    /// When it last went among the recordings waiting for a thread
-    /// ([`micros_now`]; 0: never), for [`QUEUED`].
-    queued_at: AtomicU64,
-    /// Microseconds its translation took so far, calls translated, and when
-    /// its first words began to be translated (0: not yet): [`LONGEST`].
-    busy: AtomicU64,
-    calls: AtomicU64,
-    began: AtomicU64,
 }
-
-/// Since the last line, of the recordings translated to their end: the one
-/// that took longest to translate (microseconds on its threads, its calls,
-/// microseconds from its first words translated to its end), and how many
-/// took over [`LONG_LIST_US`]. A recording is translated by one thread at a
-/// time, in order: such a list is what the submitting thread waits for
-/// while the other threads have nothing to do.
-static LONGEST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
-static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
-const LONG_LIST_US: u64 = 8_000;
-/// Since the last line: submitted recordings that waited for a thread
-/// (among [`READY`] or [`URGENT`] after their submission), the microseconds
-/// they waited in all, the most of one. Waits here are what more threads
-/// would take away; the rest of the lateness is translation itself.
-static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[derive(Default)]
 struct Inner {
@@ -402,37 +344,6 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             submitted_at: AtomicU64::new(0),
-            queued_at: AtomicU64::new(0),
-            busy: AtomicU64::new(0),
-            calls: AtomicU64::new(0),
-            began: AtomicU64::new(0),
-        }
-    }
-
-    /// A thread took it to translate: how long it stood waiting for one
-    /// after it was submitted ([`QUEUED`]).
-    fn picked(&self) {
-        let submitted = self.submitted_at.load(Relaxed);
-        if submitted == 0 {
-            return;
-        }
-        let since = submitted.max(self.queued_at.load(Relaxed));
-        let waited = micros_now().saturating_sub(since);
-        QUEUED[0].fetch_add(1, Relaxed);
-        QUEUED[1].fetch_add(waited, Relaxed);
-        QUEUED[2].fetch_max(waited, Relaxed);
-    }
-
-    /// Translated to its end: noted for [`LONGEST`].
-    fn finished(&self) {
-        let busy = self.busy.load(Relaxed);
-        if busy > LONG_LIST_US {
-            LONG_LISTS.fetch_add(1, Relaxed);
-        }
-        let span = micros_now().saturating_sub(self.began.load(Relaxed));
-        let mut longest = held(&LONGEST);
-        if busy > longest.0 {
-            *longest = (busy, self.calls.load(Relaxed), span);
         }
     }
 
@@ -471,15 +382,9 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            if self.began.load(Relaxed) == 0 {
-                self.began.store(micros_now(), Relaxed);
-            }
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(us, Relaxed);
-            self.busy.fetch_add(us, Relaxed);
-            self.calls.fetch_add(calls, Relaxed);
+            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -490,7 +395,6 @@ impl Recording {
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
-                self.finished();
                 let at = self.submitted_at.load(Relaxed);
                 if at != 0 {
                     let late = micros_now().saturating_sub(at);
@@ -574,7 +478,6 @@ fn start() {
                         }
                     }
                 };
-                recording.picked();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -617,15 +520,10 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
-    let queued = [QUEUED[0].swap(0, Relaxed), QUEUED[1].swap(0, Relaxed), QUEUED[2].swap(0, Relaxed)];
-    let longest = std::mem::take(&mut *held(&LONGEST));
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
-         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
-         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {:.1} ms from its first words translated to its end), \
-         {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
-         on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
-         copies of textures back left out for a change of mapping under way {} (VICTORY_TEXBACK_NOWAIT); \
+         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
+         on these threads (all of them, per frame): {}; {}; \
          since the start: big blocks taken from those kept {}, made {}, kept {}, given back {} (VICTORY_BIG_KEEP)",
         s[0],
         s[1] / 1000.0,
@@ -636,19 +534,9 @@ pub(crate) fn line(frames: f64) {
         late[1] as f64 / 1000.0 / frames,
         late[2] as f64 / 1000.0,
         HURRIED.swap(0, Relaxed) as f64 / frames,
-        queued[1] as f64 / 1000.0 / frames,
-        queued[2] as f64 / 1000.0,
-        longest.0 as f64 / 1000.0,
-        longest.1,
-        longest.2 as f64 / 1000.0,
-        LONG_LISTS.swap(0, Relaxed) as f64 / frames,
-        LONG_LIST_US / 1000,
         crate::draw::memo_line(frames),
         costs_line(frames),
         crate::shadow::held_line(frames),
-        crate::host::READ_BACK_COUNTS[0].load(Relaxed),
-        crate::host::READ_BACK_COUNTS[0].load(Relaxed) + crate::host::READ_BACK_COUNTS[1].load(Relaxed),
-        crate::texback::SPENT.load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[0].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[1].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
