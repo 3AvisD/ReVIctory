@@ -387,6 +387,66 @@ fn of_ours(category: &'static str) -> &'static str {
     }
 }
 
+/// A buffer view slot's resource, the byte its view begins at in it, and
+/// its bytes (shader and unordered access views of buffers).
+fn buffer_bytes(s: &Slot) -> Option<(u32, u64, u64)> {
+    if s.described == 0 || s.res == NONE {
+        return None;
+    }
+    // SAFETY: the description lies in the slot unaligned, of its kind.
+    let (format, first, count, stride) = unsafe {
+        match s.kind {
+            slot::SRV => {
+                let d = s.desc.as_ptr().cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned();
+                if d.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+                    return None;
+                }
+                let b = d.Anonymous.Buffer;
+                (d.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride)
+            }
+            slot::UAV => {
+                let d = s.desc.as_ptr().cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned();
+                if d.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+                    return None;
+                }
+                let b = d.Anonymous.Buffer;
+                (d.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride)
+            }
+            _ => return None,
+        }
+    };
+    let element = if stride > 0 {
+        u64::from(stride)
+    } else {
+        crate::resource::element(format).map(|(bytes, _)| bytes)?
+    };
+    Some((s.res, first.checked_mul(element)?, u64::from(count) * element))
+}
+
+/// Whether a slot is a raw buffer view (R32 typeless, the raw flag).
+fn raw_slot(s: &Slot) -> bool {
+    // SAFETY: as in `buffer_bytes`.
+    unsafe {
+        match s.kind {
+            slot::SRV => {
+                let d = s.desc.as_ptr().cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned();
+                d.Format.0 == 39 && d.Anonymous.Buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0
+            }
+            slot::UAV => {
+                let d = s.desc.as_ptr().cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned();
+                d.Format.0 == 39 && d.Anonymous.Buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Where a view heap's raw twins begin (the host layer's heaps of 2,097,152
+/// views; `VICTORY_REPLAY_RAW_VIEWS`).
+fn raw_twins_at() -> u32 {
+    std::env::var("VICTORY_REPLAY_RAW_VIEWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_097_152)
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -1331,6 +1391,37 @@ impl Player {
         }
     }
 
+    /// The raw twin `twin` (slot `at`) of buffer view `main` moved to where
+    /// the view begins, as the host layer moves it (`descriptor::host::move_raw`)
+    /// for a view that does not begin on 16 bytes: the recorded creation is
+    /// the twin from the 16 bytes before, which the host layer changes in its
+    /// slot afterwards. Without it, a replay reads such buffers some bytes
+    /// early (capture-1: the car lamp's per-instance records in one frame of
+    /// two, 4 bytes early, the lamp dull). `VICTORY_REPLAY_MOVED_TWINS=0`:
+    /// as recorded.
+    ///
+    /// # Safety
+    /// `at` is the slot `twin` was just made in, in memory the CPU sees.
+    unsafe fn move_twin(&self, main: &Slot, twin: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+        if std::env::var_os("VICTORY_REPLAY_MOVED_TWINS").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let (Some((res, from, _)), Some((twin_res, start, bytes))) = (buffer_bytes(main), buffer_bytes(twin)) else {
+            return false;
+        };
+        if res != twin_res || !raw_slot(twin) || from <= start || from - start >= 16 {
+            return false;
+        }
+        let Some(o) = self.objects.get(&res) else {
+            return false;
+        };
+        let Ok(bytes) = u32::try_from(bytes) else {
+            return false;
+        };
+        let by = (from - start) as u32;
+        crate::descriptor::host::move_raw(at, o.va + start, bytes, by)
+    }
+
     fn make_descriptors(&mut self) -> Result<()> {
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
@@ -1418,6 +1509,26 @@ impl Player {
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
                 }
+                // Twins moved where their views begin (`move_twin`).
+                let raw = raw_twins_at();
+                let run_slot = |i: u32| -> Option<Slot> {
+                    let k = h.runs.partition_point(|run| run.0 <= i).checked_sub(1)?;
+                    let (first, n, s) = h.runs.get(k)?;
+                    (i - first < *n).then_some(*s)
+                };
+                let mut current: HashMap<u32, Slot> = HashMap::new();
+                let mut moved = 0u64;
+                if !sampler && h.count > raw {
+                    for (first, n, s) in h.runs.iter().filter(|r| r.0 >= raw) {
+                        for i in *first..first + n {
+                            if let Some(main) = run_slot(i - raw)
+                                && self.move_twin(&main, s, at(i))
+                            {
+                                moved += 1;
+                            }
+                        }
+                    }
+                }
                 let mut all = Vec::new();
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
@@ -1425,6 +1536,17 @@ impl Player {
                     for (_, i, s) in &mine {
                         if *i < h.count {
                             self.view(s, at(*i), sampler);
+                            current.insert(*i, *s);
+                        }
+                    }
+                    for (_, i, s) in &mine {
+                        if !sampler && *i >= raw && *i < h.count {
+                            let main = current.get(&(i - raw)).copied().or_else(|| run_slot(i - raw));
+                            if let Some(main) = main
+                                && self.move_twin(&main, s, at(*i))
+                            {
+                                moved += 1;
+                            }
                         }
                     }
                     if mine.is_empty()
@@ -1471,6 +1593,12 @@ impl Player {
                     all.push(Version { heap, gpu });
                 }
                 made.insert(h.id, (all, step as u64));
+                if moved > 0 {
+                    tracing::info!(heap = h.id, moved, "raw twins moved where their views begin (VICTORY_REPLAY_MOVED_TWINS)");
+                    self.notes.push(format!(
+                        "{moved} raw twins of buffer views moved to where their views begin, as the host layer moves them (VICTORY_REPLAY_MOVED_TWINS=0: as recorded)"
+                    ));
+                }
             }
         }
         self.descriptors = made;
