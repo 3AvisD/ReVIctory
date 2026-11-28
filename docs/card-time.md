@@ -305,7 +305,12 @@ render target or buffer holding one, an input) gives no number where the
 console gives 0; so do products that overflow in sums of finite values.
 Capture-2 shows no such case, but one frame proves little: **off by default**,
 not in `-Fast`. The default translation is unchanged (byte for byte for the
-1,811 programs), so the translator's version stays 6.
+1,811 programs), so the translator's version stays 6. With
+`VICTORY_LEGACY_MUL=data` the 19,112 programs of `known-shaders.bin` all
+translate, validate and make a pipeline (`translate --validate --pipelines`);
+the ISA tests run the `or` form too, and
+`legacy_products_test_the_factors_each_form_asks` checks on the card that 0
+times `1 / 0` stays 0 with `data`.
 
 To try it in game (its translations are cached under a key of their own):
 
