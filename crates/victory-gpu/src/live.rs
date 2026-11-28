@@ -184,6 +184,19 @@ pub(crate) static OVERLAY_SCALE: LiveF32 = LiveF32::new("VICTORY_OVERLAY_SCALE",
     env_f32("VICTORY_OVERLAY_SCALE").filter(|v| (0.25..=4.0).contains(v)).unwrap_or(1.0)
 });
 
+/// The startup card (`VICTORY_STARTUP_CARD` if set; else what the menu
+/// saved last; on by default). Saved when changed in the menu.
+pub(crate) static STARTUP_CARD: LiveBool = LiveBool::new("VICTORY_STARTUP_CARD", || {
+    match std::env::var_os("VICTORY_STARTUP_CARD") {
+        Some(v) => v != "0",
+        None => crate::overlay::saved("startup_card").is_none_or(|v| v != "0"),
+    }
+});
+
+fn startup_card_changed() {
+    crate::overlay::save("startup_card", if STARTUP_CARD.get() { "1" } else { "0" });
+}
+
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
@@ -242,7 +255,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 13] = [
+    static ENTRIES: [Entry; 14] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -333,6 +346,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "The HUD's and the menu's size (it also follows the picture's height).",
             kind: number(&OVERLAY_SCALE, 0.5, 3.0, 2, "×"),
             apply: None,
+        },
+        Entry {
+            group: "Overlay",
+            label: "Startup card",
+            description: "The small card at the top right that says what the start is doing (shaders, pipelines, the game loading). Remembered for the next runs.",
+            kind: Kind::Bool(&STARTUP_CARD),
+            apply: Some(startup_card_changed),
         },
     ];
     &ENTRIES

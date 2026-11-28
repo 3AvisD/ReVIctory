@@ -588,7 +588,10 @@ impl Panel {
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
-            if let Some(startup) = &startup {
+            // (Switched off in the menu: gone at once.)
+            if let Some(startup) = &startup
+                && crate::live::STARTUP_CARD.get()
+            {
                 ui::startup_card(ctx, startup);
             }
             if hud {

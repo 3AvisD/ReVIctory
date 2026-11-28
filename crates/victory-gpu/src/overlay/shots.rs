@@ -264,8 +264,9 @@ fn the_startup_card_is_drawn_and_written() {
             [rgb[i], rgb[i + 1], rgb[i + 2]]
         };
         assert_eq!(at(10, 10), [0, 0, 0], "the rest of the screen is left");
-        let lit = (0..width).flat_map(|x| (700..height).map(move |y| (x, y))).filter(|&(x, y)| at(x, y)[0] > 120).count();
-        assert!(lit > 500, "the card is drawn in the lower third: {lit} bright pixels");
+        assert_eq!(at(width / 2, height - 10), [0, 0, 0], "nothing in the lower middle");
+        let lit = (width * 3 / 4..width).flat_map(|x| (0..height / 4).map(move |y| (x, y))).filter(|&(x, y)| at(x, y)[0] > 120).count();
+        assert!(lit > 300, "the card is drawn in the top right corner: {lit} bright pixels");
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).unwrap();
             let path = folder.join(format!("overlay-{name}.png"));

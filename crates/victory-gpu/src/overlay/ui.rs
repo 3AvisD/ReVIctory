@@ -1058,12 +1058,11 @@ pub(crate) fn startup_caches(s: &Startup) -> (&'static str, Color32) {
     }
 }
 
-/// The startup card, centred in the lower third.
+/// The startup card, small, in the top right corner.
 pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
-    let screen = ctx.content_rect();
     let time = ctx.input(|i| i.time) as f32;
     egui::Area::new(egui::Id::new("victory startup"))
-        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -screen.height() * 0.16))
+        .anchor(Align2::RIGHT_TOP, vec2(-20.0, 20.0))
         .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -1071,23 +1070,23 @@ pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
             egui::Frame::new()
                 .fill(Color32::from_rgba_premultiplied(8, 9, 18, 215))
                 .stroke(Stroke::new(1.0f32, gray_alpha(255, 18)))
-                .corner_radius(14.0)
-                .inner_margin(Margin::symmetric(18, 14))
+                .corner_radius(10.0)
+                .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.set_width(460.0);
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.set_width(300.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
-                        let (mark, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                        let (mark, _) = ui.allocate_exact_size(vec2(3.0, 13.0), Sense::hover());
                         vertical_gradient(ui.painter(), mark, PINK, ORANGE);
-                        ui.label(RichText::new("Starting ReVIctory").size(16.0).color(TEXT));
+                        ui.label(RichText::new("Starting ReVIctory").size(13.0).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let t = s.elapsed.max(0.0) as u32;
-                            ui.label(RichText::new(format!("{}:{:02}", t / 60, t % 60)).size(14.0).color(DIM));
+                            ui.label(RichText::new(format!("{}:{:02}", t / 60, t % 60)).size(12.0).color(DIM));
                         });
                     });
                     let (text, progress) = startup_step(s);
-                    ui.label(RichText::new(text).size(13.5).color(TEXT));
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+                    ui.label(RichText::new(text).size(11.5).color(TEXT));
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(rect, 2.5, gray_alpha(255, 16));
                     match progress {
@@ -1115,11 +1114,11 @@ pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
                             s.pipelines_ready,
                             s.data as f64 / 1e9
                         ))
-                        .size(11.0)
+                        .size(10.0)
                         .color(FAINT),
                     );
                     let (caches, color) = startup_caches(s);
-                    ui.label(RichText::new(caches).size(11.0).color(color));
+                    ui.label(RichText::new(caches).size(10.0).color(color));
                 });
         });
 }

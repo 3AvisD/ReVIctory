@@ -34,10 +34,40 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Whether a card says what the start is doing, from the first present
-/// until the title draws its world (`VICTORY_STARTUP_CARD`, on unless `0`).
+/// until the title draws its world (`VICTORY_STARTUP_CARD`, `0` or `1`; else
+/// what the menu's "Startup card" saved last ([`saved`]); on by default).
 pub(crate) fn startup_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    enabled() && *ON.get_or_init(|| std::env::var_os("VICTORY_STARTUP_CARD").is_none_or(|v| v != "0"))
+    enabled() && crate::live::STARTUP_CARD.get()
+}
+
+/// The overlay's settings kept from run to run: `key=value` lines in
+/// `%LOCALAPPDATA%\victory\overlay.txt`.
+fn settings_file() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("victory").join("overlay.txt"))
+}
+
+/// The value saved for `key`, if any.
+pub(crate) fn saved(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings_file()?).ok()?;
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_owned())
+    })
+}
+
+/// Saves `key=value`, keeping the other keys.
+pub(crate) fn save(key: &str, value: &str) {
+    let Some(path) = settings_file() else { return };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> =
+        old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(str::to_owned).collect();
+    lines.push(format!("{key}={value}"));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
+        tracing::warn!(error = %e, path = %path.display(), "overlay: the settings could not be saved");
+    }
 }
 
 /// The HUD is shown.
