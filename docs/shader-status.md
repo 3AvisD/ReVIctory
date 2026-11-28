@@ -163,7 +163,7 @@ those are more likely outside the translator (streaming, the host's states,
 textures not yet resident).
 
 Known approximations still in the translator (each marked `shortcut:` in
-`emit/lower.rs`): implicit-gradient samples in compute read level 0 unless
+`emit/lower.rs` and `emit/valu.rs`): implicit-gradient samples in compute read level 0 unless
 `VICTORY_CS_DERIVATIVES=1`; a quad read inside a branch from a lane that left
 it reads what the host gives (the console reads the stale register); DPP from
 a lane outside EXEC reads its value where the hardware (FI=0) treats it as
