@@ -2758,6 +2758,11 @@ impl HostHeap {
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        // The runtime's table of streamed pages: pages another view of which
+        // was opened, or could not be guarded, are looked at once a frame,
+        // and what changed is told here before the notes are taken
+        // (`crate::soft::each_frame`).
+        crate::soft::each_frame();
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {

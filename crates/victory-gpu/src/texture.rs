@@ -1443,6 +1443,13 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
+        if alone {
+            // Filled once, asking nothing: the other views of the runtime's
+            // table's pages in it (the title's pool) are guarded all the
+            // same, so that a write through them makes it due again
+            // (`crate::soft::guard_for_upload`).
+            crate::soft::guard_for_upload(start, start + size);
+        }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;

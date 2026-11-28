@@ -641,7 +641,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
         "streamed pages in our table (VICTORY_SOFT_PAGES={}) per second: {:.0} pages changed ({:.0} of them the same page again) by {:.1} page-mapping copies and {:.1} maps of the title's; \
          {:.1} pages touched and mapped ({:.1} by the title's code, the rest by ours; {:.2} ms in those faults; the GPU side's handler passed {:.1}; {:.1} could not be mapped), {:.1} so mapped unmapped again, \
          {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write; our GPU side read {:.0} and wrote {:.0} pages through it \
-         (reads that found only zeros {:.0}, {:.0} of them of pages never committed); {:.1} pages written through the title's other view of them (its page pool: {:.1} told, {:.1} faulted on a guard set for them); {:.1} pages put in it in memory only the GPU uses; now {} pages in it, {} of them mapped",
+         (reads that found only zeros {:.0}, {:.0} of them of pages never committed); pages in it changed by writes told or done at an address of theirs {:.1}, whose other view (its page pool) was opened for writing {:.1}; {:.1} pages put in it in memory only the GPU uses; now {} pages in it, {} of them mapped",
         level(),
         per(n[0]),
         per(n[1]),
@@ -660,7 +660,6 @@ pub(super) fn line(secs: f64) -> Option<String> {
         per(written),
         per(n[12] + n[13]),
         per(n[12]),
-        per(told_elsewhere + through_other),
         per(told_elsewhere),
         per(through_other),
         per(gpu_only),
