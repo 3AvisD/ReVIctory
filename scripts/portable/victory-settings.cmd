@@ -1,6 +1,6 @@
 @echo off
-rem The settings scripts\play.ps1 -Fast -Stream plays with (keep in step with it); the
-rem word softpages of victory-play.cmd adds what -SoftPages does.
+rem The settings scripts\play.ps1 plays with by default (-Fast -Stream; keep in step with
+rem it); victory-play.cmd adds what -SoftPages does unless given the word nosoftpages.
 rem Called by victory-play.cmd and victory-shaders.cmd; not meant to be run alone.
 
 rem Where the game is: the folder these files are in.

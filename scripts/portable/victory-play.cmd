@@ -18,11 +18,10 @@ rem                                  so). The menu (F1, Game settings) turns it 
 rem                                  The game's HUD is kept out of interpolation.
 rem   victory-play.cmd borderless    the whole screen without a frame, the picture at its own
 rem                                  size in the middle (black sides on a wider screen)
-rem   victory-play.cmd softpages     streaming through the software page table (scripts\play.ps1
-rem                                  -SoftPages: VICTORY_SOFT_PAGES=1, with the wide clamp batches
-rem                                  and joined sends played with it). Without it, the streaming
-rem                                  of the build of 2026-11-27 11:55, which loaded textures fast
-rem                                  and never froze (docs/streaming-paths.md).
+rem   Streaming goes through the software page table by default, as scripts\play.ps1 does
+rem   (VICTORY_SOFT_PAGES=1 with the wide clamp batches and joined sends played with it).
+rem   victory-play.cmd nosoftpages   the streaming of the build of 2026-11-27 11:55 instead
+rem                                  (docs/streaming-paths.md); "softpages" is still accepted.
 rem The words go together in any order: victory-play.cmd fsr3 balanced borderless
 setlocal
 if not exist "%~dp0victory.exe" (
@@ -40,12 +39,13 @@ set "FSR_PROFILE=quality"
 set "VICTORY_FSR_VERSION="
 set "VICTORY_FSR_4K="
 set "VICTORY_FSR_FRAMEGEN="
-set "SOFT_PAGES="
+set "SOFT_PAGES=1"
 :words
 if "%~1"=="" goto words_done
 if /i "%~1"=="raytracing" set VICTORY_BVH_BUILDER=1
 if /i "%~1"=="borderless" set VICTORY_BORDERLESS=1
 if /i "%~1"=="softpages" set "SOFT_PAGES=1"
+if /i "%~1"=="nosoftpages" set "SOFT_PAGES="
 if /i "%~1"=="fsr3" set "VICTORY_FSR_VERSION=3"
 if /i "%~1"=="fsr4" set "VICTORY_FSR_VERSION=4"
 if /i "%~1"=="framegen" set "VICTORY_FSR_FRAMEGEN=1"

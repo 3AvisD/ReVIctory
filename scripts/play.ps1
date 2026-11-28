@@ -1,6 +1,8 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # The frame rate is capped at 30 (VICTORY_FRAME_INTERVAL_MS=33.333; 0 uncaps); intro movies are skipped (VICTORY_SKIP_BINK).
+# -Fast, -Stream and -SoftPages (below) are on by default; -NoFast, -NoStream and -NoSoftPages leave one
+# out (-NoSoftPages: the streaming path of 2026-11-27 11:55), and -Safe leaves out all three unless named.
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (quality 2560x1440,
@@ -131,9 +133,12 @@ param(
     [switch]$Borderless,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
+    [switch]$NoFast,
     [switch]$Cbv,
     [switch]$Stream,
+    [switch]$NoStream,
     [switch]$SoftPages,
+    [switch]$NoSoftPages,
     [switch]$Memory,
     [switch]$Log,
     [switch]$StreamLog,
@@ -144,6 +149,16 @@ param(
     [hashtable]$More = @{}
 )
 if ($WarmAll) { $Warm = $true }
+# -Fast, -Stream and -SoftPages are the defaults (2026-11-28: every run is played with them);
+# -NoFast, -NoStream, -NoSoftPages leave one out, -Safe leaves out all three unless named.
+if (-not $Safe) {
+    if (-not $NoFast) { $Fast = $true }
+    if (-not $NoStream) { $Stream = $true }
+    if (-not $NoSoftPages) { $SoftPages = $true }
+}
+if ($NoFast) { $Fast = $false }
+if ($NoStream) { $Stream = $false }
+if ($NoSoftPages) { $SoftPages = $false }
 if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm, -Shaders)."; exit 1 }
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
