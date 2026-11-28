@@ -1244,9 +1244,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
-    // After the page-mapping copies asked before ([`map_aliases_later`]; the
-    // title does not map this way while it streams).
-    wait_aliases();
+    // After the page-mapping copies asked before that change these pages
+    // ([`map_aliases_later`], [`wait_aliases_over`]).
+    wait_aliases_over(base, n * PAGE);
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1267,15 +1267,32 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
-        return address;
-    };
-    let slices: Vec<Option<Slice>> = {
+    let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    // The same pages at the same address as one view shows them now:
+    // nothing to unmap and map again (`VICTORY_MAP_SAME`, on; `0`: both, as
+    // before). Each is a call waiting for the process's address-space lock.
+    if let Some(slices) = &slices
+        && n > 0
+        && map_same()
+        && physical.views.get(&base).is_some_and(|(len, shown)| {
+            *len == n * PAGE
+                && slices.iter().enumerate().all(|(k, s)| {
+                    s.as_ref().is_some_and(|s| Arc::ptr_eq(&s.section, &shown.section) && s.index == shown.index + k)
+                })
+        })
+    {
+        SAME_MAPS.fetch_add(1, Ordering::Relaxed);
+        return address;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
+    unmap(&mut physical, base, n * PAGE);
+    let Some(slices) = slices else {
+        return address;
     };
+    let pages = pages.unwrap_or_default();
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1299,6 +1316,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     address
 }
+
+/// Whether a title map of the pages a view shows already, where it shows
+/// them, is left as it is ([`XMemMapPhysicalPages`]).
+fn map_same() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_SAME").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Title maps left as they were since the copier's last line ([`map_same`]).
+static SAME_MAPS: AtomicU64 = AtomicU64::new(0);
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
@@ -1448,8 +1475,17 @@ static ALIASES_ASKED: AtomicU64 = AtomicU64::new(0);
 static ALIASES_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// Which copies DirectStorage's status entries wait for, and what is done
-/// past [`ALIASES_DONE`] (`VICTORY_ALIAS_PRECISE`, on; `0`: an entry waits for
+/// past [`ALIASES_DONE`] (`VICTORY_ALIAS_PRECISE=1`; off: an entry waits for
 /// every copy asked before it, done in order, as before).
+///
+/// Off by default since play-20261127-194107: black textures (zeros read
+/// through pages not yet showing their new physical pages) came with it.
+/// An entry released before copies of other threads, or before copies that
+/// map a page the title then draws from without a read of its own in the
+/// batch (a move of pages already streamed in), lets our uploads read those
+/// pages too early; matching each read's pages is not enough for the
+/// latter. What it would need first: uploads that wait for, or pass over,
+/// title memory a copy not done yet changes.
 ///
 /// The title's streaming asks the page-mapping copies of a batch, then
 /// enqueues the batch's reads and its status entry, from one thread (image
@@ -1474,6 +1510,10 @@ struct Order {
     last_entry: HashMap<u32, u64>,
     /// Threads that asked a copy.
     askers: std::collections::HashSet<u32>,
+    /// Pages copies not done yet change, with how many of them do; and per
+    /// such copy its pages ([`wait_aliases_over`]).
+    targets: HashMap<usize, u32>,
+    job_targets: HashMap<u64, Vec<usize>>,
 }
 
 static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(|| {
@@ -1483,6 +1523,8 @@ static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(|| {
         needed: Default::default(),
         last_entry: HashMap::new(),
         askers: Default::default(),
+        targets: HashMap::new(),
+        job_targets: HashMap::new(),
     })
 });
 
@@ -1491,7 +1533,7 @@ fn order() -> MutexGuard<'static, Order> {
 }
 
 fn precise() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_PRECISE").is_none_or(|v| v != "0"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_PRECISE").is_some_and(|v| v == "1"));
     *ON
 }
 
@@ -1565,6 +1607,14 @@ fn copies_done(numbers: &[u64]) {
         order.pending.remove(&n);
         order.needed.remove(&n);
         order.done_above.insert(n);
+        for page in order.job_targets.remove(&n).unwrap_or_default() {
+            if let std::collections::hash_map::Entry::Occupied(mut left) = order.targets.entry(page) {
+                *left.get_mut() -= 1;
+                if *left.get() == 0 {
+                    left.remove();
+                }
+            }
+        }
     }
     let mut done = aliases_done();
     while order.done_above.remove(&(done + 1)) {
@@ -1578,10 +1628,16 @@ fn copies_done(numbers: &[u64]) {
 const FOLD_MOST: usize = 4096;
 
 /// Whether copies queued behind the one done that change the same pages are
-/// done with it, each page as the last of them asks (`VICTORY_ALIAS_FOLD`,
-/// on; `0`: each copy on its own).
+/// done with it, each page as the last of them asks (`VICTORY_ALIAS_FOLD=1`;
+/// off: each copy on its own).
+///
+/// Off by default since play-20261127-194107, where black textures came with
+/// it and [`precise`]: our uploads read title memory when the title has seen
+/// a batch done, and a fold shows a page as a later copy leaves it before
+/// that batch's entry is written, where copy by copy an upload in between
+/// saw what the earlier copy mapped.
 fn fold_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_FOLD").is_none_or(|v| v != "0"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_FOLD").is_some_and(|v| v == "1"));
     *ON
 }
 
@@ -1690,6 +1746,50 @@ pub fn wait_aliases() {
         held = moved.wait_timeout(held, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
+
+/// Waits until no page-mapping copy asked before and not done yet changes a
+/// page of `[base, base + len)` (`VICTORY_ALIAS_WAIT_OVER`, on; `0`: until
+/// all copies asked before are done, [`wait_aliases`], as before).
+///
+/// The title's streaming maps a batch's pages one call per page
+/// (`XMemMapPhysicalPagesScatter` with one mapping thread, -Fast) between
+/// the page-mapping copies it asks for the same batch (image +0xf2c470), and
+/// each call waited for every copy asked before it: the copy asked just
+/// before became the title's own wait. In the freeze of
+/// play-20261127-194107 the streaming thread stood 8.6 s of 30 there, beside
+/// 10 s unmapping and 4.7 s mapping its pages, and the status entries it
+/// then enqueued waited 0.6-1.4 s. A map of other pages needs nothing of
+/// those copies: a copy's sources were looked up when it was asked, and the
+/// pages it changes are its own.
+fn wait_aliases_over(base: usize, len: usize) {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_WAIT_OVER").is_none_or(|v| v != "0"));
+    if !*ON {
+        return wait_aliases();
+    }
+    let first = base - base % PAGE;
+    let end = base.saturating_add(len);
+    let busy = || {
+        let order = order();
+        !order.targets.is_empty() && (first..end).step_by(PAGE).any(|page| order.targets.contains_key(&page))
+    };
+    if !busy() {
+        OVER_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let started = std::time::Instant::now();
+    let (lock, moved) = &ALIASES_MOVED;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while busy() {
+        held = moved.wait_timeout(held, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    OVER_WAITS[1].fetch_add(1, Ordering::Relaxed);
+    OVER_WAITS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Since the copier's last line ([`wait_aliases_over`]): title maps that
+/// went on at once, those that waited for a copy of their pages, and the
+/// microseconds they waited.
+static OVER_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Title threads waiting for [`PHYSICAL`] in [`defer_aliases`].
 static TITLE_WANTS_PHYSICAL: AtomicUsize = AtomicUsize::new(0);
@@ -1863,6 +1963,15 @@ fn title_waits_line() {
     let c: [u64; 14] = std::array::from_fn(|i| COPIER[i].swap(0, Ordering::Relaxed));
     let [waiting, aside, superseded, tickets] = victory_gpu::texback_waiting();
     let ms = |us: u64| us as f64 / 1000.0;
+    let over: [u64; 3] = std::array::from_fn(|i| OVER_WAITS[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "the title's maps per second: {:.1} went on beside copies not done yet, {:.1} waited for a copy of their pages, {:.1} ms (VICTORY_ALIAS_WAIT_OVER); \
+         maps of what a page shows already left as they were {:.1} (VICTORY_MAP_SAME)",
+        over[0] as f64 / secs,
+        over[1] as f64 / secs,
+        ms(over[2]) / secs,
+        SAME_MAPS.swap(0, Ordering::Relaxed) as f64 / secs
+    );
     let folds: [u64; 3] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "page-mapping copies beside the title per second: {:.1} folded into the one before them, {:.0} pages that needed no change of their own (VICTORY_ALIAS_FOLD); \
@@ -1991,6 +2100,11 @@ fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             let mut order = order();
             order.pending.insert(number, me);
             order.askers.insert(me);
+            let pages: Vec<usize> = ops.iter().map(|op| op.at).collect();
+            for &page in &pages {
+                *order.targets.entry(page).or_default() += 1;
+            }
+            order.job_targets.insert(number, pages);
         }
         queue.push_back(Job { number, ops });
     }
@@ -2490,6 +2604,18 @@ fn copy_outside<Changing>(mut physical: MutexGuard<'static, Physical>, changing:
 /// for the system calls one by one are returned.
 fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
     let mut ops = if map_runs() { change_runs(physical, ops) } else { ops };
+    if map_same() {
+        // A page that shows already, alone, the slice asked: left as it is.
+        let before = ops.len();
+        ops.retain(|op| {
+            let Some(slice) = &op.slice else { return true };
+            !physical
+                .views
+                .get(&op.at)
+                .is_some_and(|(len, shown)| *len == PAGE && Arc::ptr_eq(&shown.section, &slice.section) && shown.index == slice.index)
+        });
+        SAME_MAPS.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -3544,6 +3670,32 @@ mod tests {
             assert_eq!(picked_first(&mut queue), base + 20);
             order().needed.retain(|&n| n < base);
         }
+    }
+
+    /// A title map waits only for copies not done yet that change one of its
+    /// pages, and goes on as soon as they are done.
+    #[test]
+    fn a_map_waits_only_for_copies_of_its_pages() {
+        let _alone = copier_tests();
+        // A copy not done yet of a page far from any real one.
+        let page = 0x7ff0_0000_0000usize;
+        order().targets.insert(page, 1);
+        let started = std::time::Instant::now();
+        wait_aliases_over(page + PAGE, 4 * PAGE);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "other pages go on at once");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                wait_aliases_over(page, PAGE);
+                done.load(Ordering::Acquire)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        done.store(true, Ordering::Release);
+        order().targets.remove(&page);
+        ALIASES_MOVED.1.notify_all();
+        assert!(waiter.join().unwrap(), "it waited until the copy was done");
     }
 
     fn picked_first(queue: &mut std::collections::VecDeque<Job>) -> u64 {
