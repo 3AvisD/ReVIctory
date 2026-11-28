@@ -3353,16 +3353,9 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 /// physical pages, which the title (or a read into it) writes. Here those
 /// views are guarded on the table pages' behalf, noted aliased, so that a
 /// write through one opens it ([`open_given`]) and stamps the table's page.
-///
-/// Returns the table pages (addresses) to take as written now: those a view
-/// of which could not be guarded (so at each asking until it can be), and
-/// those a view of which was not guarded until now. A view is open after a
-/// write to it faulted, and stays open while it rests ([`Guards::rests`])
-/// or the kernel writes it: what the title wrote there meanwhile faulted on
-/// nothing, and only the first write stamped the table's page. As [`guard`]
-/// tells a block it makes read-only as written, so is the table's page whose
-/// view is made read-only again. With view guarding off
-/// (`VICTORY_VIEW_GUARD=0`), nothing.
+/// Returns the table pages (addresses) a view of which could not be guarded
+/// (taken as written at each asking until it can be). With view guarding
+/// off (`VICTORY_VIEW_GUARD=0`), nothing.
 pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
     let pairs: Vec<(usize, Vec<usize>)> = elsewhere(start, end.saturating_sub(start))
         .into_iter()
@@ -3372,19 +3365,15 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
         return Vec::new();
     }
     install();
-    let mut written = Vec::new();
+    let mut uncovered = Vec::new();
     let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
         for (page, others) in &pairs {
-            let mut kept = true;
+            let mut covered = true;
             for &other in others {
-                let block = other / BLOCK;
-                // Read-only since before (or a page of the table itself,
-                // which faults): nothing came through it unseen.
-                let guarded = g.protected.contains(block) || crate::soft::any(block * BLOCK, (block + 1) * BLOCK);
-                kept &= protect_alias(g, block, claims.as_deref_mut()) && guarded;
+                covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
             }
-            if !kept {
-                written.push(*page);
+            if !covered {
+                uncovered.push(*page);
             }
         }
     };
@@ -3396,7 +3385,7 @@ pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
         let g = guards_timed();
         each(&g, None);
     }
-    written
+    uncovered
 }
 
 /// The runtime mapped `[at, at + len)`, a page its table showed, at a
