@@ -70,8 +70,10 @@ pub(crate) enum Read {
     /// A range of a copy of title memory: the copy, address, bytes, and
     /// what reads it.
     Copy(Arc<Shadow>, usize, usize, What),
-    /// A range the card reads in place: address, bytes.
-    InPlace(usize, usize),
+    /// A range the card reads in place: address, bytes, and what reads it
+    /// (`VICTORY_WATCH_MOTION` follows these too: a face's controls are
+    /// read in place, 2026-11-28).
+    InPlace(usize, usize, What),
     /// The memory of a texture: address, bytes.
     Texture(usize, usize),
     /// A texture's view in a descriptor slot of a table the draw reads.
@@ -122,7 +124,7 @@ impl Read {
     }
     fn place(&self) -> (usize, usize) {
         match self {
-            Read::Copy(_, a, n, _) | Read::InPlace(a, n) | Read::Texture(a, n) => (*a, *n),
+            Read::Copy(_, a, n, _) | Read::InPlace(a, n, _) | Read::Texture(a, n) => (*a, *n),
             Read::Slot(s) => (s.heap ^ (s.index as usize) << 1, 1),
         }
     }
@@ -288,13 +290,13 @@ fn look(taken: Vec<(u64, Read)>) {
                 }
                 (from, (to - from).min(1 << 20))
             }
-            Read::InPlace(a, n) => (*a, (*n).min(1 << 20)),
+            Read::InPlace(a, n, _) => (*a, (*n).min(1 << 20)),
             Read::Texture(a, n) => (*a, (*n).min(64 << 10)),
             Read::Slot(_) => continue,
         };
         let mut title = vec![0u8; n];
         crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, n, false);
-        if let Read::Copy(_, _, _, what) = &read
+        if let Read::Copy(_, _, _, what) | Read::InPlace(_, _, what) = &read
             && motion_on()
         {
             note_motion(frame, what, &title);
@@ -1209,8 +1211,8 @@ mod tests {
             turns.fill(byte);
             let list = List { _other: [0; 4], watched: Noted::default() };
             // The same read twice in one list is noted once.
-            list.watched.note(frame, vec![Read::InPlace(a, 256), Read::InPlace(a, 256)]);
-            list.watched.note(frame, vec![Read::InPlace(b, 256)]);
+            list.watched.note(frame, vec![Read::InPlace(a, 256, What::default()), Read::InPlace(a, 256, What::default())]);
+            list.watched.note(frame, vec![Read::InPlace(b, 256, What::default())]);
             let sent = Box::new(list);
             let taken = sent.watched.take();
             assert_eq!(taken.len(), 2);
@@ -1220,8 +1222,8 @@ mod tests {
         }
         // Noted frames ago and never sent: let go at the next note.
         let stale = Noted::default();
-        stale.note(10, vec![Read::InPlace(a, 256)]);
-        stale.note(30, vec![Read::InPlace(b, 256)]);
+        stale.note(10, vec![Read::InPlace(a, 256, What::default())]);
+        stale.note(30, vec![Read::InPlace(b, 256, What::default())]);
         assert_eq!(stale.take().iter().map(|(f, r)| (*f, r.place())).collect::<Vec<_>>(), vec![(30, (b, 256))]);
         let after = COUNTS.each_ref().map(|p| p[1].each_ref().map(|c| c.load(Relaxed)));
         let d = |p: usize, k: usize| after[p][k] - before[p][k];

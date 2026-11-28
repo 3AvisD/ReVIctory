@@ -1888,7 +1888,7 @@ impl State {
             let shadow = crate::shadow::find(address, len.max(1))?;
             let len = len.min(shadow.left(address));
             Some(if shadow.in_place() {
-                Read::InPlace(address as usize, len as usize)
+                Read::InPlace(address as usize, len as usize, what)
             } else {
                 Read::Copy(shadow, address as usize, len as usize, what)
             })
@@ -1954,7 +1954,7 @@ impl State {
                                 }
                             } else if let Some(read) = crate::descriptor::host::buffer_copy_with(&view, |shadow, address, len| {
                                 if shadow.in_place() {
-                                    Read::InPlace(address as usize, len as usize)
+                                    Read::InPlace(address as usize, len as usize, what_of(&view))
                                 } else {
                                     Read::Copy(shadow.clone(), address as usize, len as usize, what_of(&view))
                                 }
