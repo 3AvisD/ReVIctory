@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -1474,17 +1474,9 @@ fn physical_for_title() -> MutexGuard<'static, Physical> {
 /// fps; the title "had not submitted" 48 ms of each 140 ms frame) the render
 /// thread stood there 44 % of the wall time, a third of the copier's
 /// 66 % in its system calls; it is nowhere in steady driving.
-///
-/// Off unless `VICTORY_ALIAS_YIELD=1` now: standing aside (and groups of 8
-/// pages) halved the copier's pace, every status entry of DirectStorage
-/// waits for the copies asked before it, and the title, waiting for those
-/// entries, froze for seconds while driving fast (play-20261127-165235:
-/// entries held 1.1-1.2 s; the A/B run play-20261127-170032 without both:
-/// 195 ms at worst). The groups are now small only when nothing waits for
-/// the copier ([`group_now`]).
 fn make_way_for_title() {
     const YIELD_MOST: std::time::Duration = std::time::Duration::from_millis(2);
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_YIELD").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_YIELD").is_none_or(|v| v != "0"));
     if !*ON || TITLE_WANTS_PHYSICAL.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -1495,18 +1487,17 @@ fn make_way_for_title() {
     TITLE_WAITS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
-/// Pages the copier changes per hold of [`PHYSICAL`] while a title thread
-/// waits for that lock and nothing waits for the copier ([`group_now`];
-/// `VICTORY_ALIAS_GROUP`, 1 to [`GROUP`], [`ALIAS_GROUP`] unless set; 64:
-/// always groups of 64, as before).
+/// Pages the copier changes per hold of [`PHYSICAL`] (`VICTORY_ALIAS_GROUP`,
+/// 1 to [`GROUP`]; [`ALIAS_GROUP`] unless set; 64: the groups of before): a
+/// title thread that wants the lock meanwhile waits for at most one such
+/// group.
 ///
 /// With 64 a group of system calls took 30-58 ms while the world streamed
 /// in, and the render thread waited for the page lock 36-50 ms of every
-/// second (play-20261127-160407). With 8 always (play-20261127-160853) 5-10
-/// ms, but the copier went at half its pace or less, its small holds taking
-/// turns with the title's own groups of 64, and DirectStorage's status
-/// entries, each written only once the copies asked before it are done,
-/// waited for it for seconds (play-20261127-165235).
+/// second, the longest 30-58 ms, standing aside between groups or not (run
+/// play-20261127-160407: median 27.9 fps, the latest list 79 ms late). With
+/// 8 (play-20261127-160853, the same build): 5-10 ms a second, the longest
+/// 12-32 ms, the latest list 16.8 ms late, median 35.2 fps.
 fn alias_group() -> usize {
     static N: LazyLock<usize> = LazyLock::new(|| {
         std::env::var("VICTORY_ALIAS_GROUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(ALIAS_GROUP).clamp(1, GROUP)
@@ -1516,53 +1507,6 @@ fn alias_group() -> usize {
 
 /// [`alias_group`] unless set.
 const ALIAS_GROUP: usize = 8;
-
-/// The highest copy (by its number, [`ALIASES_ASKED`]) a DirectStorage status
-/// entry was held for ([`status_waits_for`]).
-static STATUS_WANTS: AtomicU64 = AtomicU64::new(0);
-
-/// A status entry is held until copy `number` is done (`dstorage`'s flush).
-pub(crate) fn status_waits_for(number: u64) {
-    STATUS_WANTS.fetch_max(number, Ordering::AcqRel);
-}
-
-/// Whether the copier stands with nothing to do (waiting for a copy to be
-/// asked), for `dstorage`'s count of entries held while it does: there
-/// should be none.
-pub(crate) fn copier_idle() -> bool {
-    COPIER_IDLE.load(Ordering::Acquire)
-}
-
-static COPIER_IDLE: AtomicBool = AtomicBool::new(true);
-
-/// Pages the copier changes in its next hold of the page lock, doing copy
-/// `number`: [`GROUP`] while anything waits for it (a status entry held for
-/// this copy or a later one, or copies queued behind it), so that it goes
-/// at its full pace; [`alias_group`] while only a title thread waits for the
-/// lock, so that it does not wait long.
-fn group_now(number: u64) -> usize {
-    let waited_for = STATUS_WANTS.load(Ordering::Acquire) >= number || ALIASES_ASKED.load(Ordering::Acquire) > number;
-    if !waited_for && TITLE_WANTS_PHYSICAL.load(Ordering::Acquire) > 0 {
-        COPIER[6].fetch_add(1, Ordering::Relaxed);
-        alias_group()
-    } else {
-        COPIER[7].fetch_add(1, Ordering::Relaxed);
-        GROUP
-    }
-}
-
-/// The copier since its last line, by index: 0 copies done, 1 their pages,
-/// 2 microseconds they took in all, 3 the longest one's and 4 its pages,
-/// 6 small groups and 7 groups of [`GROUP`], 8 microseconds changing pages
-/// (`change`, the system calls and their notes), 9 waiting for the page lock
-/// and 10 for the mapping lock (`title_memory_remapping`), 11 the most copies
-/// queued at once, 12 status entries found held for copies while the copier
-/// had nothing to do.
-static COPIER: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
-
-fn timed_us(started: std::time::Instant) -> u64 {
-    started.elapsed().as_micros() as u64
-}
 
 /// Says what [`TITLE_WAITS`] counted, every five seconds or so (called by the
 /// copier after each copy).
@@ -1580,41 +1524,15 @@ fn title_waits_line() {
     }
     *last = Some(now);
     let n: [u64; 4] = std::array::from_fn(|i| TITLE_WAITS[i].swap(0, Ordering::Relaxed));
-    let c: [u64; 14] = std::array::from_fn(|i| COPIER[i].swap(0, Ordering::Relaxed));
-    let [waiting, aside, superseded, tickets] = victory_gpu::texback_waiting();
-    let ms = |us: u64| us as f64 / 1000.0;
-    tracing::info!(
-        "page-mapping copies beside the title (VICTORY_ASYNC_ALIAS) per second: {:.1} copies of {:.0} pages, the copier busy {:.0} ms with them \
-         ({:.0} ms changing pages, {:.1} ms waiting for the page lock, {:.1} ms for the mapping lock); the longest copy {:.0} ms ({} pages), \
-         at most {} copies queued; groups of {} pages {:.1}, small ones ({} pages, a title thread waiting and nothing waiting for the copier) {:.1}; \
-         status entries found held for copies while the copier had nothing to do {} (should be 0); \
-         the title's threads waited for the page lock {:.1} times, {:.2} ms (the longest {:.2} ms since the last line); the copier stood aside for them {:.2} ms (VICTORY_ALIAS_YIELD); \
-         textures copied back waiting for the mapping lock now {waiting} (handed aside {aside}, replaced by a newer copy {superseded} since the start), tickets kept {tickets}",
-        c[0] as f64 / secs,
-        c[1] as f64 / secs,
-        ms(c[2]) / secs,
-        ms(c[8]) / secs,
-        ms(c[9]) / secs,
-        ms(c[10]) / secs,
-        ms(c[3]),
-        c[4],
-        c[11],
-        GROUP,
-        c[7] as f64 / secs,
-        alias_group(),
-        c[6] as f64 / secs,
-        c[12],
-        n[0] as f64 / secs,
-        n[1] as f64 / 1000.0 / secs,
-        n[2] as f64 / 1000.0,
-        n[3] as f64 / 1000.0 / secs
-    );
-}
-
-/// `dstorage` found a status entry held for copies while the copier had
-/// nothing to do ([`copier_idle`]).
-pub(crate) fn held_while_idle() {
-    COPIER[12].fetch_add(1, Ordering::Relaxed);
+    if n[0] > 0 || n[3] > 0 {
+        tracing::info!(
+            "page-mapping copies beside the title (VICTORY_ASYNC_ALIAS) per second: the title's threads waited for the page lock {:.1} times, {:.2} ms (the longest {:.2} ms since the last line); the copier stood aside for them {:.2} ms (VICTORY_ALIAS_YIELD)",
+            n[0] as f64 / secs,
+            n[1] as f64 / 1000.0 / secs,
+            n[2] as f64 / 1000.0,
+            n[3] as f64 / 1000.0 / secs
+        );
+    }
 }
 
 /// [`map_aliases`], done by a thread of ours after it returns
@@ -1689,42 +1607,20 @@ fn alias_mapper() {
             loop {
                 match queue.pop_front() {
                     Some(job) => break job,
-                    None => {
-                        COPIER_IDLE.store(true, Ordering::Release);
-                        queue = work.wait(queue).unwrap_or_else(|e| e.into_inner());
-                    }
+                    None => queue = work.wait(queue).unwrap_or_else(|e| e.into_inner()),
                 }
             }
         };
-        COPIER_IDLE.store(false, Ordering::Release);
-        let queued = ALIASES_ASKED.load(Ordering::Acquire).saturating_sub(number) + 1;
-        COPIER[11].fetch_max(queued, Ordering::Relaxed);
-        let job_started = std::time::Instant::now();
-        let pages = ops.len() as u64;
         let _costed = Costed::begin(None);
         let mut ops = ops.into_iter().peekable();
         let mut ok = true;
         while ops.peek().is_some() {
-            let group: Vec<Op> = ops.by_ref().take(group_now(number)).collect();
+            let group: Vec<Op> = ops.by_ref().take(alias_group()).collect();
             let _busy = Busy::begin();
             make_way_for_title();
-            let asked = std::time::Instant::now();
             let mut physical = physical();
-            COPIER[9].fetch_add(timed_us(asked), Ordering::Relaxed);
-            let asked = std::time::Instant::now();
             let _changing = victory_gpu::title_memory_remapping();
-            COPIER[10].fetch_add(timed_us(asked), Ordering::Relaxed);
-            let calls = std::time::Instant::now();
             ok &= change(&mut physical, group);
-            COPIER[8].fetch_add(timed_us(calls), Ordering::Relaxed);
-        }
-        let us = timed_us(job_started);
-        COPIER[0].fetch_add(1, Ordering::Relaxed);
-        COPIER[1].fetch_add(pages, Ordering::Relaxed);
-        COPIER[2].fetch_add(us, Ordering::Relaxed);
-        if us > COPIER[3].load(Ordering::Relaxed) {
-            COPIER[3].store(us, Ordering::Relaxed);
-            COPIER[4].store(pages, Ordering::Relaxed);
         }
         if !ok {
             static ONCE: std::sync::Once = std::sync::Once::new();

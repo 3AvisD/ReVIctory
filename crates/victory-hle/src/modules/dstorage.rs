@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
@@ -571,14 +571,6 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
-    /// Since the last summary: microseconds with reads waiting while a
-    /// worker stood idle, and with a start refused for staging until the
-    /// next start; when this was last looked at, and since when starts are
-    /// refused ([`Lanes::tick`]).
-    queued_idle_us: u64,
-    starved_us: u64,
-    ticked: Option<std::time::Instant>,
-    starved_since: Option<std::time::Instant>,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -638,10 +630,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; 3],
                     done: Default::default(),
                     refused: 0,
-                    queued_idle_us: 0,
-                    starved_us: 0,
-                    ticked: None,
-                    starved_since: None,
                     bcpack: Default::default(),
                     since: None,
                 }),
@@ -892,9 +880,7 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
-            IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            IDLE_WORKERS.fetch_sub(1, Ordering::Relaxed);
             continue;
         };
         drop(lanes);
@@ -918,24 +904,7 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
-/// Workers standing in `work`'s wait for something to start.
-static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
 impl Lanes {
-    /// At every start, finish and submission: the time since the last one
-    /// counts as reads waiting while a worker stood idle if both were so
-    /// (`queued_idle_us`, for the 5-second line: reads queued with workers
-    /// idle and no staging refusal behind it would be a start not made).
-    fn tick(&mut self) {
-        let now = std::time::Instant::now();
-        if let Some(last) = self.ticked.replace(now)
-            && IDLE_WORKERS.load(Ordering::Relaxed) > 0
-            && self.lanes.values().any(|l| !l.reads.is_empty())
-        {
-            self.queued_idle_us += now.duration_since(last).as_micros() as u64;
-        }
-    }
-
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
@@ -966,8 +935,6 @@ impl Lanes {
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
-                staging_starved_ms = std::mem::take(&mut self.starved_us) / 1000,
-                queued_with_idle_workers_ms = std::mem::take(&mut self.queued_idle_us) / 1000,
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -984,7 +951,6 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        self.tick();
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
@@ -997,11 +963,7 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
-            self.starved_since.get_or_insert_with(std::time::Instant::now);
             return None;
-        }
-        if let Some(since) = self.starved_since.take() {
-            self.starved_us += since.elapsed().as_micros() as u64;
         }
         lane.reads.pop_front();
         lane.running.insert(seq);
@@ -1021,7 +983,6 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
-        self.tick();
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -1035,7 +996,6 @@ impl Lanes {
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
     fn submit(&mut self, id: u64, early: bool) {
-        self.tick();
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -1101,14 +1061,10 @@ impl Lane {
             // The page-mapping copies asked before it, still to be done
             // beside the title: written when they are (`aliases_done_now`).
             if status.aliases > super::xmem::aliases_done() {
-                super::xmem::status_waits_for(status.aliases);
                 if let Some((_, status)) = self.statuses.front_mut()
                     && status.held_us == 0
                 {
                     status.held_us = counts::now_us();
-                    if super::xmem::copier_idle() {
-                        super::xmem::held_while_idle();
-                    }
                 }
                 return;
             }
@@ -2445,10 +2401,6 @@ mod tests {
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
-            queued_idle_us: 0,
-            starved_us: 0,
-            ticked: None,
-            starved_since: None,
             bcpack: Default::default(),
             since: None,
         }
