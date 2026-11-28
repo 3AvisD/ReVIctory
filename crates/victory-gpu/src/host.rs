@@ -1593,6 +1593,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_RT_STAMPS`: timestamps around its ray-tracing
+    /// dispatches ([`rtstamps`]).
+    #[cfg(feature = "diagnostics")]
+    rt: rtstamps::Noted,
     /// A pass of ours was recorded in the middle of the title's commands
     /// (the depth plane's, [`HostList::twin_use`]): it set a pipeline, a
     /// root signature, a target, viewport and scissor of its own, and the
@@ -4218,6 +4222,8 @@ mod torn;
 mod traffic;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
+pub(crate) mod rtstamps;
+#[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
@@ -4691,6 +4697,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                rt: rtstamps::Noted::default(),
             })
         }
     }
@@ -7115,6 +7123,8 @@ impl HostList {
             self.take_coming();
         }
         #[cfg(feature = "diagnostics")]
+        self.rt_close();
+        #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
@@ -7162,6 +7172,8 @@ impl HostList {
         if crate::flash::on() {
             crate::flash::ran(self);
         }
+        #[cfg(feature = "diagnostics")]
+        self.rt_ran();
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
