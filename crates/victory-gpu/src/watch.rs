@@ -159,6 +159,11 @@ pub(crate) fn quick_counts() -> (u64, u64) {
 /// the submission's asking or the blocks' bits know; `Some(false)` if
 /// something would have to be asked; `None` if the pages must be walked.
 pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option<bool> {
+    // Shown by the runtime's table: its changes are known to [`writes`]
+    // alone (`crate::soft`), not to the bits and the journal.
+    if crate::soft::involved(start, end) {
+        return Some(false);
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let known = published(start, end);
     let j = journal();
@@ -391,7 +396,17 @@ impl Held<'_> {
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
+    pages
+        .iter()
+        .map(|&(page, taken)| {
+            // A page the runtime's table changed since (`crate::soft`): all of
+            // it (its notes here may be of what was mapped there before).
+            if crate::soft::stamp_of(page).is_some_and(|w| w > taken) {
+                return WHOLE;
+            }
+            j.notes.parts_since(page, taken)
+        })
+        .collect()
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -1335,6 +1350,10 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    // (The runtime's table's changes are not in the journal: `writes`.)
+    if crate::soft::involved(start, end) {
+        return None;
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
@@ -1346,11 +1365,22 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    // Shown by the runtime's table alone (`crate::soft`): no view to ask
-    // about; its changes are the runtime's notices.
-    if let Some(known) = crate::soft::writes(start, end) {
-        return Some(known);
+    // Shown by the runtime's table (`crate::soft`) in part or whole: no view
+    // to ask about there; its changes are the runtime's notices, put into
+    // what the guards say of the rest.
+    if crate::soft::involved(start, end) {
+        // Alone: nothing else to ask.
+        if let Some(known) = crate::soft::writes(start, end) {
+            return Some(known);
+        }
+        crate::soft::before_merge(start, end);
+        return writes_of_views(start, end, guarded).map(|answer| crate::soft::merge(start, end, answer));
     }
+    writes_of_views(start, end, guarded)
+}
+
+/// [`writes`] as the guards and the kernel answer it.
+fn writes_of_views(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     // Only the GPU uses it: watched, and never written by the title. (No
     // guard is set, nor the kernel asked.)
     if gpu_only(start, end) {
@@ -1474,6 +1504,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    // As in `nothing_new_quick`: the runtime's table is asked by `writes`.
+    if crate::soft::involved(start, end) {
+        return false;
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The bits first, then the journal, as in `writes`.
@@ -2154,6 +2188,8 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     }
     for view in shown.iter().filter(|&&view| view != 0) {
         PUBLISHED.clear(view / BLOCK);
+        // (A page the runtime's table shows: its change is a stamp.)
+        crate::soft::changed_by_alias(*view, BLOCK);
     }
     Beside::Done
 }
@@ -2886,6 +2922,9 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         }
     }
     for &(at, len) in spans {
+        // The runtime's table's pages there or at the same pages elsewhere
+        // (`crate::soft`): not in the journal, stamped.
+        crate::soft::written(at, len);
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
     }
@@ -3303,6 +3342,65 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     false
 }
 
+/// The pages of `[start, end)` the runtime's table shows (`crate::soft`)
+/// are never guarded (nothing is mapped there), so [`cover`] never makes
+/// their other views read-only: the title's page pool, a view of the same
+/// physical pages, which the title (or a read into it) writes. Here those
+/// views are guarded on the table pages' behalf, noted aliased, so that a
+/// write through one opens it ([`open_given`]) and stamps the table's page.
+/// Returns the table pages (addresses) a view of which could not be guarded
+/// (taken as written at each asking until it can be). With view guarding
+/// off (`VICTORY_VIEW_GUARD=0`), nothing.
+pub(crate) fn guard_soft_aliases(start: usize, end: usize) -> Vec<usize> {
+    let pairs: Vec<(usize, Vec<usize>)> = elsewhere(start, end.saturating_sub(start))
+        .into_iter()
+        .filter(|(page, _)| crate::soft::any(*page, page + BLOCK))
+        .collect();
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    install();
+    let mut uncovered = Vec::new();
+    let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
+        for (page, others) in &pairs {
+            let mut covered = true;
+            for &other in others {
+                covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
+            }
+            if !covered {
+                uncovered.push(*page);
+            }
+        }
+    };
+    if port_guard() {
+        let g = guards_timed_shared();
+        let mut claims = Claims::none();
+        each(&g, Some(&mut claims));
+    } else {
+        let g = guards_timed();
+        each(&g, None);
+    }
+    uncovered
+}
+
+/// The runtime mapped `[at, at + len)`, a page its table showed, at a
+/// fault (`crate::soft::title_memory_soft_mapped`): a view from now on.
+/// What the guards noted while nothing was mapped there (absent, a known
+/// hole, its bits) is forgotten, so that it is guarded and asked about as
+/// any view.
+pub(crate) fn soft_page_mapped(at: usize, len: usize) {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let g = guards();
+    let absent: Vec<usize> = g.absent.range(first..last).collect();
+    for block in absent {
+        g.absent.remove(block);
+        g.held.remove(block);
+    }
+    for block in first..last {
+        PUBLISHED.clear(block);
+    }
+}
+
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
@@ -3411,6 +3509,10 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 None => crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect(),
             };
             for other in others {
+                // A page the runtime's table shows (`crate::soft`) is never
+                // guarded itself: this view of its physical page was, on its
+                // behalf ([`guard_soft_aliases`]). Its change is a stamp.
+                crate::soft::changed_by_alias(other * BLOCK, BLOCK);
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
@@ -3467,7 +3569,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    crate::soft::changed(at, len);
+    crate::soft::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3580,8 +3682,10 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     let mode = page_writes();
     let end = at.saturating_add(len);
+    // The runtime's table's pages there and at other addresses of the same
+    // physical pages (`crate::soft`).
+    crate::soft::written(at, len);
     if pages {
-        crate::soft::changed(at, len);
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
     } else {
