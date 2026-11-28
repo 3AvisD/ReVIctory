@@ -233,6 +233,10 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Per dynamic slot, its entry in the table of view sizes
+    /// ([`HostHeap::size_is`]): the table is memory the CPU only writes, and
+    /// most slots are made again with a view of the same size.
+    sizes: Vec<std::sync::atomic::AtomicU32>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2608,6 +2612,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            sizes: (0..if sampler { 0 } else { extra }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: TextureShards::new(&queued),
@@ -4279,6 +4284,7 @@ impl HostHeap {
             null_for(view, self.at(index));
         }
         self.put(index);
+        self.size_is(index, shown_size(view, matches!(kept, Some(Some(_)))));
         self.twin_made(index, kept.is_some() && twinned(view));
         self.keep(index, kept.flatten());
     }
@@ -4332,10 +4338,12 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
+                let size = shown_size(&view, kept.is_some());
+                views.made.insert(words, ListView { view, at, twin, size, kept, listed });
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
+            self.size_is(index, made.size);
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4363,6 +4371,39 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// Enters the bytes the buffer view in dynamic slot `index` spans (0: no
+    /// buffer's, or a null view) in the table of view sizes
+    /// (`victory_shader::emit::VIEW_SIZES`).
+    ///
+    /// A translated program reads the record count of a raw buffer there,
+    /// whether it picks the view by an index or through a table, and a table
+    /// is made in dynamic slots for most draws. Only the title's slots were
+    /// entered ([`write_view_address`]), so every buffer read through such a
+    /// table had a size of 0. The title's ped skinning
+    /// (`CS_PedStandardSkinning_11`) asks that of its blendshape buffer to
+    /// know whether there is one, and skinned every head from its rest shape:
+    /// no face's skin moved, mouths least of all, while brows, lashes and
+    /// eyes, which other programs draw, did (capture-1 of 2026-11-28: with
+    /// the size asked of the view, the same frame's face follows its
+    /// controls). `VICTORY_TABLE_SIZES=0`: not entered, as before.
+    fn size_is(&self, index: u32, size: u32) {
+        let Some(at) = index.checked_sub(self.count) else { return };
+        let (Some(entered), Some((_, _, data))) = (self.sizes.get(at as usize), &self.strides) else {
+            return;
+        };
+        if index >= victory_shader::emit::SLOT_STRIDES_COUNT
+            || !table_sizes()
+            || entered.swap(size, std::sync::atomic::Ordering::Relaxed) == size
+        {
+            return;
+        }
+        let sizes = (*data + victory_shader::emit::VIEW_SIZES as usize) as *mut u32;
+        // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); the slot is the
+        // caller's until its list is reset, and no list the card still runs
+        // reads it.
+        unsafe { sizes.add(index as usize).write_volatile(size) };
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
@@ -4370,6 +4411,7 @@ impl HostHeap {
         } else {
             null_view(self.at(index));
             self.put(index);
+            self.size_is(index, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -4612,6 +4654,7 @@ impl HostHeap {
                 .CreateConstantBufferView(Some(&desc), self.at(index))
         };
         self.put(index);
+        self.size_is(index, desc.SizeInBytes);
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
@@ -4690,6 +4733,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
+        self.size_is(index, bytes as u32);
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -5294,6 +5338,20 @@ fn write_view_address(data: usize, index: u32, view: Option<&View>) {
         at.add(2 * index as usize + 1).write_volatile((address >> 32) as u32);
         sizes.add(index as usize).write_volatile(size);
     }
+}
+
+/// Whether the sizes of buffer views in dynamic slots are entered in the
+/// table ([`HostHeap::size_is`]; `VICTORY_TABLE_SIZES=0`: not, as before).
+fn table_sizes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SIZES").is_none_or(|v| v != "0"))
+}
+
+/// [`view_size`] of a view just made, 0 if what was made shows no resource
+/// (`shown`): `getDimensions` of a null view says 0, and the title takes
+/// another size to mean that there is a buffer.
+fn shown_size(view: &View, shown: bool) -> u32 {
+    if shown { view_size(view) } else { 0 }
 }
 
 /// The bytes a buffer view spans, as `getDimensions` of the raw view the
@@ -7571,6 +7629,21 @@ mod tests {
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
     }
 
+    /// A view that shows no resource has no size, whatever its description
+    /// says: the title reads another as a buffer being there.
+    #[test]
+    fn a_null_view_has_no_size_in_a_table() {
+        let mut desc = [0u32; 10];
+        // A raw buffer view of 100 elements (R32_TYPELESS, a buffer, the
+        // plain mapping; first element 0; raw).
+        (desc[0], desc[1], desc[2]) = (39, 1, 0x1688);
+        (desc[6], desc[8]) = (100, 1);
+        let view = View::Shader(0, Some(desc));
+        assert_eq!(view_size(&view), 400);
+        assert_eq!(shown_size(&view, true), 400);
+        assert_eq!(shown_size(&view, false), 0);
+    }
+
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
@@ -8495,6 +8568,9 @@ impl HostHeap {
         if self.sampler {
             return;
         }
+        for index in first..first + n {
+            self.size_is(index, 0);
+        }
         let (Some(host), Some((nulls, most))) = (host(), nulls()) else {
             return;
         };
@@ -8540,6 +8616,8 @@ struct ListView {
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
+    /// Its entry in the table of view sizes ([`HostHeap::size_is`]).
+    size: u32,
     kept: Kept,
     listed: Listed,
 }
@@ -8682,6 +8760,8 @@ pub(crate) struct Template {
     pub(crate) places: Box<[Place]>,
     /// Which slots have a raw twin that is not a null view.
     twins: Box<[bool]>,
+    /// Per slot its entry in the table of view sizes ([`HostHeap::size_is`]).
+    sizes: Box<[u32]>,
 }
 
 /// [`ListViews`] of `recording` for this thread, as [`HostHeap::make_listed`]
@@ -8746,6 +8826,7 @@ impl HostHeap {
             }
             let at = views.area_used;
             let mut twins = Vec::with_capacity(places.len());
+            let mut sizes = Vec::with_capacity(places.len());
             for (k, place) in (0..n).zip(places) {
                 let (to, to_twin) = (views.area_slot(at + k)?, views.area_slot(at + n + k)?);
                 let made = match place {
@@ -8765,6 +8846,7 @@ impl HostHeap {
                             null_buffer_view(to_twin);
                         }
                         twins.push(made.twin);
+                        sizes.push(made.size);
                     }
                     // As `make_null` makes it (a constant buffer is made over
                     // it for each draw).
@@ -8772,11 +8854,13 @@ impl HostHeap {
                         null_view(to);
                         null_buffer_view(to_twin);
                         twins.push(false);
+                        sizes.push(0);
                     }
                 }
             }
             views.area_used += 2 * n;
-            let template = Template { at, n, cbvs: cbvs.into(), places: places.into(), twins: twins.into() };
+            let template =
+                Template { at, n, cbvs: cbvs.into(), places: places.into(), twins: twins.into(), sizes: sizes.into() };
             views.templates.insert(shape, std::sync::Arc::new(template));
             Some(())
         })
@@ -8806,6 +8890,12 @@ impl HostHeap {
             let from_twins = views.area_slot(template.at + n)?;
             // SAFETY: slots of our heap, and of a heap the card does not see.
             unsafe { host.device.CopyDescriptorsSimple(n, self.cpu(first), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            // (A constant buffer's is entered when it is made over its slot.)
+            for (k, (&size, place)) in (0..n).zip(template.sizes.iter().zip(&template.places)) {
+                if *place != Place::Constant {
+                    self.size_is(first + k, size);
+                }
+            }
             let end = (first + n).min(self.twins.len() as u32);
             if first < end {
                 // SAFETY: as above.
@@ -9006,12 +9096,12 @@ mod template_tests {
         let recording = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (a, b, unknown) = ([VIEW_TAG, 1, 1], [VIEW_TAG, 2, 1], [VIEW_TAG, 3, 1]);
         with_list_views(recording, |views| {
-            for (words, twin) in [(a, true), (b, false)] {
+            for (words, twin, size) in [(a, true, 400), (b, false, 0)] {
                 let at = 2 * views.made.len() as u32;
                 null_buffer_view(views.slot(at));
                 null_buffer_view(views.slot(at + 1));
                 let listed = Listed { kind: None, texture: false, ready: (0, 0, false), tabled: None };
-                views.made.insert(words, ListView { view: View::Shader(0, None), at, twin, kept: None, listed });
+                views.made.insert(words, ListView { view: View::Shader(0, None), at, twin, size, kept: None, listed });
             }
             Some(())
         })
@@ -9025,6 +9115,7 @@ mod template_tests {
         let template = heap.template(recording, shape).unwrap();
         assert_eq!((&template.cbvs[..], &template.places[..]), (&[1][..], &places[..]));
         assert_eq!(&template.twins[..], &[true, false, false, false]);
+        assert_eq!(&template.sizes[..], &[400, 0, 0, 0]);
 
         // Not of a view the recording keeps, nor longer than the most.
         let other = (0x2000, 2, 78);
@@ -9043,7 +9134,36 @@ mod template_tests {
                 made.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // (A size its slots had from the table before goes with it; the
+        // constant buffer's is its own maker's.)
+        let sizes = || {
+            let entry = |k: u32| heap.sizes[(first + k - heap.count) as usize].load(std::sync::atomic::Ordering::Relaxed);
+            [entry(0), entry(1), entry(2), entry(3)]
+        };
+        for k in 0..4 {
+            heap.size_is(first + k, 64);
+        }
         assert!(heap.template_copy(recording, shape, &template, first));
+        if table_sizes() {
+            assert_eq!(sizes(), [400, 64, 0, 0]);
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap's table");
+            let at = (*data + victory_shader::emit::VIEW_SIZES as usize) as *const u32;
+            // SAFETY: inside the mapping, an upload buffer's.
+            let read = |k: u32| unsafe { at.add((first + k) as usize).read_volatile() };
+            assert_eq!([read(0), read(1), read(2), read(3)], [400, 64, 0, 0], "what shaders read");
+            // A table of nulls over them, and slots given back.
+            heap.make_null(first);
+            assert_eq!(read(0), 0);
+            heap.size_is(first + 3, 8);
+            heap.null_range(first, 4);
+            assert_eq!(sizes(), [0; 4]);
+            assert_eq!([read(0), read(1), read(2), read(3)], [0; 4]);
+            // The title's own slots are not entered here.
+            heap.size_is(0, 64);
+            // SAFETY: as above.
+            assert_eq!(unsafe { at.read_volatile() }, 0);
+            assert!(heap.template_copy(recording, shape, &template, first));
+        }
         if twins {
             let shown: Vec<bool> =
                 heap.twins[first as usize..first as usize + 4].iter().map(|t| t.load(std::sync::atomic::Ordering::Relaxed)).collect();
