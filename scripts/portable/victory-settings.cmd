@@ -29,6 +29,8 @@ set VICTORY_MAP_THREADS=1
 set VICTORY_TITLE_PRIORITIES=0
 set VICTORY_CARD_AWAKE=1
 set VICTORY_SHOW_AFTER=1
+rem A workaround for trees vanishing for a frame (scripts/play.ps1 says more).
+set VICTORY_TABLE_TEMPLATES=0
 set VICTORY_AMBIENT=0.8
 rem The title's own 30 fps cap (0 uncaps, 16.667 for 60).
 set VICTORY_FRAME_INTERVAL_MS=33.333

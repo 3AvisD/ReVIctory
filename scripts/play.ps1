@@ -165,6 +165,10 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    # A workaround, not a fix: trees and props vanish for a frame in some sessions, and a run without table
+    # templates (tables made slot by slot, as before them) showed none of it. Not shown to be the cause: runs
+    # with them showed none either. Costs the translating threads time. -More @{VICTORY_TABLE_TEMPLATES='1'}: on.
+    VICTORY_TABLE_TEMPLATES = '0'
     # The title's own 30 fps cap, for steady pacing while the frame takes more than 33 ms at times.
     # -More @{VICTORY_FRAME_INTERVAL_MS='0'} uncaps it, '16.667' for 60 (also live in the menu).
     VICTORY_FRAME_INTERVAL_MS = '33.333'
