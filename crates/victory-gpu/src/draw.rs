@@ -5539,7 +5539,7 @@ type EntryKey = (u64, u64, u32, ResourceType, bool, usize);
 /// ([`State::entry_readable`]): when, whether that read the tested depth
 /// target, and whether the view was a texture's ([`State::entry_done`]).
 #[derive(Default)]
-struct EntriesReady(EntryMap);
+struct EntriesReady(std::collections::HashMap<EntryKey, (MemoStamp, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
 
 impl EntriesReady {
     /// Entries kept; past that, all are let go and kept anew.
@@ -5568,12 +5568,6 @@ impl EntriesReady {
 
     fn note(&mut self, key: (u64, [u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool)) {
         let key = Self::key(key);
-        if self.0.capacity() == 0
-            && let Some(kept) = rooms().then(|| ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten()
-        {
-            self.0 = kept;
-            ROOM_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         if self.0.len() >= Self::MOST && !self.0.contains_key(&key) {
             self.0.clear();
         }
@@ -5586,43 +5580,6 @@ impl EntriesReady {
 
     fn clear(&mut self) {
         self.0.clear();
-    }
-}
-
-type EntryMap = std::collections::HashMap<EntryKey, (MemoStamp, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
-
-/// Maps of [`EntriesReady`] whose list went, kept for the next to need one
-/// (`VICTORY_MEMO_ROOMS`, on; `0`: let go with their list, as before).
-///
-/// A list's state goes when its submission has run (`list::recycle`), and
-/// its map with it: a block of up to 1.9 MB given back to the system, and
-/// one made again by the next list, page by page (the bigger ones by
-/// `VirtualAlloc`/`VirtualFree`, which wait for the process's address-space
-/// lock beside the page copier's mappings: 1.2 s of 26 s in the freezes of
-/// play-20261127-165235).
-static ROOMS: std::sync::Mutex<Vec<EntryMap>> = std::sync::Mutex::new(Vec::new());
-/// Maps kept at most.
-const ROOMS_MOST: usize = 32;
-/// Since the start: maps taken from [`ROOMS`], maps put there.
-pub(crate) static ROOM_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-fn rooms() -> bool {
-    crate::toggled!("VICTORY_MEMO_ROOMS")
-}
-
-impl Drop for EntriesReady {
-    fn drop(&mut self) {
-        let room = self.0.capacity();
-        if room == 0 || room > Self::ROOM || !rooms() {
-            return;
-        }
-        let mut map = std::mem::take(&mut self.0);
-        map.clear();
-        let mut kept = ROOMS.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < ROOMS_MOST {
-            kept.push(map);
-            ROOM_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 }
 
@@ -6490,26 +6447,6 @@ mod memo_tests {
             }
             assert!(ready.0.capacity() <= EntriesReady::ROOM, "{} at {n}", ready.0.capacity());
         }
-    }
-
-    /// A list's map of table entries is kept when its list goes, empty, and
-    /// the next list's first entry takes one kept.
-    #[test]
-    fn maps_of_lists_gone_are_taken_by_the_next() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
-        let mut ready = EntriesReady::default();
-        for n in 0..1000u64 {
-            ready.note((n * 64, [1, 2, 3], ResourceType::Srv, false, 0), (stamp, false, false));
-        }
-        let kept = super::ROOM_COUNTS[1].load(Relaxed);
-        drop(ready);
-        assert!(super::ROOM_COUNTS[1].load(Relaxed) > kept || super::ROOMS.lock().unwrap().len() >= super::ROOMS_MOST);
-        let taken = super::ROOM_COUNTS[0].load(Relaxed);
-        let mut next = EntriesReady::default();
-        next.note((64, [1, 2, 3], ResourceType::Srv, false, 0), (stamp, false, false));
-        assert_eq!(next.0.len(), 1, "taken empty");
-        assert!(super::ROOM_COUNTS[0].load(Relaxed) > taken || next.0.capacity() > 0);
     }
 
     /// A thread's counts reach the frame line once there are enough of them.

@@ -2038,10 +2038,12 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
     let start = at as usize;
+    let end = start.saturating_add(len);
     // Streamed textures lie in views of physical pages, of which the runtime
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
@@ -2052,65 +2054,6 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
-    mapped_bytes_cached(start, len, || mapped_bytes_asked(at, len))
-}
-
-/// Answers of [`mapped_bytes_asked`] kept by this thread for the frame they
-/// were asked in, while no change of mapping of ours began or ended since
-/// (`VICTORY_MAPPED_CACHE`, on; `0`: asked every time, as before).
-///
-/// Each question asks the kernel about the texture's pages, and its working
-/// set lock is what the page copier's unmappings wait for: the translating
-/// threads asked 1.5 s of 26 s in the freezes of play-20261127-165235, for
-/// the same textures again and again within a frame. An answer may be a
-/// frame old; it is a measure of how much of a texture has arrived (the
-/// upload reads through the kernel), not a promise.
-fn mapped_bytes_cached(start: usize, len: usize, ask: impl FnOnce() -> u64) -> u64 {
-    type Kept = std::collections::HashMap<(usize, usize), (u64, u64, u64)>;
-    thread_local! {
-        static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::new(Kept::new());
-    }
-    if !crate::toggled!("VICTORY_MAPPED_CACHE") {
-        return ask();
-    }
-    let (frame, changes) = (crate::frame::current(), crate::watch::changes());
-    // (While a change is under way, nothing is kept.)
-    let steady = changes % 2 == 0;
-    let found = KEPT.with(|kept| kept.borrow().get(&(start, len)).copied());
-    if let Some((f, c, bytes)) = found
-        && steady
-        && f == frame
-        && c == changes
-    {
-        MAPPED_CACHE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return bytes;
-    }
-    MAPPED_CACHE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let bytes = ask();
-    if steady && crate::watch::changes() == changes {
-        KEPT.with(|kept| {
-            let mut kept = kept.borrow_mut();
-            if kept.len() >= 4096 {
-                kept.retain(|_, v| v.0 == frame);
-                if kept.len() >= 4096 {
-                    kept.clear();
-                }
-            }
-            kept.insert((start, len), (frame, changes, bytes));
-        });
-    }
-    bytes
-}
-
-/// Since the start: [`mapped_bytes`] answered from what this thread kept,
-/// and asked of the kernel.
-pub(crate) static MAPPED_CACHE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// [`mapped_bytes`] asked of the kernel.
-fn mapped_bytes_asked(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let start = at as usize;
-    let end = start.saturating_add(len);
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
