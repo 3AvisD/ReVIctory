@@ -1895,6 +1895,9 @@ impl State {
         };
         let mut reads = Vec::new();
         let roots = self.roots_ref(compute);
+        // A watched program's table views carry where it takes them, for
+        // `VICTORY_WATCH_MOTION`.
+        let program = if watched { crate::watchdraw::program_index(p.name.as_str()) } else { 0 };
         for (number, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             for group in &t.tables.groups {
@@ -1905,6 +1908,11 @@ impl State {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     let Some(view) = crate::descriptor::view(handle) else {
                         continue;
+                    };
+                    let entry = (number as u8, group.slot, u.table_offset_dwords);
+                    let what_of = |view: &View| {
+                        let what = What::of_view(view);
+                        if watched { what.at(entry, program) } else { what }
                     };
                     // A texture's slot: what the host slot shows against the
                     // title's record, now and at the submission.
@@ -1924,7 +1932,7 @@ impl State {
                             heap: std::ptr::from_ref(heap) as usize,
                             index,
                             handle,
-                            entry: (number as u8, group.slot, u.table_offset_dwords),
+                            entry,
                             at_draw: host.watch_slot(index, handle),
                             read_at,
                             fresh: made.is_some(),
@@ -1932,7 +1940,7 @@ impl State {
                         }));
                     }
                     match &view {
-                        View::Constant(address, size) => reads.extend(copy(*address, u64::from(*size), What::of_view(&view))),
+                        View::Constant(address, size) => reads.extend(copy(*address, u64::from(*size), what_of(&view))),
                         View::Sampler(_) | View::ConsoleSampler(_) => {}
                         _ => {
                             if let Some(View::Placed(false, resource, desc)) = crate::descriptor::host::placed_texture(&view) {
@@ -1948,7 +1956,7 @@ impl State {
                                 if shadow.in_place() {
                                     Read::InPlace(address as usize, len as usize)
                                 } else {
-                                    Read::Copy(shadow.clone(), address as usize, len as usize, What::of_view(&view))
+                                    Read::Copy(shadow.clone(), address as usize, len as usize, what_of(&view))
                                 }
                             }) {
                                 reads.push(read);
@@ -1969,12 +1977,12 @@ impl State {
             for s in 0..32 {
                 let v = self.vertex[s];
                 if p.slots & 1 << s != 0 && v.address != 0 && v.size != 0 {
-                    let what = What { kind: "vertex buffer", slot: s as u32, stride: v.stride, format: 0 };
+                    let what = What { kind: "vertex buffer", slot: s as u32, stride: v.stride, ..What::default() };
                     reads.extend(copy(v.address, u64::from(v.size), what));
                 }
             }
             if indexed && self.index.address != 0 && self.index.size != 0 {
-                let what = What { kind: "index buffer", slot: 0, stride: 0, format: self.index.format };
+                let what = What { kind: "index buffer", format: self.index.format, ..What::default() };
                 reads.extend(copy(self.index.address, u64::from(self.index.size), what));
             }
         }
