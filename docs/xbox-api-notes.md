@@ -434,6 +434,70 @@ redesign.
      order. It must keep the CPU's view, which `XMem*` set, apart from the
      GPU's, which the queue copies set.
 
+## The soft page table's invariant (`VICTORY_SOFT_PAGES`)
+
+With the switch, a page-mapping copy does not map anything: the runtime
+notes which physical page each destination address shows (a *table page*,
+`crates/victory-hle/src/modules/xmem/soft.rs`), and the GPU side reads and
+writes those addresses through the table (`crates/victory-gpu/src/soft.rs`).
+Nothing is mapped at a table page, so nothing faults there and the guards
+never see it. What keeps the GPU side right is one invariant.
+
+**The invariant.** A table page T shows physical page X. When the bytes T
+shows may have changed (T's mapping changed, or X's bytes were written by
+anyone, through any view of X or none), then before anything ordered after
+that change reads T:
+
+1. every host copy of title memory over T (buffer copies, windows, texture
+   staging) takes T again: T's stamp is newer than the asking at which the
+   copy last took it (`soft::writes`, `soft::merge`, `watch::parts_written`);
+2. every texture slot over T is due again: the texture pass was told of T
+   (`descriptor::host::remapped`; `page_written` makes nothing due by
+   default);
+3. and every read of T, anywhere, goes through the table, never the address
+   (`soft::through`; `host::read_sparse` reads table pages through it, never
+   as holes).
+
+**The one way in.** Every source ends in `soft::note`, as one of three:
+
+- *Done*, the bytes are there: stamped and told now.
+- *Opening*, another view of X was opened for writing: nothing is stamped
+  yet, since the writes go on unseen; T is pending. The view is made
+  read-only again at the next asking about T or the next frame
+  (`soft::each_frame`, from the texture pass), whichever is first, and T is
+  stamped and told then.
+- *Open*, the view cannot be made read-only now (it rests open after the
+  title's last write, the kernel writes it, another holds its claim): T
+  counts as written at every asking (as the guards count a block they cannot
+  cover), and is told once a frame until the view is guarded again.
+
+**The sources, and how each comes in.**
+
+| Source | Seen as | Where |
+|---|---|---|
+| A page-mapping copy re-points T (`CopyPageMappingsBatchX`) | Done | `title_memory_soft`, and the runtime's mapping notes |
+| DirectStorage writes physical pages (bit 21) | Done, at every address showing them (`xmem::pages_written` → `watch::writing`) | `bytes_changed` |
+| DirectStorage into an address in the pool | Opening (the view is opened for the write), then Done (the notice after the bytes) | `view_opened`, `bytes_changed` |
+| `ReadFile`, `fread` into the pool (no notice after) | Opening; Done when the view is guarded again | `view_opened`, `each_frame` |
+| The title's processor through the pool or another alias | Opening (the fault on the guard set for T); Done when guarded again | `open_given` → `view_opened` |
+| The same while the view rests open, or the kernel writes it | Open | `guard_views` |
+| A store done beside a guard (`titlewrite`) | Done | `put_beside` → `bytes_changed` |
+| A page mapped at a fault (T becomes a view) | Opening, for the other table pages of X | `title_memory_soft_mapped` |
+| Our own writes through the table (`write_mapped`) | Done | `through` |
+| Our landings (relay, beside or through the title's address) | Done, and Opening for the views opened | `landed_beside`, `watch::writing` |
+
+The other views are guarded for T at every asking about T, and once when a
+texture picked by index is filled (`soft::guard_for_upload`: such a texture
+is filled once and asks nothing after, `texture.rs` `once`). The census of
+views (`inplace`) finds them however many views show a page.
+
+Not covered: the GPU writing T itself. Shader writes land in the host copies
+and reach title memory through the landings above.
+
+Tests: `soft::tests::every_change_of_a_table_page_reaches_the_copies_and_the_texture_pass`
+checks each source end to end (a copy's asking, and the texture pass told).
+Keep it passing when a source is added.
+
 ## Second sweep: every value as the compiler sees it
 
 The first audit read the headers by eye. The second compiled them: a
