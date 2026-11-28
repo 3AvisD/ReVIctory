@@ -227,6 +227,16 @@ pub(crate) fn changed(at: usize, len: usize) {
 /// physical pages, one through another view), textures there are looked at
 /// again.
 fn stamp(pages: &[usize]) {
+    stamp_quietly(pages);
+    tell_textures(pages);
+}
+
+/// [`stamp`] without telling the texture pass: for pages whose other view
+/// cannot be guarded while it rests, stamped at every asking until it can be
+/// (each copy of them takes them each time); the pass is told once, when the
+/// view is guarded again ([`guard_elsewhere`]), not made to upload the
+/// textures there at every frame meanwhile.
+fn stamp_quietly(pages: &[usize]) {
     if pages.is_empty() {
         return;
     }
@@ -244,7 +254,6 @@ fn stamp(pages: &[usize]) {
             frames.insert(page, frame);
         }
     }
-    tell_textures(pages);
 }
 
 /// The frame of each table page's last stamp (diagnostics: the texture
@@ -304,9 +313,11 @@ pub(crate) fn written_elsewhere(at: usize, len: usize) {
 }
 
 /// The table's `pages` (page numbers, in order) changed ([`stamp`]): textures
-/// placed there that shaders pick by index are looked at again
-/// (`crate::descriptor::host::page_written`, as for a write the runtime tells
-/// at the address). The texture pass learns of changes only by such notices,
+/// placed there that shaders pick by index are due again from the next frame
+/// (`crate::descriptor::host::remapped`, as for a mapping or a write the
+/// runtime tells at the address; its `page_written` makes nothing due unless
+/// `VICTORY_PAGE_WRITES` asks, so 833c63c5 and 7677ff6c told the pass in vain:
+/// play-20261127-235743). The texture pass learns of changes only by notices,
 /// and those of the guards and of writes told elsewhere reach the address
 /// written, never the table's: it found them only in its few looks after an
 /// upload ("changed after its upload with nothing to tell of it"), and a
@@ -318,14 +329,14 @@ fn tell_textures(pages: &[usize]) {
             Some((first, last)) if last == page => run = Some((first, page + 1)),
             _ => {
                 if let Some((first, last)) = run {
-                    crate::descriptor::host::page_written(first * PAGE, (last - first) * PAGE);
+                    crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
                 }
                 run = Some((page, page + 1));
             }
         }
     }
     if let Some((first, last)) = run {
-        crate::descriptor::host::page_written(first * PAGE, (last - first) * PAGE);
+        crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
     }
 }
 
@@ -385,11 +396,12 @@ fn guard_elsewhere(start: usize, end: usize) {
         stamp(&pages);
         return;
     }
-    let pages: Vec<usize> = crate::watch::guard_soft_aliases(start, end)
-        .into_iter()
-        .map(|(page, _)| page / PAGE)
-        .collect();
-    stamp(&pages);
+    let (mut told, mut quiet) = (Vec::new(), Vec::new());
+    for (page, opened) in crate::watch::guard_soft_aliases(start, end) {
+        if opened { &mut told } else { &mut quiet }.push(page / PAGE);
+    }
+    stamp(&told);
+    stamp_quietly(&quiet);
 }
 
 /// Diagnostic (`VICTORY_SOFT_EVERY_TIME=1`; off by default): every page the
