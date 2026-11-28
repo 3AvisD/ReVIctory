@@ -205,6 +205,40 @@ impl Shader {
     }
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Shader {
+    /// The program's name in its container (`CS_Name_1234abcd_Wrapped`
+    /// without the hash and the end), or `unnamed` (as the replayer's
+    /// `names.txt` names it).
+    pub(crate) fn program_name(&self) -> String {
+        program_name(&self.container)
+    }
+}
+
+/// [`Shader::program_name`] of `container`.
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+fn program_name(container: &[u8]) -> String {
+    for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+        if run.len() > 8 && run.ends_with(b"_Wrapped") {
+            let text = String::from_utf8_lossy(&run[..run.len() - 8]).into_owned();
+            // (The 8 hexadecimal digits before the end are a hash.)
+            return match text.rsplit_once('_') {
+                Some((name, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+                _ => text,
+            };
+        }
+    }
+    "unnamed".to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn program_names_come_from_the_container() {
+    assert_eq!(program_name(b"..\0MS_TreeLeaves_1234abcd_Wrapped\0.."), "MS_TreeLeaves");
+    assert_eq!(program_name(b"PS_Odd_xyz_Wrapped"), "PS_Odd_xyz");
+    assert_eq!(program_name(b"nothing here"), "unnamed");
+}
+
 #[cfg(windows)]
 impl Shader {
     /// The console programs of the container; `None` if they are not known.

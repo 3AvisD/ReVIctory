@@ -5165,6 +5165,8 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
+        #[cfg(feature = "diagnostics")]
+        let from_batch = batch.is_some();
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -5280,6 +5282,11 @@ impl State {
         };
         if kind == MESH {
             self.mesh_scissor(list, false);
+        }
+        // What the execution ran, read back once the list has run.
+        #[cfg(feature = "diagnostics")]
+        if crate::flash::on() {
+            crate::flash::executed(list, p, (kind, stride, max), arguments, &args, (&bounded, at), from_batch);
         }
         if kind == DISPATCH {
             self.buffers_written();

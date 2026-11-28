@@ -2227,6 +2227,10 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             )
         });
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if crate::flash::on() {
+        crate::flash::waited(wait.met());
+    }
     // The list is cut here, and the wait stands before what follows.
     #[cfg(windows)]
     if crate::queue::cuts() {

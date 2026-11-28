@@ -1563,6 +1563,9 @@ pub(crate) struct HostList {
     /// address is no name for it.
     #[cfg(feature = "diagnostics")]
     pub(crate) watched: crate::watchdraw::Noted,
+    /// What its indirect executions ran, read back (`crate::flash`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) flash: crate::flash::Noted,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -4676,6 +4679,8 @@ impl Host {
                 budget: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 watched: crate::watchdraw::Noted::default(),
+                #[cfg(feature = "diagnostics")]
+                flash: crate::flash::Noted::default(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
@@ -6413,6 +6418,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::watchdraw::submitted(runs);
         #[cfg(feature = "diagnostics")]
+        if crate::flash::on() {
+            crate::flash::submitted(runs);
+        }
+        #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
@@ -7091,6 +7100,10 @@ impl HostList {
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
+        #[cfg(feature = "diagnostics")]
+        if crate::flash::on() {
+            crate::flash::closing(self);
+        }
         self.batches_common();
         self.card_budget_out();
         // The heap pass's refreshes are taken when the list is submitted
@@ -7145,6 +7158,10 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        #[cfg(feature = "diagnostics")]
+        if crate::flash::on() {
+            crate::flash::ran(self);
+        }
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -8004,6 +8021,21 @@ impl HostList {
         }
         // SAFETY: a live buffer.
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// What the clamps of this recording noted in the budget's mapped words,
+    /// once the list has run: the work charged (0 with the card's copy,
+    /// which keeps it), the largest mesh group count asked for, the mesh
+    /// groups asked in all, the records refused and the largest cost asked
+    /// for. `None` if nothing was clamped (`crate::flash`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn budget_notes(&self) -> Option<[u32; 5]> {
+        if !self.deferred().budget_zeroed {
+            return None;
+        }
+        let &(_, at) = self.budget.get()?.as_ref()?;
+        // SAFETY: the list's own mapped words; the list has run.
+        Some(std::array::from_fn(|k| unsafe { (at as *const u32).add(k).read_volatile() }))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
