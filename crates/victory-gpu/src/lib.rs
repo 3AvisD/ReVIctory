@@ -98,6 +98,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod soft;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -153,6 +155,8 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use soft::{SoftHooks, soft_counts, title_memory_soft, title_memory_soft_mapped, use_soft_pages};
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]

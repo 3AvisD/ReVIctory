@@ -1563,7 +1563,9 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
+        // (Pages the runtime shows through its table, `crate::soft`, are not
+        // mapped: read through it, never in place, which would map them.)
+        if through_copy() || crate::soft::any(start, start + size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
