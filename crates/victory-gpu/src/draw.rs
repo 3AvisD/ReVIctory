@@ -428,6 +428,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// The same for a watched program (`crate::watchdraw`).
+    #[cfg(feature = "diagnostics")]
+    watch_tables: Vec<(u8, u32)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1803,12 +1806,21 @@ impl State {
                         && let (Some(host), Some(index)) = (heap.host(), heap.index(handle))
                         && index < host.count()
                     {
+                        // The slot the card reads: in the table made afresh
+                        // for the draw (its bytes into the heap, as
+                        // `ambient_tables` has them), else the title's.
+                        let made = self.watch_tables.iter().find(|m| m.0 == group.slot).map(|m| m.1).filter(|&m| m != u32::MAX);
+                        let read_at = made.map_or(index, |start| (start + u.table_offset_dwords * 4) / 32);
+                        let (shown, fresh) = host.watch_bytes(read_at, handle);
                         reads.push(Read::Slot(crate::watchdraw::Slot {
                             heap: std::ptr::from_ref(heap) as usize,
                             index,
                             handle,
                             entry: (number as u8, group.slot, u.table_offset_dwords),
                             at_draw: host.watch_slot(index, handle),
+                            read_at,
+                            fresh: made.is_some(),
+                            class_at_draw: crate::watchdraw::classify(&shown, fresh.as_deref()),
                         }));
                     }
                     match &view {
@@ -1982,6 +1994,8 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        self.watch_tables.clear();
         // A pass of ours since the last draw (a depth plane drawn for a
         // copy's use): the title's targets, viewports and the rest again.
         if list.take_title_state_lost() {
@@ -2105,6 +2119,11 @@ impl State {
             if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
+            }
+            #[cfg(feature = "diagnostics")]
+            if stage.shader.watched {
+                self.watch_tables.retain(|w| !made.iter().any(|m| m.0 == w.0));
+                self.watch_tables.extend(made.iter().copied());
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.

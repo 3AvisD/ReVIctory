@@ -86,9 +86,28 @@ pub(crate) struct Slot {
     pub(crate) handle: u64,
     /// Where the shader takes it: stage, root parameter, dword in the table.
     pub(crate) entry: (u8, u8, u32),
-    /// At the draw: the title record's key, the host slot's, and their
+    /// At the draw: the title record's key, the title slot's, and their
     /// views' resources (`HostHeap::watch_slot`).
     pub(crate) at_draw: [u64; 4],
+    /// The host slot the card reads for it: the title's own (a direct
+    /// table) or one of the table the draw made afresh (`fresh`).
+    pub(crate) read_at: u32,
+    pub(crate) fresh: bool,
+    /// What that slot held at the draw, judged by its bytes ([`classify`]).
+    pub(crate) class_at_draw: usize,
+}
+
+/// What the descriptor bytes the card reads (`shown`) are against those of
+/// one made now from the title's record (`fresh`): the same (0), nothing
+/// (2: all zero, a null view), another (3), not known (4: no view could be
+/// made from the record).
+pub(crate) fn classify(shown: &[u8], fresh: Option<&[u8]>) -> usize {
+    match fresh {
+        Some(fresh) if fresh == shown => 0,
+        _ if !shown.is_empty() && shown.iter().all(|&b| b == 0) => 2,
+        Some(_) => 3,
+        None => 4,
+    }
 }
 
 impl Read {
@@ -309,24 +328,19 @@ fn look(taken: Vec<(u64, Read)>) {
     seen.retain(|_, v| v[0].0 + 120 > frame);
 }
 
-/// What a texture slot showed against the title's record: as the record
-/// says (0), an earlier view of the same resource (1), nothing or a stand-in
-/// (2), another resource (3).
-fn judge([title, shown, title_res, shown_res]: [u64; 4]) -> usize {
-    if title == shown {
-        0
-    } else if shown == 0 {
-        2
-    } else if title_res != 0 && title_res == shown_res {
-        1
-    } else {
-        3
-    }
+/// The first 32 bytes, as hex words.
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .chunks(4)
+        .take(8)
+        .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], *w.get(1).unwrap_or(&0), *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)])))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Since the last summary, by frame parity: texture slots looked at; at
-/// the draw, those showing an earlier view of the same resource, nothing,
-/// another resource; the same at the submission.
+/// the draw, the slot the card reads holding nothing, another descriptor,
+/// one not known ([`classify`]); the same at the submission.
 static SLOTS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
 static SLOTS_TOLD: AtomicU64 = AtomicU64::new(0);
 
@@ -342,14 +356,15 @@ fn look_slot(frame: u64, slot: &Slot) {
     let heap = crate::descriptor::heap(slot.heap as crate::object::This);
     let Some(host) = heap.host() else { return };
     let now = host.watch_slot(slot.index, slot.handle);
-    let (draw, sent) = (judge(slot.at_draw), judge(now));
+    let (shown, fresh) = host.watch_bytes(slot.read_at, slot.handle);
+    let (draw, sent) = (slot.class_at_draw, classify(&shown, fresh.as_deref()));
     let counts = &SLOTS[parity];
     counts[0].fetch_add(1, Relaxed);
-    if draw > 0 {
-        counts[draw].fetch_add(1, Relaxed);
+    if draw >= 2 {
+        counts[draw - 1].fetch_add(1, Relaxed);
     }
-    if sent > 0 {
-        counts[3 + sent].fetch_add(1, Relaxed);
+    if sent >= 2 {
+        counts[sent + 2].fetch_add(1, Relaxed);
     }
     {
         let mut entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -359,11 +374,11 @@ fn look_slot(frame: u64, slot: &Slot) {
                 side.0.insert(slot.at_draw[2]);
             }
             side.1[0] += 1;
-            side.1[1] += u64::from(draw >= 2);
-            side.1[2] += u64::from(sent >= 2);
+            side.1[1] += u64::from(draw == 2 || draw == 3);
+            side.1[2] += u64::from(sent == 2 || sent == 3);
         }
     }
-    if draw >= 2 || sent >= 2 {
+    if draw == 2 || draw == 3 || sent == 2 || sent == 3 {
         let told = SLOTS_TOLD.fetch_add(1, Relaxed);
         if told < 60 || told.is_power_of_two() {
             tracing::warn!(
@@ -373,15 +388,16 @@ fn look_slot(frame: u64, slot: &Slot) {
                 root = slot.entry.1,
                 dword = slot.entry.2,
                 slot = slot.index,
+                read_at = slot.read_at,
+                fresh = slot.fresh,
                 at_draw = draw,
                 at_submit = sent,
                 title_record = format_args!("{:#x}", slot.at_draw[0]),
-                shown_at_draw = format_args!("{:#x}", slot.at_draw[1]),
-                shown_at_submit = format_args!("{:#x}", now[1]),
+                title_slot_made_from = format_args!("{:#x}", now[1]),
                 title_resource = format_args!("{:#x}", slot.at_draw[2]),
-                shown_resource_at_draw = format_args!("{:#x}", slot.at_draw[3]),
-                shown_resource_at_submit = format_args!("{:#x}", now[3]),
-                "watched draw (VICTORY_WATCH_DRAW): a texture slot it reads does not show the resource the title's record names (2: nothing, 3: another)"
+                shown = format_args!("{}", hex(&shown)),
+                made_now = format_args!("{}", fresh.as_deref().map_or_else(|| "none".into(), hex)),
+                "watched draw (VICTORY_WATCH_DRAW): the descriptor the card reads for a texture slot of it is not one made from the title's record (2: nothing, 3: another)"
             );
         }
     }
@@ -413,7 +429,7 @@ fn summary() {
     tracing::info!("watched draws (VICTORY_WATCH_DRAW), places read in one parity of frames alone: {only}");
     let slots = SLOTS.each_ref().map(|p| p.each_ref().map(|c| c.swap(0, Relaxed)));
     tracing::info!(
-        "watched draws (VICTORY_WATCH_DRAW), texture slots [looked at; at the draw: an earlier view of the same resource, nothing, another resource; at the submission: the same three]: even frames {:?}, odd frames {:?}",
+        "watched draws (VICTORY_WATCH_DRAW), texture slots by the descriptor the card reads against one made from the title's record [looked at; at the draw: nothing, another, not known; at the submission: the same three]: even frames {:?}, odd frames {:?}",
         slots[0],
         slots[1]
     );
@@ -523,15 +539,14 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_is_judged_by_the_record_it_was_made_from_and_its_resource() {
-        assert_eq!(judge([5, 5, 0x10, 0x10]), 0);
-        // An earlier view of the same resource (a texture streamed in with
-        // more levels): shown as it was, not wrong.
-        assert_eq!(judge([6, 5, 0x10, 0x10]), 1);
-        assert_eq!(judge([6, 0, 0x10, 0]), 2);
-        assert_eq!(judge([6, 5, 0x10, 0x20]), 3);
-        // A record no view's (the title's slot empty) shown otherwise.
-        assert_eq!(judge([0, 5, 0, 0x20]), 3);
+    fn a_slot_is_judged_by_its_descriptor_bytes_against_one_made_from_the_record() {
+        let made = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(classify(&made, Some(&made)), 0);
+        assert_eq!(classify(&[0; 8], Some(&made)), 2);
+        assert_eq!(classify(&[0; 8], None), 2);
+        assert_eq!(classify(&[9; 8], Some(&made)), 3);
+        assert_eq!(classify(&[9; 8], None), 4);
+        assert_eq!(hex(&[1, 0, 0, 0, 0xff, 0, 0, 0]), "00000001 000000ff");
     }
 
     #[test]

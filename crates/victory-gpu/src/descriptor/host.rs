@@ -2444,6 +2444,48 @@ impl HostHeap {
         [title, shown, if title == 0 { 0 } else { resource(title) }, if shown == 0 { 0 } else { resource(shown) }]
     }
 
+    /// Diagnostics (`crate::watchdraw`): the bytes of host slot `index`'s
+    /// descriptor (what the card reads there), and those of one made now
+    /// from the title's record at `handle` in a slot the card does not see
+    /// (`None`: no view there, or none could be made).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn watch_bytes(&self, index: u32, handle: u64) -> (Vec<u8>, Option<Vec<u8>>) {
+        let step = self.step as usize;
+        // SAFETY: a slot of our heap, whose descriptors lie in memory the CPU
+        // reads (diagnostics only: never in a timed run).
+        let shown = if index < self.count {
+            unsafe { std::slice::from_raw_parts(self.cpu(index).ptr as *const u8, step) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        let key = record_key(handle);
+        let fresh = (key != 0)
+            .then(|| view_at(key as u32, (key >> 32) as u32))
+            .flatten()
+            .and_then(|view| {
+                static SCRATCH: Mutex<Option<ID3D12DescriptorHeap>> = Mutex::new(None);
+                let host = host()?;
+                let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+                if scratch.is_none() {
+                    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        NodeMask: 0,
+                    };
+                    // SAFETY: a plain heap of ours.
+                    *scratch = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok();
+                }
+                let heap = scratch.as_ref()?;
+                // SAFETY: a live heap.
+                let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+                make_twinned(&view, at, None)?;
+                // SAFETY: the slot just written, in CPU memory.
+                Some(unsafe { std::slice::from_raw_parts(at.ptr as *const u8, step) }.to_vec())
+            });
+        (shown, fresh)
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
