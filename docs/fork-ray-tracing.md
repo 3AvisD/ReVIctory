@@ -66,13 +66,15 @@ shaders and emulates the one instruction.
 ## The structures (from dumps of the arenas, `VICTORY_MEMORY_DUMP`)
 
 - Header, 64 bytes: dword 0 the version 6 in the low half and marks in the high
-  (0x8000 bottom level, 0x4 compacted, 0x2 rehydrated, 0x100 still packed),
+  (0x8000 bottom level, 0x4 updateable, 0x2 built offline, 0x100 still packed;
+  names per the SDK traversal code, see `xbox-api-notes.md`),
   dword 1 the size in 64-byte nodes, 3 the number of elements, 4-9 the bounds,
   10 the offset of the box nodes, 12 the root's node pointer, 13 the offset of
   the elements, 14 the offset of the parent table (from the header; the static
   ones' index counts the leaves too, so it is negative).
 - An instance is 128 bytes at the top level's offset 13: a 3x4 matrix in dwords
-  0-11, id and mask, flags, the root pointer (bit 30 set for static ones), the
+  0-11, id and mask, flags, the root pointer (bit 30, "scaled local space", set
+  for static ones), the
   bottom level's address in 256-byte units.
 - The static world's structures are shipped **packed ("dehydrated")** and
   unpacked in place, once, by DecompressHeader, Box32/Box16Rehydration and

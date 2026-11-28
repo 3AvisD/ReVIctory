@@ -434,7 +434,213 @@ redesign.
      order. It must keep the CPU's view, which `XMem*` set, apart from the
      GPU's, which the queue copies set.
 
+## Second sweep: every value as the compiler sees it
+
+The first audit read the headers by eye. The second compiled them: a
+scratch script (kept outside the repo) collected the names of every enum
+value, `#define`, struct member, D3D function-table member and C++ virtual
+method in the gen9 headers, `xmem.h`, the audio headers (`apu.h`,
+`mf_x\xapu.h`, `mf_x\xdspaudio.h`, `acphal.h`, `shape*.h`), the runtime
+headers (`XGameRuntime*.h`, `XSystem.h`, `XTaskQueue.h`, `XAsync*.h`,
+`XGameSave*.h`, `XUser.h`, `XPackage.h`, `XStore.h`, `XDisplay.h`,
+`XGameUI.h`, `XNetworking.h`, `GameInput.h`, ...) and `aco_*.h`. A
+generated C++ program, built with MSVC against the installed SDK, printed
+each value, size and offset; virtual slots were read from the compiler's
+own call thunks. That gave about 6,300 values, 710 structs (3,500
+members) and 740 method slots, compared area by area with ours below.
+
+### Fixed in this sweep
+
+1. **32-bit bottom-of-pipe writes ignored their timestamp flags.**
+   `Write32BitValueBottomOfPipeX` takes the same flags as the 64-bit form
+   (1 GPU timestamp, 2 system timestamp). We stored the value argument
+   whatever the flags said; a title timing GPU work with 32-bit stamps read
+   a constant. Now the low half of the timestamp is stored.
+   `VICTORY_WRITE32_TIMESTAMPS=0` stores the value as before.
+2. **`AllocateFromCommandAllocatorX` (list 0x4a0) read its arguments as
+   64-bit.** Both are 32-bit in the header, so the upper register halves are
+   not the caller's to set. Garbage there failed the allocation (the title's
+   BVH builder writes through the pointer) or asked for a huge block. Both
+   list tables now read 32 bits.
+3. **Console sampler border modes.** The header's address mode enum has
+   three console values after the host's five: 6 half border, 7 mirror once
+   then border, 8 mirror once then half border. `CreateSamplerX` descriptions
+   with 7 or 8 clamped. They now mirror once, as the shader translator
+   already decodes the same hardware modes in immediate samplers. 6 still
+   clamps, as there.
+4. **DirectStorage queue options.** The field the title sets to 1 after the
+   queue name is the queue options, and bit 0 disables auto-submission. It is
+   now kept per queue: with `VICTORY_DSTORAGE_HALF=1`, a queue that disabled
+   auto-submission waits for its submit, as on the console. The default (no
+   half submits) is unchanged.
+5. **GameInput device table one slot short.** The header's device interface
+   ends at 0xa8 (exclusive raw access given back). Ours ended at 0xa0, so a
+   call there would have jumped past the table. Now it logs and answers
+   E_NOTIMPL like its neighbours.
+
+### Checked and matching in this sweep
+
+- **List, newer layout:** every slot we implement names the method we think
+  it does, from QueryInterface to 0x4a0. That includes 0x1e8 ExecuteIndirect,
+  0x230 depth bounds, 0x238/0x240 writes, 0x248/0x250 waits, 0x280
+  DispatchX, 0x2a8/0x2b0 copies, 0x320 DispatchMeshX, 0x3f0 shading rate,
+  0x408 DispatchMesh, 0x418/0x420 syncs, 0x458 ResetX, 0x490 Barrier and
+  0x4a0. The argument lists of all of them match too, apart from fix 2.
+  Dispatch flag 0x20 is the header's thread-dimensions flag.
+- **Device:** all 48 slots we fill, Device11's included. 0x230/0x238 are the
+  placed *raw* views, 0x428 is `CreatePlacedResourceX1` (GPU address,
+  resource desc 1, barrier layout), as `create_at_address` assumed.
+- **Small object tables:** fence (incl. 0x60 GPU address), allocator,
+  descriptor heap, heap, resource, pipeline, query heap, command signature
+  and root signature. Also DXGI's device, adapter, factory and output, with
+  `GetDisplayModeListX` at 0xa8.
+- **Frame pacing:** the arguments of `SetFrameIntervalX`, `ScheduleFrameEventX`,
+  `WaitFrameEventX` (token-on-time-out flag 2) and `GetFrameStatisticsX`. The
+  event types are origin 0, vblank 1, flip 2.
+- **Structs:** resource desc 1 (64 bytes; the mip region at 0x34), heap
+  properties, clear value and allocation info 1. The console view descs carry
+  the address at 0x28 and an image format at 0x30. The sampler desc's 27
+  words and all its enums match, and so do feature query numbering and the
+  sizes of the five feature structs we answer.
+- **Barriers:** the sync and access bits are the PC's, value for value, as
+  `groups.rs` assumes. The console's resource-state extras (the compression
+  hints from bit 25 up) are dropped by `pc_state`. Its resource-flag extras
+  include 0x80, 0x100 and 0x200, which mean other things on PC (0x100 is
+  PC's acceleration-structure flag); `host_texture_as` keeps only the low
+  four bits.
+- **XG:** the mip layout struct field for field (112 bytes, bank rotation at
+  0x50, tail position bit fields 11/11/10). Also the swizzle mode and layout
+  enums (mask 0x11f), the plane usages, and the 14 computer slots. The BVH
+  computer's table has a virtual destructor at 0x00 and its two
+  `DecompressBVH` overloads at 0x20/0x28. We do not implement it.
+- **Formats:** every DXGI value in our element table, including 115 to 120
+  and 189 to 191. The 156 hardware image formats are not used by our code.
+- **DirectStorage:** request, queue desc and desc 1, stats and error record.
+  Also the four interfaces (factory to 0x50, queue to 0x68) and the BCPack
+  mode numbers. Priorities are low -1 to real-time 2; we serve real-time
+  as high.
+- **XMem/XAlloc:** the attribute bit fields (object type 14, page size 2,
+  allocator 8, alignment 5 at bit 24, memory type 4, 32-bit at bit 33), the
+  address-width field at bit 12, `MEM_64K_PAGES`/`MEM_2MB_PAGES` and the
+  graphics flags.
+- **Audio:** the XApu connect, command, activate, process and result structs
+  (all packed, every offset as ours), the command and option numbers, and
+  the ACP command and message numbers.
+- **Runtime:** async block (56 bytes), provider data, game save container
+  and blob info, the store's game licence (104 bytes), analytics info (144),
+  installation progress, local storage space info and the connectivity hint.
+  The device types, user, store and package enums match too.
+- **GameInput:** the input (22 slots), reading (25) and device tables, apart
+  from fix 5. The device info is 320 bytes with the id at 0x20, and the key
+  and pad states are 12 and 28 bytes.
+- **AMD compiler containers (`aco_compute_pso.h`):** the compute container's
+  magic, 16-byte header, 16-byte entries and entry kinds (0 packet, 1
+  metadata, 6 code, 7 code metadata) are exactly what `native.rs` reads
+  from `ACCC` parts as "FSPX". Graphics stages compiled that way go in an
+  `ACGS` part *added* to a DXIL container, so the DXIL we translate is still
+  there.
+
+### Open, found in this sweep
+
+- **Placed shader views' image format.** The console view desc (64 bytes)
+  has a hardware image format at 0x30 and a memory type at 0x34. We build
+  the view from its DXGI format only. A title that leaves the DXGI format
+  unknown and names the image format would get a wrong view. Nothing so far
+  shows the title does.
+- **Default swizzle of unordered-access textures.** The texture layouts doc
+  gives 64KB_R_X as the default for render targets *and UAVs*. We pick
+  4KB_S for a UAV-only texture with layout 0, in `resource.rs` and in XG.
+  The October 2023 GDK moved 3D textures that are not render targets to
+  4KB_S, which we already do. Left alone: switching would move more textures
+  into the XOR gap (finding 8), where nothing can tile them, and change
+  their sizes. It belongs with the XOR work.
+- **XG tail position of 3D mips.** The header's tail position has a 10-bit
+  z at bit 22. We fill only x and y, because our layout has no z for tail
+  mips.
+- **`XMEM_2MB_ALIGN` (0x40)** in the XMem flags is ignored. Its meaning is
+  not documented beyond the name.
+- **Frame event object lists.** `ScheduleFrameEventX` takes a list of
+  objects to signal, and `WaitFrameEventX` a list to wait for, with the
+  index that ended the wait. Both are ignored. A title that relies on them
+  would hang or not pace; this one does neither.
+- **Heap method 0x50** (`GetGpuAddressX`) is missing from our heap table,
+  and **query type 12** (predication status) gets the 16-byte default
+  stride. Neither is called.
+- **The DSP status block's third word** is the first failed command
+  sequence; we leave it 0. The command's last field is a second input for
+  forward FFTs only, which we do not run.
+
+### What the console's traversal code says about BVH nodes
+
+`XDXRStandaloneTraverse*.hlsli` are the SDK's software traversals for the
+console's own node format. Compared with `victory-shader/src/bvh.rs` (our
+emulation of the node test) and `fork-ray-tracing.md` (what the dumps
+showed):
+
+- **Node pointers, kinds and box nodes** are exactly as `bvh.rs` has them:
+  the node is at `(pointer >> 3) * 64`, kinds 0-3 are triangles, 4 is a
+  16-bit box, 5 a 32-bit box (128 bytes, the last 16 unused), 6 an instance
+  and 7 a procedural primitive. A missing child is `0xffff_ffff`, and bounds
+  start at byte 16.
+- **Triangle (leaf) nodes hold four vertices, not five.** Bytes 0-47 are
+  the vertices, so only triangles 0 and 1 of the node exist. Bytes 48-59,
+  where the instruction's fifth vertex would be, hold the geometry index
+  and flags (flags in the low byte), the first primitive index and a second
+  one. Byte 60 is the barycentric remap, one byte per triangle. Our test
+  agrees: a builder of this format makes no kind 2 or 3 pointers, and the
+  metadata bytes are never read as a vertex.
+- **Instances are 128 bytes:** object-to-world at 0, id and mask at 48,
+  hit group offset and flags at 52, and at 56 the root node pointer (29
+  bits) with internal flags above. Bit 31 means an identity rotation and
+  bit 30 a scaled local space. The bottom level's address is at 60,
+  world-to-object at 64, then the instance index, parent and compression
+  parameters at 112 to 120. `fork-ray-tracing.md` read bit 30 as "static";
+  per the header it is the scaled-local-space flag. That the static ones
+  have it is an observation, not its meaning.
+- **The 64-byte header:** flags, size in 64-byte nodes, a CRC, element
+  count, scene bounds, node offset, a *signed* primitive remap offset, root
+  pointer, element offset, parent offset and compression parameters. In the
+  flags, the low half is the version (6 is the current one). In the high
+  half, 0x8000 is a bottom level, 0x1 compressed, 0x2 built offline, 0x4
+  updateable, 0x8 compressed for the GPU, 0xf0 a k-DOP level and 0x100
+  dehydrated. `memory.rs`'s packed test (bottom level and dehydrated) is
+  right. `fork-ray-tracing.md`'s names for 0x2 ("rehydrated") and 0x4
+  ("compacted") were guesses and are corrected there.
+- **Implication:** the node format our test emulates is the console's, with
+  no gap. The open question stays rounding and tie order, which no header
+  answers. List method 0x4a8 (rehydrate batched) exists. The title rehydrates
+  with its own compute programs instead, and the logs never show 0x4a8.
+
+### What the swizzle constants say about the XOR modes (finding 8)
+
+- The mode numbers are addrlib's GFX10 order (Z_X 24, S_X 25, D_X 26,
+  R_X 27) and `Swizzle` uses them already. The layout value is
+  `0x100 | mode`, mask 0x11f.
+- No header gives the pipe, packer or render-backend counts. The GPU
+  hardware configuration struct has only a frequency and a hardware
+  version, both deprecated on Series. The XG swizzle-pattern query returns
+  an "internal" equation index with no table. The layouts doc says only
+  that X and T patterns depend on the model (Anaconda or Lockhart), and that
+  X spans several blocks while T stays inside one.
+- So the open item stands as written: (a) address XOR modes with their
+  non-XOR pattern, or (b) port addrlib's GFX10.3 RB+ equations and
+  calibrate the pipe and packer counts on a pre-swizzled XOR asset. Nothing
+  in the SDK shortens (b). The DirectStorage "swizzle" modes are memory
+  channel interleaves, not texture XOR.
+
 ## What to test
+
+- **GPU timing and dynamic resolution.** With 32-bit timestamp writes now
+  real (fix 1), watch whether the title's resolution or quality scaling
+  behaves differently from before (sharper or blurrier over time, or
+  pulsing). `VICTORY_WRITE32_TIMESTAMPS=0` gives the old behaviour to
+  compare.
+- **Ray-traced lighting and the BVH builder** (`VICTORY_BVH_BUILDER=1`).
+  Fix 2 only matters if the builder's allocations ever failed. Look for
+  fewer null-pointer faults in the builder's stage.
+- **Texture edges.** Samplers with the console's mirror-once border modes
+  now mirror once instead of clamping. Look at decals and projected
+  textures at their edges.
 
 - **Sound.** Reverb in interiors and tunnels, and TV, radio and phone
   speakers in the world.
