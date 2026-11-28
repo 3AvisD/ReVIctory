@@ -855,13 +855,36 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 
 /// Whether a slot written with a view of another texture of the same kind
 /// in another place or size (`Kin::Moved`, `Kin::Sized`) goes on showing the
-/// one it shows while the card has no room (`VICTORY_KEEP_SHOWN_FULL`, on;
-/// `0`: only with room, as before: without it the slot was null, read as
-/// black, until the card had room and the new texture's upload had run,
-/// for seconds at a time in session play-20261127-033951).
+/// one it shows while the card has no room (`VICTORY_KEEP_SHOWN_FULL=1`;
+/// off: only with room, and the gray stand-in without, `shown_standin`).
+///
+/// It was on so a slot would not be null, black, for the seconds a new
+/// texture waits on a full card (session play-20261127-033951). But "of the
+/// same kind" is a texture of the same description, most often another one
+/// the title streamed in: shown for seconds, it is the wrong texture (roads
+/// with other roads' surfaces, play-20261128-011753). The stand-in is gray,
+/// and textures the card has no room for are made with fewer levels rather
+/// than held back where they can be (`draw.rs` `small_on_full_card`).
 fn keep_shown_full() -> bool {
-    crate::toggled!("VICTORY_KEEP_SHOWN_FULL")
+    crate::switch::on("VICTORY_KEEP_SHOWN_FULL")
 }
+
+/// Whether a slot held back for want of room stops showing another texture
+/// ([`HostHeap::texture_slot_unkeep`]; `VICTORY_FULL_STANDIN`, on; `0`: off).
+fn full_standin() -> bool {
+    crate::toggled!("VICTORY_FULL_STANDIN")
+}
+
+/// Whether `old`, which a slot shows, is another texture than the one `new`
+/// views: not the same placed texture (another level of it is the same
+/// texture), and a texture view at all.
+fn shows_another(old: &View, new: &View) -> bool {
+    old != new && is_texture_view(old) && kin(old, new) != Kin::Same
+}
+
+/// Slots that stopped showing another texture for want of room
+/// ([`HostHeap::texture_slot_unkeep`]), since the start.
+pub(crate) static UNKEPT_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The line of the stand-ins and of what keeps slots from them (with the
 /// memory lines).
@@ -873,11 +896,14 @@ pub(crate) fn neutral_line() -> String {
         "slots showing a gray stand-in now: {now} ({had} of them after having shown a texture), the longest for {longest} ms; \
          since the start: {given} given one ({after} after having shown a texture), {nulls} given a null view instead \
          (integer, multisampled or unknown views; VICTORY_NEUTRAL_KINDS={}: 1D, 3D and cubes get one), {kept_full} \
-         went on showing their old texture of the same kind while the card had no room (VICTORY_KEEP_SHOWN_FULL={}); \
+         went on showing their old texture of the same kind while the card had no room (VICTORY_KEEP_SHOWN_FULL={}), \
+         {} stopped showing another texture and showed the stand-in while the card had no room (VICTORY_FULL_STANDIN={}); \
          {} askings of room answered yes only by the holes of sparse blocks (VICTORY_ROOM_HOLES={}); {} slots made on \
          a full card from a host copy there already (VICTORY_FULL_KNOWN_COPY={})",
         u8::from(neutral_kinds()),
         u8::from(keep_shown_full()),
+        UNKEPT_FULL.load(Relaxed),
+        u8::from(full_standin()),
         crate::resource::ROOM_BY_HOLES.load(Relaxed),
         u8::from(crate::resource::room_holes()),
         crate::draw::HEAP_TEXTURES_FULL_KNOWN.load(Relaxed),
@@ -3057,6 +3083,57 @@ impl HostHeap {
         }
         let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
         matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture(&a, &b))
+    }
+
+    /// The card has no room for the texture of the record at `handle`, which
+    /// slot `index` is written with: if the slot goes on showing another
+    /// texture meanwhile ([`keeps_shown`]: one of the same description
+    /// elsewhere, or of another size, kept while the card had room a moment
+    /// ago), it shows the gray stand-in instead, until the new one is made
+    /// (`VICTORY_FULL_STANDIN`, on; `0`: it goes on showing the other, as
+    /// before). Another level of the same texture stays: that is the right
+    /// texture, sharper or blurrier. True: the slot was changed.
+    ///
+    /// The slot is held back for seconds while the card has no room
+    /// (`draw.rs` `texture_pass`), and a texture of the same description is
+    /// most often another one the title streamed into the place: in
+    /// play-20261128-011753 (1,344,000 askings answered "no room") roads
+    /// showed other roads' textures and car bodies other textures.
+    pub(crate) fn texture_slot_unkeep(&self, index: u32, handle: u64) -> bool {
+        if self.sampler || !full_standin() {
+            return false;
+        }
+        let key = record_key(handle);
+        let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
+            return false;
+        };
+        let stale = {
+            let _made = self.made.lock(index);
+            let shown = self.made.get(index).unwrap_or(0);
+            if shown == 0 || shown == key {
+                return false;
+            }
+            let Some(old) = view_at(shown as u32, (shown >> 32) as u32) else {
+                return false;
+            };
+            if !shows_another(&old, &view) {
+                return false;
+            }
+            let stale = self.note_buffer(index, Some(&view), true);
+            #[cfg(feature = "diagnostics")]
+            note_before(index, shown, "neutral, no room");
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            let kept = neutral_for(&view, self.at(index));
+            self.put(index);
+            self.clear_twin(index);
+            self.neutral_given(index, kept.is_some(), true);
+            self.keep(index, kept);
+            stale
+        };
+        UNKEPT_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.unmake_stale(index, stale);
+        true
     }
 
     /// Slot `index` is made from the record at `handle` (what it is now)
@@ -6360,6 +6437,44 @@ fn null_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a full card a slot stops showing a texture of the same description
+    /// elsewhere (most often another one streamed in), and of another size;
+    /// another level of the same placed texture is the right texture and
+    /// stays.
+    #[test]
+    fn on_a_full_card_a_slot_shows_no_other_texture() {
+        const TEXTURE_2D: u32 = 3;
+        let resource = |width: u32, height: u32, levels: u32| {
+            let mut r = [0u32; 14];
+            r[0] = TEXTURE_2D;
+            (r[4], r[6], r[7], r[8]) = (width, height, 1 | levels << 16, 71);
+            r
+        };
+        let view = |r: [u32; 14], address: u64, first: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[4]) = (71, 4, first);
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, r, d)
+        };
+        let road = view(resource(1024, 1024, 11), 0x1_0000_0000, 0);
+        // The same texture, viewed from its third level: kept.
+        let sharper = view(resource(1024, 1024, 11), 0x1_0000_0000, 2);
+        assert_eq!(kin(&road, &sharper), Kin::Same);
+        assert!(!shows_another(&road, &sharper));
+        // One of the same description at another address: another texture.
+        let other = view(resource(1024, 1024, 11), 0x2_0000_0000, 0);
+        assert_eq!(kin(&road, &other), Kin::Moved);
+        assert!(shows_another(&road, &other));
+        // Of another size.
+        let smaller = view(resource(512, 512, 10), 0x2_0000_0000, 0);
+        assert_eq!(kin(&road, &smaller), Kin::Sized);
+        assert!(shows_another(&road, &smaller));
+        // The very view: nothing to change.
+        assert!(!shows_another(&road, &road.clone()));
+        // Not kept on a full card unless asked for (`VICTORY_KEEP_SHOWN_FULL=1`).
+        assert!(!keep_shown_full());
+    }
 
     /// A slot unmade every other frame is counted each time, and as two
     /// frames apart from the second time on; others alone.

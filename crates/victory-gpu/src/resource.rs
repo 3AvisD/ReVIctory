@@ -1333,11 +1333,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..92 => 1024,
-        92..97 => 512,
-        _ => 256,
-    });
+    let max = set.unwrap_or_else(|| pressure_side(video_memory_percent(), crate::vram::on().then(crate::vram::target_percent), room_percent()));
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
@@ -1346,6 +1342,46 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         skip += 1;
     }
     skip
+}
+
+/// The largest side a new host copy of a streamed placed texture gets at
+/// `percent` of the card's budget in use ([`over_cap`]).
+///
+/// Under `VICTORY_VRAM_POLICY` (`line`: its [`crate::vram::target_percent`])
+/// fewer levels come before refusing: 1,024 under the policy's line, 512
+/// from it, 256 from the line where new textures stop ([`room`]'s
+/// `room_percent`), so a texture made then is a sixteenth of one made at
+/// 1,024 and is made rather than held back black (`draw.rs`
+/// `small_on_full_card`). The title rewrites a texture's view as it streams
+/// its levels in, and the copy is made again with them then
+/// ([`want_level`]), once the card has room. Without the policy, the steps
+/// of before: 512 from 92 %, 256 from 97 %.
+#[cfg(any(windows, test))]
+fn pressure_side(percent: u64, line: Option<u64>, stop: u64) -> u64 {
+    match line {
+        Some(line) if percent >= stop.max(line) => 256,
+        Some(line) if percent >= line => 512,
+        Some(_) => 1024,
+        None if percent >= 97 => 256,
+        None if percent >= 92 => 512,
+        None => 1024,
+    }
+}
+
+/// The bytes the host copy of the placed texture described by `desc` (the
+/// title's words) would take if made now for a view from level `first` (with
+/// the levels [`base_level`] leaves it now): for the texture pass to tell a
+/// texture it can make on a full card at a few levels. `None`: not a texture
+/// the title fills, or no layout known.
+#[cfg(windows)]
+pub(crate) fn copy_bytes_now(desc: &[u32; 14], first: u32) -> Option<u64> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if !fills(&d) {
+        return None;
+    }
+    let base = if held_only() { base_level(&d, first) } else { 0 };
+    footprint(&d.from_level(base)).map(|f| f.size)
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
@@ -2378,6 +2414,14 @@ pub(crate) fn let_go_idle() {
                 && let Some(evacuate) = crate::vram::evacuation(budget, used, pool.sparse_holes, pool.block, percent)
             {
                 plan = evacuate;
+            }
+            // (`VICTORY_EVICT_FOR_ROOM`: and what textures held back for want
+            // of room asked for, `crate::vram::urgent`.)
+            let wanted = crate::vram::take_wanted();
+            if wanted > 0 {
+                crate::vram::URGENT[0].fetch_add(1, Relaxed);
+                crate::vram::URGENT[1].fetch_add(wanted, Relaxed);
+                plan = crate::vram::urgent(plan, wanted);
             }
             (plan.idle_ms, plan.most, plan.drain, plan.empties_only)
         }
@@ -3796,6 +3840,24 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn new_copies_take_fewer_levels_from_the_policys_line() {
+        // The policy at 85, new textures stop at 90.
+        assert_eq!(pressure_side(70, Some(85), 90), 1024);
+        assert_eq!(pressure_side(84, Some(85), 90), 1024);
+        assert_eq!(pressure_side(85, Some(85), 90), 512);
+        assert_eq!(pressure_side(89, Some(85), 90), 512);
+        assert_eq!(pressure_side(90, Some(85), 90), 256);
+        assert_eq!(pressure_side(120, Some(85), 90), 256);
+        // A line above the stop: from the line straight to 256.
+        assert_eq!(pressure_side(93, Some(95), 90), 1024);
+        assert_eq!(pressure_side(95, Some(95), 90), 256);
+        // Without the policy, the steps of before.
+        assert_eq!(pressure_side(91, None, 90), 1024);
+        assert_eq!(pressure_side(92, None, 90), 512);
+        assert_eq!(pressure_side(97, None, 90), 256);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

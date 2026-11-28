@@ -543,7 +543,11 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
                     row(ui, "Submit", format!("{:.1} ms", stats.submit_ms), if stats.submit_ms > 30.0 { AMBER } else { TEXT });
                     if let Some((used, budget)) = stats.vram_local {
                         let pct = used as f64 * 100.0 / budget.max(1) as f64;
-                        row(ui, "VRAM", format!("{:.1} / {:.1} GB", gib(used), gib(budget)), share_color(pct, 92.0, 100.0));
+                        // (Amber past the policy's line with a few points of
+                        // slack, `crate::vram::target_percent`; red past the
+                        // budget, where the system moves memory to the PC's.)
+                        let warn = (crate::vram::target_percent() + 3) as f64;
+                        row(ui, "VRAM", format!("{:.1} / {:.1} GB · {pct:.0}%", gib(used), gib(budget)), share_color(pct, warn, 100.0));
                     }
                     if let Some(t) = stats.translators {
                         row(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { TEXT });

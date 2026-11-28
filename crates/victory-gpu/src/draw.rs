@@ -924,6 +924,105 @@ pub(crate) fn full_known_copy() -> bool {
 /// was there already ([`full_known_copy`]), since the start.
 pub(crate) static HEAP_TEXTURES_FULL_KNOWN: AtomicU64 = AtomicU64::new(0);
 
+/// The most bytes a new host copy may take to be made while the card has no
+/// room ([`small_on_full_card`]; `VICTORY_FULL_SMALL_KB`, 1,024; 0: none, as
+/// before).
+fn full_small_bytes() -> u64 {
+    static KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| {
+        std::env::var("VICTORY_FULL_SMALL_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(1024, |kb| kb.min(16 << 10))
+    }) << 10
+}
+
+/// What one pass may make of [`small_on_full_card`] copies in all.
+const FULL_SMALL_A_PASS: u64 = 64 << 20;
+
+/// Whether the texture of `view` (a slot's, the card has no room for new
+/// copies) is made all the same, and the bytes its copy takes: a texture the
+/// title fills whose copy, at the levels the card's pressure leaves it now
+/// (`resource::over_cap`: 256 texels a side from the line new textures stop
+/// at), takes at most [`full_small_bytes`]; while what is in use is under
+/// the budget itself (`memory`), and this pass made under
+/// [`FULL_SMALL_A_PASS`] of them (`spent`).
+///
+/// Held back, the slot showed nothing (black) or another texture for the
+/// seconds the card stayed full: play-20261128-011753 stood at 98 % of its
+/// budget with 1,344,000 askings answered "no room". A 256 by 256 BC7
+/// texture with its levels is 87 KB. The title writes the texture's view
+/// again as it streams levels in, and once the card has room
+/// ([`regrow_small`]) the copy is made again with them.
+fn small_on_full_card(view: &View, memory: Option<[u64; 4]>, spent: u64) -> Option<u64> {
+    let most = full_small_bytes();
+    let [budget, used, ..] = memory?;
+    if most == 0 || used >= budget || spent >= FULL_SMALL_A_PASS {
+        return None;
+    }
+    let bytes = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            crate::resource::copy_bytes_now(resource, crate::resource::first_mip(desc))?
+        }
+        View::Shader(object, _) if crate::resource::title_fills(*object as This) => {
+            crate::resource::title_texture_bytes(*object as This)
+        }
+        _ => return None,
+    };
+    (bytes > 0 && bytes <= most).then_some(bytes)
+}
+
+/// The bytes a slot's texture the card had no room for would take
+/// (`crate::vram::want_room`): its title memory from the level it is viewed
+/// from, an estimate of its copy.
+fn wanted_bytes(view: &View) -> u64 {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)).unwrap_or(0)
+        }
+        View::Shader(object, _) => crate::resource::title_texture_bytes(*object as This),
+        _ => 0,
+    }
+}
+
+/// Since the start: copies made small on a full card ([`small_on_full_card`])
+/// and their bytes; their memory made due again once the card had room
+/// ([`regrow_small`]).
+pub(crate) static HEAP_TEXTURES_SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The title memory (start, bytes) of the placed textures made small on a
+/// full card, for [`regrow_small`].
+static SMALL_MADE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes placed texture memory `at` of `len` bytes made small.
+fn note_small(at: u64, len: u64) {
+    let mut made = SMALL_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if made.len() < 1 << 16 {
+        made.push((at, len));
+    }
+}
+
+/// The card has room, and is under the policy's line (the levels of new
+/// copies are not held down, `resource::over_cap`): up to 256 of the
+/// textures made small on a full card are due again from the next frame,
+/// as memory the runtime mapped under them would make them
+/// (`descriptor::host::remapped`); the pass then makes their copy again with
+/// the levels their view shows, and the slot shows the small one until that
+/// one is uploaded (`resource::want_level`).
+fn regrow_small(memory: Option<[u64; 4]>) {
+    let Some([budget, used, ..]) = memory else { return };
+    let line = crate::vram::on().then(crate::vram::target_percent).unwrap_or(85);
+    if budget == 0 || u128::from(used) * 100 >= u128::from(budget) * u128::from(line) {
+        return;
+    }
+    let due: Vec<(u64, u64)> = {
+        let mut made = SMALL_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = made.len().saturating_sub(256);
+        made.split_off(keep)
+    };
+    HEAP_TEXTURES_SMALL[2].fetch_add(due.len() as u64, Ordering::Relaxed);
+    for (at, len) in due {
+        crate::descriptor::host::remapped(at as usize, len as usize);
+    }
+}
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -2813,11 +2912,15 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Bytes of copies made small on a full card by this pass.
+        let mut small_spent = 0u64;
         if first_piece {
             // Room again: the slots held back while the card was full are due
-            // now (`full_card_pass`).
+            // now (`full_card_pass`), and the textures made small then are
+            // made again with their levels (`regrow_small`).
             if room {
                 host.texture_slots_room(frame);
+                regrow_small(memory);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -3165,8 +3268,36 @@ impl State {
                             HEAP_TEXTURES_FULL_KNOWN.fetch_add(1, Ordering::Relaxed);
                             true
                         });
-                if !has_its_texture {
+                // Nor one the title fills that is small made now, at the
+                // levels the card's pressure leaves it (`small_on_full_card`):
+                // the right texture at a few levels, not black, nor another.
+                let small = !has_its_texture
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
+                        let Some(bytes) = small_on_full_card(&view, memory, small_spent) else {
+                            return false;
+                        };
+                        small_spent += bytes;
+                        HEAP_TEXTURES_SMALL[0].fetch_add(1, Ordering::Relaxed);
+                        HEAP_TEXTURES_SMALL[1].fetch_add(bytes, Ordering::Relaxed);
+                        if let View::Placed(false, resource, desc) = &view {
+                            let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            let first = crate::resource::first_mip(desc);
+                            note_small(at, crate::resource::placed_bytes_from(resource, first).unwrap_or(1));
+                        }
+                        true
+                    });
+                if !has_its_texture && !small {
                     refused += 1;
+                    // What it would take is let go of the copies nothing
+                    // holds, the least lately used first, at the next
+                    // submission (`crate::vram::want_room`); and the slot
+                    // shows no other texture meanwhile (the stand-in).
+                    if let Some(handle) = heap.handle(index) {
+                        if let Some(view) = crate::descriptor::view(handle) {
+                            crate::vram::want_room(wanted_bytes(&view));
+                        }
+                        host.texture_slot_unkeep(index, handle);
+                    }
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3183,8 +3314,8 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if small { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                if n == 1 || (n > 0 && n.is_multiple_of(500)) {
                     tracing::info!(
                         so_far = n,
                         slot = index,

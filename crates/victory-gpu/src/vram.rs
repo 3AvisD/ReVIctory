@@ -49,17 +49,70 @@ pub(crate) fn on() -> bool {
 }
 
 /// The share of the budget, in percent, the policy keeps what is in use
-/// under (`VICTORY_VRAM_TARGET_PERCENT`, 90; 60 to 98). The system's own
-/// count moves by some 100 MB between two looks a second apart; at 90 that
-/// is a tenth of a 11 GB budget to spare.
+/// under (`VICTORY_VRAM_TARGET_PERCENT`, 85; 60 to 98). The system's own
+/// count moves by some 100 MB between two looks a second apart, and the
+/// budget itself by hundreds of MB as other programs take memory: at 90 the
+/// card rode at 93-99 % of the budget in the soft-pages sessions of
+/// 2026-11-28 (play-20261127-233336, play-20261128-010052), and past it the
+/// system moves memory to the PC's. At 85 the room new textures stop at
+/// (`resource::room`, 90) is five points above the line the sweep drains to.
 pub(crate) fn target_percent() -> u64 {
     static PERCENT: OnceLock<u64> = OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_VRAM_TARGET_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |p| p.clamp(60, 98))
+            .map_or(85, |p| p.clamp(60, 98))
     })
+}
+
+/// Whether a texture the card had no room for has copies nothing holds let
+/// go for it at the next submission (`VICTORY_EVICT_FOR_ROOM`, on; `0`: only
+/// by the line, as before): [`want_room`], [`urgent`].
+pub(crate) fn evict_for_room() -> bool {
+    crate::toggled!("VICTORY_EVICT_FOR_ROOM")
+}
+
+/// Bytes of textures the texture pass had no room for since the sweep last
+/// looked ([`want_room`]).
+static WANTED: AtomicU64 = AtomicU64::new(0);
+/// Since the start: sweeps that let go for textures held back ([`urgent`]),
+/// the bytes asked for.
+pub(crate) static URGENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The texture pass held back a texture of about `bytes` for want of room:
+/// the next sweep lets go of as much (at least 64 KiB, at most 1 GiB asked
+/// at once) of copies nothing holds, the least lately used first
+/// ([`urgent`]), rather than leaving it black until the line's own drain
+/// gets to it.
+pub(crate) fn want_room(bytes: u64) {
+    if !on() || !evict_for_room() {
+        return;
+    }
+    let bytes = bytes.max(64 << 10);
+    let _ = WANTED.fetch_update(Relaxed, Relaxed, |w| Some(w.saturating_add(bytes).min(1 << 30)));
+}
+
+/// The bytes asked for since the last call ([`want_room`]).
+pub(crate) fn take_wanted() -> u64 {
+    WANTED.swap(0, Relaxed)
+}
+
+/// How long a texture must have been unused for an [`urgent`] sweep (ms; and
+/// the sweep's 4 frames).
+const URGENT_IDLE_MS: u64 = 500;
+
+/// `plan` with `wanted` bytes asked for by textures held back
+/// ([`want_room`]): it drains at least that much, of copies unused for
+/// [`URGENT_IDLE_MS`] (and four frames) that nothing holds. Evict before
+/// refusing: a copy nothing holds comes back from title memory at its next
+/// use; a texture held back is a surface without its texture now.
+pub(crate) fn urgent(plan: Plan, wanted: u64) -> Plan {
+    if wanted == 0 {
+        return plan;
+    }
+    let most = if plan.drain && !plan.empties_only { plan.most.max(wanted) } else { wanted };
+    Plan { idle_ms: plan.idle_ms.min(URGENT_IDLE_MS), most, drain: true, empties_only: false }
 }
 
 /// What the sweep of textures the title fills is to do now.
@@ -367,6 +420,23 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         KEPT_FIRST[0].load(Relaxed),
         KEPT_FIRST[1].load(Relaxed),
     );
+    let again = crate::descriptor::AGAIN_KINDS.each_ref().map(|a| a.load(Relaxed));
+    let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
+    tracing::info!(
+        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets a slot writes {} MB, left waiting {} targets slots only read (their copy would hold nothing; VICTORY_WAITING_AGAIN_TARGETS=1 makes them) {} MB of title memory; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN)",
+        again[0],
+        mb(again[1]),
+        again[2],
+        mb(again[3]),
+        again[4],
+        mb(again[5]),
+        small[0],
+        mb(small[1]),
+        small[2],
+        URGENT[0].load(Relaxed),
+        mb(URGENT[1].load(Relaxed)),
+        crate::descriptor::host::UNKEPT_FULL.load(Relaxed),
+    );
     // (`VICTORY_VRAM_LEDGER`: what keeps the textures of sparse blocks in
     // them, and every object by what made it, `crate::ledger`.)
     if crate::ledger::on() {
@@ -503,6 +573,23 @@ mod tests {
         assert_eq!(evacuation(budget, budget / 100 * 79, 2_300 * MB, BLOCK, 90), None);
         assert_eq!(evacuation(budget, budget / 100 * 91, 2_300 * MB, BLOCK, 90), None);
         assert_eq!(evacuation(0, used, 2_300 * MB, BLOCK, 90), None);
+    }
+
+    #[test]
+    fn textures_held_back_make_the_sweep_let_go_of_as_much_at_once() {
+        // Nothing asked: the plan as it is.
+        let keep = Plan { idle_ms: 600_000, most: u64::MAX, drain: false, empties_only: false };
+        assert_eq!(urgent(keep, 0), keep);
+        // Under the line: what was asked, of copies unused for half a second.
+        assert_eq!(urgent(keep, 40 * MB), Plan { idle_ms: URGENT_IDLE_MS, most: 40 * MB, drain: true, empties_only: false });
+        // Over the line already: the more of the two.
+        let drain = Plan { idle_ms: 1_000, most: 300 * MB, drain: true, empties_only: false };
+        assert_eq!(urgent(drain, 40 * MB).most, 300 * MB);
+        assert_eq!(urgent(drain, 900 * MB).most, 900 * MB);
+        assert_eq!(urgent(drain, 40 * MB).idle_ms, URGENT_IDLE_MS);
+        // Evacuating sparse blocks: replaced by the drain for what was asked.
+        let evacuate = Plan { idle_ms: 5_000, most: 256 * MB, drain: true, empties_only: true };
+        assert_eq!(urgent(evacuate, 40 * MB), Plan { idle_ms: URGENT_IDLE_MS, most: 40 * MB, drain: true, empties_only: false });
     }
 
     #[test]
