@@ -144,7 +144,7 @@ pub fn title_thread_point() {
     {
         f();
     }
-    if CHEAT_PENDING.load(Relaxed)
+    if (CHEAT_PENDING.load(Relaxed) || CHEAT_TICKING.load(Relaxed))
         && let Some(f) = CHEAT_THREAD_POINT.get()
     {
         f();
@@ -170,15 +170,40 @@ pub enum Cheat {
     NextWeather,
     /// The clock moved on to this hour (0-23), as the game skips time.
     SetHour(u8),
+    /// One of the game's own cheat vehicles spawned in front of the player:
+    /// the index in [`CHEAT_VEHICLES`].
+    SpawnVehicle(u8),
+    /// Cash added to the player's inventory by the game's own reward path.
+    AddCash,
+    /// God mode turned on (`true`) or off: the player's health refilled on
+    /// the game's update while on.
+    GodMode(bool),
 }
+
+/// The game's cheat vehicles the Cheats tab spawns: the number of the
+/// game's dormant cheat (7-15; 12 spawns the same model as 7 and is left
+/// out) and what the menu calls it. The model names are not in the game's
+/// code (64-bit model hashes only, `victory_hle::title_cheats`).
+pub const CHEAT_VEHICLES: [(u8, &str); 8] =
+    [(7, "No. 7"), (8, "No. 8"), (9, "No. 9"), (10, "No. 10"), (11, "No. 11"), (13, "No. 13"), (14, "No. 14"), (15, "No. 15")];
 
 impl Cheat {
     /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 7] =
-        [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle, Cheat::NextWeather, Cheat::SetHour(0)];
+    pub const ALL: [Cheat; 10] = [
+        Cheat::Heal,
+        Cheat::ClearWanted,
+        Cheat::WantedUp,
+        Cheat::WantedDown,
+        Cheat::RepairVehicle,
+        Cheat::NextWeather,
+        Cheat::SetHour(0),
+        Cheat::SpawnVehicle(0),
+        Cheat::AddCash,
+        Cheat::GodMode(false),
+    ];
 
     /// A number for passing through the game's task queue: the kind in the
-    /// low byte, an hour above it.
+    /// low byte, its value (an hour, a vehicle, on or off) above it.
     pub fn code(self) -> u32 {
         match self {
             Cheat::Heal => 0,
@@ -188,13 +213,18 @@ impl Cheat {
             Cheat::RepairVehicle => 4,
             Cheat::NextWeather => 5,
             Cheat::SetHour(h) => 6 | u32::from(h % 24) << 8,
+            Cheat::SpawnVehicle(i) => 7 | u32::from(i) << 8,
+            Cheat::AddCash => 8,
+            Cheat::GodMode(on) => 9 | u32::from(on) << 8,
         }
     }
 
     pub fn from_code(code: u32) -> Option<Cheat> {
         match code & 0xff {
             6 => Some(Cheat::SetHour(((code >> 8) % 24) as u8)),
-            kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !matches!(c, Cheat::SetHour(_))),
+            7 => ((code >> 8) < CHEAT_VEHICLES.len() as u32).then_some(Cheat::SpawnVehicle((code >> 8) as u8)),
+            9 if code >> 8 <= 1 => Some(Cheat::GodMode(code >> 8 == 1)),
+            kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !c.has_value()),
             _ => None,
         }
     }
@@ -204,8 +234,15 @@ impl Cheat {
     pub fn kind(self) -> Cheat {
         match self {
             Cheat::SetHour(_) => Cheat::SetHour(0),
+            Cheat::SpawnVehicle(_) => Cheat::SpawnVehicle(0),
+            Cheat::GodMode(_) => Cheat::GodMode(false),
             c => c,
         }
+    }
+
+    /// Whether the cheat carries a value (its code has bits above the kind).
+    fn has_value(self) -> bool {
+        matches!(self, Cheat::SetHour(_) | Cheat::SpawnVehicle(_) | Cheat::GodMode(_))
     }
 
     /// What the menu calls it.
@@ -218,6 +255,9 @@ impl Cheat {
             Cheat::RepairVehicle => "Repair vehicle",
             Cheat::NextWeather => "Next weather",
             Cheat::SetHour(_) => "Time of day",
+            Cheat::SpawnVehicle(_) => "Spawn a cheat vehicle",
+            Cheat::AddCash => "Add cash",
+            Cheat::GodMode(_) => "God mode",
         }
     }
 }
@@ -239,6 +279,12 @@ static CHEAT_PENDING: AtomicBool = AtomicBool::new(false);
 /// A function of the HLE side's that may take waiting cheats on the title's
 /// thread ([`title_thread_point`]).
 static CHEAT_THREAD_POINT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+/// Whether the HLE side wants [`title_thread_point`] even with no cheat
+/// waiting (god mode refills the health on the game's update while on).
+static CHEAT_TICKING: AtomicBool = AtomicBool::new(false);
+/// Whether god mode is on, as the HLE side last made it (what the menu's
+/// button shows).
+static GOD_MODE: AtomicBool = AtomicBool::new(false);
 /// At most this many cheats wait (more clicks while the game is busy are
 /// refused, not stacked).
 const CHEAT_QUEUE_MAX: usize = 4;
@@ -246,6 +292,22 @@ const CHEAT_QUEUE_MAX: usize = 4;
 /// Sets what [`title_thread_point`] runs while a cheat waits.
 pub fn set_cheat_thread_point(f: fn()) {
     let _ = CHEAT_THREAD_POINT.set(f);
+}
+
+/// Whether [`title_thread_point`] calls the HLE side's function on every
+/// call of the title's, not only while a cheat waits.
+pub fn set_cheat_ticking(on: bool) {
+    CHEAT_TICKING.store(on, Relaxed);
+}
+
+/// God mode is on or off now (the HLE side made it so).
+pub fn set_god_mode(on: bool) {
+    GOD_MODE.store(on, Relaxed);
+}
+
+/// Whether god mode is on.
+pub fn god_mode() -> bool {
+    GOD_MODE.load(Relaxed)
 }
 
 /// Whether the Cheats tab is on (`VICTORY_CHEATS`, else the menu's saved
@@ -436,6 +498,13 @@ mod tests {
         assert_eq!(Cheat::from_code(Cheat::SetHour(25).code()), Some(Cheat::SetHour(1)));
         assert_eq!(Cheat::from_code(0x105), None);
         assert_eq!(Cheat::SetHour(7).kind(), Cheat::SetHour(0));
+        assert_eq!(Cheat::from_code(Cheat::SpawnVehicle(7).code()), Some(Cheat::SpawnVehicle(7)));
+        assert_eq!(Cheat::from_code(Cheat::SpawnVehicle(8).code()), None);
+        assert_eq!(Cheat::from_code(Cheat::GodMode(true).code()), Some(Cheat::GodMode(true)));
+        assert_eq!(Cheat::from_code(0x209), None);
+        assert_eq!(Cheat::from_code(0x108), None);
+        assert_eq!(Cheat::SpawnVehicle(3).kind(), Cheat::SpawnVehicle(0));
+        assert_eq!(Cheat::GodMode(true).kind(), Cheat::GodMode(false));
 
         crate::live::CHEATS.store(false);
         request_cheat(Cheat::Heal);

@@ -1095,6 +1095,15 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::RepairVehicle => "The vehicle you are in (or the game's current one) repaired, as the game's dormant cheat does.",
         Cheat::NextWeather => "The next weather type, by the game's own weather step.",
         Cheat::SetHour(_) => "The clock moved on to that hour, as the game skips time (the next day if the hour has passed).",
+        Cheat::SpawnVehicle(_) => {
+            "One of the game's own dormant cheat vehicles, 10 m in front of you, by its own spawner (numbered as the game's cheats; their names are not in the game's code)."
+        }
+        Cheat::AddCash => {
+            "About $100,000 into your inventory through the game's own reward transaction (a cash-only reward of the game's, given as many times as it takes, at most 20), so the HUD and the save agree."
+        }
+        Cheat::GodMode(_) => {
+            "While on, your health is refilled by the game's own refill several times a second. Not true invincibility: a single hit that kills at once still kills."
+        }
     }
 }
 
@@ -1127,19 +1136,39 @@ fn cheats_tab(ui: &mut egui::Ui) {
                     ui.label(RichText::new(cheat.label()).size(14.0).color(TEXT));
                     ui.label(RichText::new(cheat_description(cheat)).size(10.5).color(FAINT));
                 });
-                if cheat.kind() != Cheat::SetHour(0) {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "Do it", allowed.is_ok()).clicked() {
-                            super::feed::request_cheat(cheat);
-                        }
-                    });
+                match cheat {
+                    Cheat::SetHour(_) | Cheat::SpawnVehicle(_) => {}
+                    Cheat::GodMode(_) => {
+                        let on = super::feed::god_mode();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_button(ui, if on { "Turn off" } else { "Turn on" }, allowed.is_ok()).clicked() {
+                                super::feed::request_cheat(Cheat::GodMode(!on));
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_button(ui, "Do it", allowed.is_ok()).clicked() {
+                                super::feed::request_cheat(cheat);
+                            }
+                        });
+                    }
                 }
             });
-            if cheat.kind() == Cheat::SetHour(0) {
+            if cheat == Cheat::SetHour(0) {
                 ui.horizontal(|ui| {
                     for (hour, text) in CHEAT_HOURS {
                         if primary_button(ui, text, allowed.is_ok()).clicked() {
                             super::feed::request_cheat(Cheat::SetHour(hour));
+                        }
+                    }
+                });
+            }
+            if cheat == Cheat::SpawnVehicle(0) {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, (_, text)) in super::feed::CHEAT_VEHICLES.iter().enumerate() {
+                        if primary_button(ui, text, allowed.is_ok()).clicked() {
+                            super::feed::request_cheat(Cheat::SpawnVehicle(i as u8));
                         }
                     }
                 });
@@ -1161,10 +1190,9 @@ fn cheats_tab(ui: &mut egui::Ui) {
     });
     card(ui, "Not offered", |ui| {
         for (what, why) in [
-            ("Money", "Cash is an inventory item in this game (its transaction code), not a plain value; no function of the game's that adds it safely was found yet."),
             ("Armour", "Not found yet in the game's code; Heal refills health only."),
-            ("God mode, infinite ammo", "Not found yet; nothing is offered that was not traced to the game's own function."),
-            ("Vehicle spawns", "The game's dormant cheat spawns eight vehicles by 64-bit model hashes whose names are not resolved yet."),
+            ("Infinite ammo", "Not found yet; nothing is offered that was not traced to the game's own function."),
+            ("Vehicles by name, other vehicles", "The game's code names models by 64-bit hashes only; the spawner offers the game's own cheat vehicles, not arbitrary models."),
         ] {
             ui.label(RichText::new(what).size(12.5).color(DIM));
             ui.label(RichText::new(why).size(10.5).color(FAINT));
