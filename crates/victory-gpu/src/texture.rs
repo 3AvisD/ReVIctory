@@ -1463,10 +1463,13 @@ impl Staging {
                 // one with more levels, which takes the levels both have
                 // from it while title memory still holds what it was filled
                 // from: told by this digest (its `holds`, [`card_offer`]).
-                // Otherwise not taken here, as before.
-                if self.level0 > 0 && keep_levels() {
-                    last.hash = Some(digest(read));
-                }
+                // Taken for every texture now (only for those of later
+                // levels before): a slot that keeps this copy for a texture
+                // moved elsewhere is told by it that the copy took other
+                // bytes (`crate::descriptor::host`, `VICTORY_KEEP_MOVED`),
+                // and one of before would say nothing changed. Only textures
+                // whose memory was written come here.
+                last.hash = Some(digest(read));
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1922,6 +1925,78 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         }
         digest(read) == held
     })
+}
+
+/// What title memory at another place holds against a texture's host copy
+/// ([`holds_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldThere {
+    /// The very bytes the copy was last filled from.
+    Same,
+    /// Other bytes.
+    Other,
+    /// Nothing of it could be read (not mapped, not shown by the runtime's
+    /// table).
+    Unreadable,
+    /// Only zeros: nothing was put there yet.
+    Zeros,
+    /// What the copy was filled from is not known.
+    Unknown,
+}
+
+/// Whether the texture `resource` describes, placed at `address` instead,
+/// holds what its host copy was last filled from (its `holds`): the levels
+/// from the one it was filled from on, read through the runtime's table
+/// where that shows the pages (`crate::host::read_there`), and told by the
+/// same digest. A texture the title moved: the old place may be unmapped
+/// already (with soft pages its pages were remapped to the new place), and
+/// the copy holds its bytes all the same.
+pub(crate) fn holds_at(resource: This, address: u64) -> HeldThere {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return HeldThere::Unknown;
+    };
+    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return HeldThere::Unknown;
+    };
+    let Some((_, desc)) = crate::resource::texture_memory(resource) else {
+        return HeldThere::Unknown;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return HeldThere::Unknown;
+    };
+    let size = layout.planes[0].layout.bytes_from(from) as usize;
+    if size == 0 {
+        return HeldThere::Unknown;
+    }
+    let mut read = vec![0u8; size];
+    held_there(crate::host::read_there(address as *const u8, &mut read), &read, held)
+}
+
+/// [`holds_at`] once `got` bytes of `read` were there.
+fn held_there(got: usize, read: &[u8], held: Digest) -> HeldThere {
+    if got == 0 {
+        HeldThere::Unreadable
+    } else if digest(read) == held {
+        HeldThere::Same
+    } else if read.iter().all(|&b| b == 0) {
+        HeldThere::Zeros
+    } else {
+        HeldThere::Other
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn another_place_is_told_by_the_digest_of_what_the_copy_holds() {
+    let texture: Vec<u8> = (0..4096u32).map(|i| (i % 253) as u8).collect();
+    let held = digest(&texture);
+    assert_eq!(held_there(texture.len(), &texture, held), HeldThere::Same);
+    let mut other = texture.clone();
+    other[4000] ^= 1;
+    assert_eq!(held_there(other.len(), &other, held), HeldThere::Other);
+    let zeros = vec![0u8; texture.len()];
+    assert_eq!(held_there(zeros.len(), &zeros, held), HeldThere::Zeros);
+    assert_eq!(held_there(0, &zeros, held), HeldThere::Unreadable);
 }
 
 /// Where the levels from `first` on of a title texture are: address and

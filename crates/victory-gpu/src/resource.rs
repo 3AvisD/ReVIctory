@@ -3177,6 +3177,44 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// The format and the shader view dimension (`D3D12_SRV_DIMENSION`
+/// numbering) of a view with no description of texture `this`: the whole
+/// resource. `None` for a buffer.
+#[cfg(windows)]
+pub(crate) fn default_view_kind(this: This) -> Option<(u32, u32)> {
+    let (_, d) = texture_memory(this)?;
+    Some((d.format, default_view_dimension(d.dimension, d.depth_or_array_size, d.sample_count)?))
+}
+
+/// [`default_view_kind`]'s dimension of a resource of `dimension` (1D 2, 2D
+/// 3, 3D 4), `layers` deep, of `samples`.
+fn default_view_dimension(dimension: u32, layers: u16, samples: u32) -> Option<u32> {
+    const TEXTURE_1D: u32 = 2;
+    const TEXTURE_2D: u32 = 3;
+    const TEXTURE_3D: u32 = 4;
+    Some(match dimension {
+        TEXTURE_1D if layers > 1 => 3,
+        TEXTURE_1D => 2,
+        TEXTURE_2D if samples > 1 && layers > 1 => 7,
+        TEXTURE_2D if samples > 1 => 6,
+        TEXTURE_2D if layers > 1 => 5,
+        TEXTURE_2D => 4,
+        TEXTURE_3D => 8,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_view_with_no_description_shows_the_whole_texture() {
+    assert_eq!(default_view_dimension(3, 1, 1), Some(4));
+    assert_eq!(default_view_dimension(3, 6, 1), Some(5));
+    assert_eq!(default_view_dimension(3, 1, 4), Some(6));
+    assert_eq!(default_view_dimension(2, 1, 1), Some(2));
+    assert_eq!(default_view_dimension(4, 1, 1), Some(8));
+    assert_eq!(default_view_dimension(1, 1, 1), None);
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

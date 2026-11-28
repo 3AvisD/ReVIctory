@@ -777,6 +777,17 @@ pub(crate) static NEUTRAL: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 static NEUTRAL_SHOWN: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), (u64, bool)>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Since the start, slots given a null view instead of the stand-in: of an
+/// integer format, multisampled, a view with no description whose texture
+/// was not told, and any other (a dimension not known here).
+static NULL_KINDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a view with no description (the whole texture) gets the stand-in
+/// of its texture's dimension (`VICTORY_DEFAULT_STANDIN`, on; `0`: a null
+/// view, black with alpha 0, as before; A/B-able).
+fn default_kinds() -> bool {
+    crate::toggled!("VICTORY_DEFAULT_STANDIN")
+}
 /// Makes the descriptor of a gray stand-in ([`neutral_of`]) for a slot of
 /// `view` at `at`, of the view's dimension (2D textures and arrays; with
 /// [`neutral_kinds`] 1D, 3D and cubes too, but no integer view); else a null
@@ -792,6 +803,11 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     let (format, dimension) = match view {
         View::Shader(_, Some(desc)) => (desc[0], desc[1]),
         View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        // A view with no description shows its whole texture: of the
+        // texture's dimension (`default_kinds`).
+        View::Shader(resource, None) if default_kinds() => {
+            crate::resource::default_view_kind(*resource as crate::object::This).unwrap_or((0, 0))
+        }
         _ => (0, 0),
     };
     let kinds = neutral_kinds();
@@ -863,6 +879,14 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     };
     let (Some(stand), Some(desc)) = (stand, desc) else {
         NEUTRAL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        const MULTISAMPLED: [u32; 2] = [6, 7];
+        let why = match (view, dimension) {
+            _ if integer => 0,
+            (_, d) if MULTISAMPLED.contains(&d) => 1,
+            (View::Shader(_, None), _) => 2,
+            _ => 3,
+        };
+        NULL_KINDS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         null_for(view, at);
         return None;
     };
@@ -908,6 +932,9 @@ fn shows_another(old: &View, new: &View) -> bool {
 /// ([`HostHeap::texture_slot_unkeep`]), since the start.
 pub(crate) static UNKEPT_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Of [`UNKEPT_FULL`], by [`Kin`] of what they showed: moved, sized, other.
+static UNKEPT_KINDS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// The line of the stand-ins and of what keeps slots from them (with the
 /// memory lines).
 pub(crate) fn neutral_line() -> String {
@@ -923,8 +950,11 @@ pub(crate) fn neutral_line() -> String {
          {} askings of room answered yes only by the holes of sparse blocks (VICTORY_ROOM_HOLES={}); {} slots made on \
          a full card from a host copy there already (VICTORY_FULL_KNOWN_COPY={}) (textures made small on a full \
          card: the residency line, VICTORY_FULL_SMALL_KB={}); slots that went on showing the same texture until its \
-         new copy came (VICTORY_KEEP_MOVED={}): {} moved and kept, {} refused (other bytes, or not readable), \
-         {} given the stand-in as their old copy changed; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}",
+         new copy came (VICTORY_KEEP_MOVED={}): kept {} (both places alike) and {} (the new place holds what the copy \
+         was filled from), refused {} (other bytes), {} (nothing readable), {} (zeros), {} (what the copy holds not \
+         known), {} given the stand-in as their old copy changed; of the slots given the stand-in for want of room, \
+         {} had a texture of the same description elsewhere, {} of another size, {} another; null views given: \
+         {} integer, {} multisampled, {} no description (VICTORY_DEFAULT_STANDIN={}), {} other; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}",
         u8::from(neutral_kinds()),
         u8::from(keep_shown_full()),
         UNKEPT_FULL.load(Relaxed),
@@ -938,6 +968,18 @@ pub(crate) fn neutral_line() -> String {
         SAFE_COUNTS[0].load(Relaxed),
         SAFE_COUNTS[1].load(Relaxed),
         SAFE_COUNTS[2].load(Relaxed),
+        SAFE_COUNTS[3].load(Relaxed),
+        SAFE_COUNTS[4].load(Relaxed),
+        SAFE_COUNTS[5].load(Relaxed),
+        SAFE_COUNTS[6].load(Relaxed),
+        UNKEPT_KINDS[0].load(Relaxed),
+        UNKEPT_KINDS[1].load(Relaxed),
+        UNKEPT_KINDS[2].load(Relaxed),
+        NULL_KINDS[0].load(Relaxed),
+        NULL_KINDS[1].load(Relaxed),
+        NULL_KINDS[2].load(Relaxed),
+        u8::from(default_kinds()),
+        NULL_KINDS[3].load(Relaxed),
         u8::from(standin_opaque()),
     )
 }
@@ -994,6 +1036,10 @@ struct SafeKeep {
     new: u64,
     handle: u64,
     copy: Option<(std::sync::Arc<crate::resource::Holds>, Option<(u32, crate::texture::Digest)>)>,
+    /// Kept; else refused, and asked again after [`REFUSED_MS`].
+    kept: bool,
+    /// When it was answered (`crate::host::now_ms`).
+    at: u64,
 }
 
 impl SafeKeep {
@@ -1007,9 +1053,16 @@ impl SafeKeep {
 static SAFE_KEPT: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), SafeKeep>>> =
     std::sync::LazyLock::new(Mutex::default);
 
-/// Since the start: slots kept by [`keep_moved`], refused (other bytes, or
-/// not readable), and those that stopped keeping because their copy changed.
-static SAFE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Since the start, slots asked about by [`keep_moved`]: kept as both places
+/// hold the same bytes, kept as the new place holds what the copy was filled
+/// from; refused as it holds other bytes, nothing readable, zeros, or what the
+/// copy was filled from is not known; and kept slots that stopped keeping
+/// because their copy changed.
+static SAFE_COUNTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// How long a refusal of [`keep_moved`] stands before the slot is asked
+/// about again (ms).
+const REFUSED_MS: u64 = 250;
 
 /// The bytes compared of two places ([`same_content`]): so many pieces of
 /// so many bytes, spread over the texture, its last bytes (the small levels)
@@ -3268,6 +3321,18 @@ impl HostHeap {
             if !shows_another(&old, &view) {
                 return false;
             }
+            // The same texture moved, which the pass found first: it needs
+            // no room to go on showing what it shows ([`keep_moved`]).
+            let kin = kin(&old, &view);
+            if keep_moved() && kin == Kin::Moved && self.keep_safely(index, (shown, &old), (key, &view), handle) {
+                return false;
+            }
+            let class = match kin {
+                Kin::Moved => 0,
+                Kin::Sized => 1,
+                _ => 2,
+            };
+            UNKEPT_KINDS[class].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stale = self.note_buffer(index, Some(&view), true);
             #[cfg(feature = "diagnostics")]
             note_before(index, shown, "neutral, no room");
@@ -3292,40 +3357,65 @@ impl HostHeap {
     /// the watch then, without reading memory again.
     fn keep_safely(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        use crate::texture::HeldThere;
         let own = std::ptr::from_ref(self) as usize;
+        let now = crate::host::now_ms();
         {
             let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(k) = kept.get(&(own, index)).filter(|k| k.shown == shown && k.new == new) {
-                return k.intact();
+                // A refusal is asked again after a while: the new place may
+                // be filled by then.
+                if k.kept || now.saturating_sub(k.at) < REFUSED_MS {
+                    return k.kept && k.intact();
+                }
             }
         }
         let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, view) else {
             return false;
         };
         let (a, b) = (placed_address(from), placed_address(to));
-        let read = |at: u64, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
-        let same = crate::resource::placed_bytes(resource).and_then(|bytes| same_content(read, a, b, bytes)) == Some(true);
-        if !same {
-            SAFE_COUNTS[1].fetch_add(1, Relaxed);
-            return false;
-        }
-        // The copy the slot shows: watched if it is the texture's copy now
-        // (the one a slot showing the old address fills).
         let shows = self.kept.get(index as usize).map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
-        let copy = crate::resource::texture_at(a, resource)
-            .and_then(crate::resource::made_copy)
-            .filter(|c| windows::core::Interface::as_raw(&c.texture) == shows)
-            .map(|c| {
-                let held = *c.holds.lock().unwrap_or_else(|e| e.into_inner());
-                (c.holds.clone(), held)
-            });
         if shows.is_null() {
             return false;
         }
-        SAFE_COUNTS[0].fetch_add(1, Relaxed);
-        let entry = SafeKeep { shown, new, handle, copy };
+        // The copy the slot shows, if it is the texture's copy now (the one
+        // a slot showing the old address fills): watched, and what it was
+        // filled from is known.
+        let texture = crate::resource::texture_at(a, resource);
+        let current = texture
+            .and_then(crate::resource::made_copy)
+            .filter(|c| windows::core::Interface::as_raw(&c.texture) == shows);
+        // Both places alike (the old one still holds it); else the new
+        // place holds what the copy was filled from (the old one may be
+        // unmapped by now: with soft pages a move remaps its pages).
+        let read = |at: u64, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
+        let alike = crate::resource::placed_bytes(resource).and_then(|bytes| same_content(read, a, b, bytes)) == Some(true);
+        // A copy whose fills are not told by a digest (levels on demand, a
+        // refresh that took none) could change unseen: not kept.
+        let blind = current.as_ref().is_some_and(|c| c.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        let there = match (alike, texture, &current) {
+            _ if blind => HeldThere::Unknown,
+            (true, ..) => HeldThere::Same,
+            (false, Some(texture), Some(_)) => crate::texture::holds_at(texture, b),
+            _ => HeldThere::Unknown,
+        };
+        let kept = there == HeldThere::Same;
+        let counted = match there {
+            HeldThere::Same if alike => 0,
+            HeldThere::Same => 1,
+            HeldThere::Other => 2,
+            HeldThere::Unreadable => 3,
+            HeldThere::Zeros => 4,
+            HeldThere::Unknown => 5,
+        };
+        SAFE_COUNTS[counted].fetch_add(1, Relaxed);
+        let copy = current.map(|c| {
+            let held = *c.holds.lock().unwrap_or_else(|e| e.into_inner());
+            (c.holds.clone(), held)
+        });
+        let entry = SafeKeep { shown, new, handle, copy, kept, at: now };
         SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
-        true
+        kept
     }
 
     /// Whether slot `index`, made from the record `shown`, keeps it by
@@ -3336,7 +3426,7 @@ impl HostHeap {
         }
         let own = std::ptr::from_ref(self) as usize;
         let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        kept.get(&(own, index)).is_some_and(|k| k.shown == shown && k.intact())
+        kept.get(&(own, index)).is_some_and(|k| k.kept && k.shown == shown && k.intact())
     }
 
     /// Whether slot `index` goes on showing its old texture by
@@ -3350,7 +3440,7 @@ impl HostHeap {
             return false;
         };
         let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        kept.get(&(own, index)).is_some_and(|k| k.shown == shown && k.new == new && k.intact())
+        kept.get(&(own, index)).is_some_and(|k| k.kept && k.shown == shown && k.new == new && k.intact())
     }
 
     /// The slots of this heap kept by [`keep_moved`]: those that show
@@ -3373,7 +3463,7 @@ impl HostHeap {
                 if self.made.get(index) != Some(k.shown) {
                     return false;
                 }
-                if k.intact() && on {
+                if !k.kept || k.intact() && on {
                     return true;
                 }
                 changed.push((index, k.handle, k.shown));
@@ -3383,7 +3473,7 @@ impl HostHeap {
         };
         for (index, handle, shown) in changed {
             if self.standin_until_made(index, handle, shown) {
-                SAFE_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SAFE_COUNTS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -7059,13 +7149,13 @@ mod tests {
         let holds: std::sync::Arc<crate::resource::Holds> =
             std::sync::Arc::new(std::sync::Mutex::new(Some((0, crate::texture::Digest(7)))));
         let held = *holds.lock().unwrap();
-        let kept = SafeKeep { shown: 1, new: 2, handle: 0, copy: Some((holds.clone(), held)) };
+        let kept = SafeKeep { shown: 1, new: 2, handle: 0, copy: Some((holds.clone(), held)), kept: true, at: 0 };
         assert!(kept.intact());
         *holds.lock().unwrap() = Some((0, crate::texture::Digest(8)));
         assert!(!kept.intact(), "another texture's bytes went into the copy");
         *holds.lock().unwrap() = None;
         assert!(!kept.intact());
-        assert!(SafeKeep { shown: 1, new: 2, handle: 0, copy: None }.intact());
+        assert!(SafeKeep { shown: 1, new: 2, handle: 0, copy: None, kept: true, at: 0 }.intact());
     }
 
     /// The stand-in is gray; opaque by default, half transparent as before.
