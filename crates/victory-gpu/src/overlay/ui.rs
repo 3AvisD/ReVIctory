@@ -1094,8 +1094,12 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::WantedDown => "One star less, by the game's own lower.",
         Cheat::RepairVehicle => "The vehicle you are in (or the game's current one) repaired, as the game's dormant cheat does.",
         Cheat::NextWeather => "The next weather type, by the game's own weather step.",
+        Cheat::SetHour(_) => "The clock moved on to that hour, as the game skips time (the next day if the hour has passed).",
     }
 }
+
+/// The hours the time-of-day buttons offer.
+const CHEAT_HOURS: [(u8, &str); 4] = [(6, "06:00"), (12, "12:00"), (19, "19:00"), (0, "00:00")];
 
 /// The Cheats tab (`VICTORY_CHEATS`): a button for each cheat and what the
 /// game did, read back.
@@ -1123,16 +1127,27 @@ fn cheats_tab(ui: &mut egui::Ui) {
                     ui.label(RichText::new(cheat.label()).size(14.0).color(TEXT));
                     ui.label(RichText::new(cheat_description(cheat)).size(10.5).color(FAINT));
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, "Do it", allowed.is_ok()).clicked() {
-                        super::feed::request_cheat(cheat);
+                if cheat.kind() != Cheat::SetHour(0) {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, "Do it", allowed.is_ok()).clicked() {
+                            super::feed::request_cheat(cheat);
+                        }
+                    });
+                }
+            });
+            if cheat.kind() == Cheat::SetHour(0) {
+                ui.horizontal(|ui| {
+                    for (hour, text) in CHEAT_HOURS {
+                        if primary_button(ui, text, allowed.is_ok()).clicked() {
+                            super::feed::request_cheat(Cheat::SetHour(hour));
+                        }
                     }
                 });
-            });
+            }
             if let Err(why) = &allowed {
                 note(ui, why, BAD);
             }
-            if let Some((_, outcome, what, at)) = cheats.done.iter().find(|d| d.0 == cheat) {
+            if let Some((_, outcome, what, at)) = cheats.done.iter().find(|d| d.0.kind() == cheat) {
                 let age = at.elapsed().as_secs_f32();
                 match outcome {
                     Outcome::Waiting => note(ui, &format!("{what} ({age:.0} s)"), AMBER),
@@ -1148,7 +1163,8 @@ fn cheats_tab(ui: &mut egui::Ui) {
         for (what, why) in [
             ("Money", "Cash is an inventory item in this game (its transaction code), not a plain value; no function of the game's that adds it safely was found yet."),
             ("Armour", "Not found yet in the game's code; Heal refills health only."),
-            ("God mode, infinite ammo, time of day", "Not found yet; nothing is offered that was not traced to the game's own function."),
+            ("God mode, infinite ammo", "Not found yet; nothing is offered that was not traced to the game's own function."),
+            ("Vehicle spawns", "The game's dormant cheat spawns eight vehicles by 64-bit model hashes whose names are not resolved yet."),
         ] {
             ui.label(RichText::new(what).size(12.5).color(DIM));
             ui.label(RichText::new(why).size(10.5).color(FAINT));

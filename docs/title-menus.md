@@ -150,6 +150,12 @@ apply would overwrite it.
   these cheats the same way (queue 4, from a title thread that has the game's queues); its
   module comment lists each function, and the Ghidra bookmarks are in category `cheats`. Cash
   is an inventory item (`joaat("CASH")` in the transaction code `+0x18d6930`); no money cheat.
+  Time of day: `+0x30139e0(h, m, s)` moves the clock on (a day later when the time has passed)
+  and sets it through `+0x1ab9b20` (also what loading a save calls); the clock is at
+  `+0xab5cdc0` (date) and `+0xab5cdd0` (hours, minutes, seconds). The cheat vehicles are 64-bit
+  model hashes (`+0x0bf810` looks them up); only cheat 15's hash shows up in data.rpf (lists of
+  model hashes in PSO data, no names), and the function that makes them from names is not found
+  (CityHash64 at `+0x4db9200` is the hash maps' hasher, the FNV-1a uses hash 8-byte keys).
 - **Settings categories**: `+0x3248bb0` maps a settings item's hashes to a category name
   (`+0x324a170`, `+0x324a230`, `+0x324a400`, `+0x324a580`; six item hashes map to "Graphics":
   0x8e5e1907, 0x9a6f7660, 0x66dc3753, 0xea88dc46, 0x274c585e, 0x299f3ebe, plus 0x9a4ecdb1;

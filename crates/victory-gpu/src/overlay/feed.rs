@@ -168,18 +168,44 @@ pub enum Cheat {
     RepairVehicle,
     /// The next weather.
     NextWeather,
+    /// The clock moved on to this hour (0-23), as the game skips time.
+    SetHour(u8),
 }
 
 impl Cheat {
-    pub const ALL: [Cheat; 6] = [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle, Cheat::NextWeather];
+    /// Each kind of cheat once (a time of day stands for all hours).
+    pub const ALL: [Cheat; 7] =
+        [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle, Cheat::NextWeather, Cheat::SetHour(0)];
 
-    /// A number for passing through the game's task queue.
+    /// A number for passing through the game's task queue: the kind in the
+    /// low byte, an hour above it.
     pub fn code(self) -> u32 {
-        self as u32
+        match self {
+            Cheat::Heal => 0,
+            Cheat::ClearWanted => 1,
+            Cheat::WantedUp => 2,
+            Cheat::WantedDown => 3,
+            Cheat::RepairVehicle => 4,
+            Cheat::NextWeather => 5,
+            Cheat::SetHour(h) => 6 | u32::from(h % 24) << 8,
+        }
     }
 
     pub fn from_code(code: u32) -> Option<Cheat> {
-        Cheat::ALL.get(code as usize).copied()
+        match code & 0xff {
+            6 => Some(Cheat::SetHour(((code >> 8) % 24) as u8)),
+            kind if code >> 8 == 0 => Cheat::ALL.get(kind as usize).copied().filter(|c| !matches!(c, Cheat::SetHour(_))),
+            _ => None,
+        }
+    }
+
+    /// The cheat without its value (what availability and outcomes are
+    /// kept by).
+    pub fn kind(self) -> Cheat {
+        match self {
+            Cheat::SetHour(_) => Cheat::SetHour(0),
+            c => c,
+        }
     }
 
     /// What the menu calls it.
@@ -191,6 +217,7 @@ impl Cheat {
             Cheat::WantedDown => "Wanted level −1",
             Cheat::RepairVehicle => "Repair vehicle",
             Cheat::NextWeather => "Next weather",
+            Cheat::SetHour(_) => "Time of day",
         }
     }
 }
@@ -238,14 +265,14 @@ pub(crate) fn cheats() -> Cheats {
 
 /// What the menu was told of `cheat` last.
 pub fn last_cheat_outcome(cheat: Cheat) -> Option<(Outcome, String)> {
-    cheats().done.iter().find(|d| d.0 == cheat).map(|d| (d.1, d.2.clone()))
+    cheats().done.iter().find(|d| d.0.kind() == cheat.kind()).map(|d| (d.1, d.2.clone()))
 }
 
 /// What came of a cheat asked for, for the menu (and the log, by the
 /// caller).
 pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: String) {
     let mut cheats = CHEATS.lock().unwrap_or_else(|e| e.into_inner());
-    cheats.done.retain(|d| d.0 != cheat);
+    cheats.done.retain(|d| d.0.kind() != cheat.kind());
     cheats.done.push((cheat, outcome, text, Instant::now()));
 }
 
@@ -256,13 +283,15 @@ pub(crate) fn request_cheat(cheat: Cheat) {
     if !cheats_enabled() {
         return refused("Cheats are off (Switches, Overlay, Cheats tab).");
     }
-    match cheats().each.as_ref().and_then(|each| each.iter().find(|e| e.0 == cheat).map(|e| e.1.clone())) {
+    match cheats().each.as_ref().and_then(|each| each.iter().find(|e| e.0 == cheat.kind()).map(|e| e.1.clone())) {
         Some(Ok(())) => {}
         Some(Err(why)) => return refused(&why),
         None => return refused("Not checked yet: the game's code is compared once it is loaded."),
     }
     let mut queue = CHEAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if queue.iter().any(|q| q.0 == cheat) {
+    // A second click on the same kind replaces the value (another hour).
+    if let Some(waiting) = queue.iter_mut().find(|q| q.0.kind() == cheat.kind()) {
+        waiting.0 = cheat;
         return;
     }
     if queue.len() >= CHEAT_QUEUE_MAX {
@@ -403,6 +432,10 @@ mod tests {
             assert_eq!(c.code() as usize, i);
         }
         assert_eq!(Cheat::from_code(99), None);
+        assert_eq!(Cheat::from_code(Cheat::SetHour(20).code()), Some(Cheat::SetHour(20)));
+        assert_eq!(Cheat::from_code(Cheat::SetHour(25).code()), Some(Cheat::SetHour(1)));
+        assert_eq!(Cheat::from_code(0x105), None);
+        assert_eq!(Cheat::SetHour(7).kind(), Cheat::SetHour(0));
 
         crate::live::CHEATS.store(false);
         request_cheat(Cheat::Heal);
@@ -431,6 +464,13 @@ mod tests {
         assert!(cheats_pending());
         assert_eq!(take_cheat_request(), Some(Cheat::Heal));
         assert!(!cheats_pending());
+        assert_eq!(take_cheat_request(), None);
+
+        // Another hour before the game took the first: the later one.
+        request_cheat(Cheat::SetHour(8));
+        request_cheat(Cheat::SetHour(21));
+        assert_eq!(last_outcome(Cheat::SetHour(0)).unwrap().0, Outcome::Waiting);
+        assert_eq!(take_cheat_request(), Some(Cheat::SetHour(21)));
         assert_eq!(take_cheat_request(), None);
 
         for c in [Cheat::Heal, Cheat::ClearWanted, Cheat::WantedUp, Cheat::WantedDown, Cheat::RepairVehicle] {
