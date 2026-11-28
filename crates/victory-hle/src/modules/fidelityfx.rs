@@ -1,7 +1,10 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
 //! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile.
-//! Other profiles keep the title's own console DLLs.
+//! Other profiles keep the title's own console DLLs. The PC DLL holds
+//! several upscaler versions; the context is made with the one
+//! `VICTORY_FSR_VERSION` asks for ([`FsrVersion`]: the newest FSR 3.1 by
+//! default, `4` for FSR 4.1.2 where the card has it).
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
 //! over chains of descriptions, each starting with a type id and the next
@@ -232,18 +235,64 @@ macro_rules! once {
     }};
 }
 
-/// Select the PC provider before the title's import registry is initialized.
+/// The FSR the user asked for (`VICTORY_FSR_VERSION`): 3.1 unless told
+/// otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsrVersion {
+    /// The newest FSR 3.1.x the SDK offers (`3`, `3.1`; the default), even
+    /// where the card has FSR 4. Without one the run stops, said why.
+    Fsr3_1,
+    /// FSR 4.1.2 where the SDK offers it for the card (`4`), otherwise the
+    /// newest 3.1 (said so).
+    Fsr4,
+}
+
+impl FsrVersion {
+    /// `VICTORY_FSR_VERSION`'s value; unset or empty is 3.1.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        let value = value.map(str::trim).unwrap_or("");
+        match version_number(value) {
+            "" | "3" | "3.1" => Ok(Self::Fsr3_1),
+            "4" | "4.1" | "4.1.2" => Ok(Self::Fsr4),
+            _ => Err(format!(
+                "VICTORY_FSR_VERSION={value}: expected 3 (FSR 3.1, the default) or 4 (FSR 4 where the card has it)"
+            )),
+        }
+    }
+
+    /// From the environment.
+    pub fn requested() -> Result<Self, String> {
+        Self::parse(std::env::var("VICTORY_FSR_VERSION").ok().as_deref())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fsr3_1 => "FSR 3.1",
+            Self::Fsr4 => "FSR 4",
+        }
+    }
+}
+
+/// Select the PC provider before the title's import registry is
+/// initialized, of the version `VICTORY_FSR_VERSION` asks for.
 pub fn use_host_dir(dir: &Path) -> Result<(), String> {
-    let (host, version) = load(dir)?;
+    let wanted = FsrVersion::requested()?;
+    let (host, version) = load(dir, wanted)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    if !is_fsr_4_1_2(&version) {
+    if wanted == FsrVersion::Fsr4 && !is_fsr_4_1_2(&version) {
         tracing::warn!(
             version,
-            "FidelityFX: the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
+            "FidelityFX: FSR 4 was asked for (VICTORY_FSR_VERSION=4) but the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
         );
     }
-    tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    tracing::info!(
+        folder = %dir.display(),
+        asked = wanted.label(),
+        version,
+        "FidelityFX: selected PC upscaler (in place of the title's console FidelityFX)"
+    );
+    victory_gpu::overlay::set_upscaler(format!("AMD FSR {version} (PC FidelityFX)"));
     Ok(())
 }
 
@@ -252,7 +301,7 @@ pub fn serving() -> bool {
     HOST.get().is_some()
 }
 
-fn load(dir: &Path) -> Result<(Host, String), String> {
+fn load(dir: &Path, wanted: FsrVersion) -> Result<(Host, String), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -284,7 +333,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let (provider_id, version) = select_version(query, &device)?;
+    let (provider_id, version) = select_version(query, &device, wanted)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -302,13 +351,28 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     Ok((host, version))
 }
 
+/// A version name without a leading `FSR` or `v` (`FSR 3.1.5` → `3.1.5`).
+fn version_number(name: &str) -> &str {
+    let name = name.trim();
+    let name = match name.get(..3) {
+        Some(head) if head.eq_ignore_ascii_case("fsr") => name[3..].trim_start(),
+        _ => name,
+    };
+    name.strip_prefix(['v', 'V']).unwrap_or(name)
+}
+
 fn is_fsr_4_1_2(name: &str) -> bool {
-    name.strip_prefix("4.1.2")
+    version_number(name)
+        .strip_prefix("4.1.2")
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
-fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
+fn select_version(
+    query_fn: Call,
+    device: &ID3D12Device,
+    wanted: FsrVersion,
+) -> Result<(u64, String), String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -349,39 +413,56 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             offered.push((id, name));
         }
     }
-    choose(offered)
+    tracing::info!(
+        offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+        "FidelityFX: upscaler versions the SDK offers this adapter"
+    );
+    choose(offered, wanted)
 }
 
 /// The patch number of an FSR 3.1 provider's name (`3.1.5` → 5); `None` for
 /// any other version (`3.10.0`, `2.3.4`, `4.1.2`).
 fn fsr_3_1_patch(name: &str) -> Option<u32> {
-    let patch = name.strip_prefix("3.1.")?;
+    let patch = version_number(name).strip_prefix("3.1.")?;
     let digits = patch.len() - patch.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     patch[..digits].parse().ok()
 }
 
-/// The provider to ask for, of those the SDK offers for the adapter: FSR
-/// 4.1.2 where there is one, otherwise the newest FSR 3.1 (which runs on any
-/// D3D12 card; AMD offers 4 on few). With neither, what was offered is said.
-fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
-    if let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
-        return Ok(offered.into_iter().nth(at).unwrap());
-    }
-    let newest = offered
+/// The newest FSR 3.1 of those offered, if any.
+fn newest_3_1(offered: &[(u64, String)]) -> Option<usize> {
+    offered
         .iter()
         .enumerate()
         .filter_map(|(at, (_, name))| fsr_3_1_patch(name).map(|patch| (patch, at)))
-        .max_by_key(|&(patch, _)| patch);
-    match newest {
-        Some((_, at)) => Ok(offered.into_iter().nth(at).unwrap()),
-        None => {
-            let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
-            Err(format!(
-                "the SDK offers this adapter neither FSR 4.1.2 nor FSR 3.1 (offered: {}); run without -Fsr4K (VICTORY_FSR_4K)",
-                if names.is_empty() { "nothing".into() } else { names.join(", ") }
-            ))
-        }
+        .max_by_key(|&(patch, _)| patch)
+        .map(|(_, at)| at)
+}
+
+/// The provider to ask for, of those the SDK offers for the adapter: for
+/// 3.1 the newest FSR 3.1 (even where the card has FSR 4); for 4, FSR 4.1.2
+/// where there is one, otherwise the newest 3.1 (which runs on any D3D12
+/// card; AMD offers 4 on few). Without one, what was offered is said.
+fn choose(offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, String), String> {
+    let at = match wanted {
+        FsrVersion::Fsr4 => offered
+            .iter()
+            .position(|(_, name)| is_fsr_4_1_2(name))
+            .or_else(|| newest_3_1(&offered)),
+        FsrVersion::Fsr3_1 => newest_3_1(&offered),
+    };
+    if let Some(at) = at {
+        return Ok(offered.into_iter().nth(at).unwrap());
     }
+    let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+    let names = if names.is_empty() { "nothing".into() } else { names.join(", ") };
+    Err(match wanted {
+        FsrVersion::Fsr3_1 => format!(
+            "the SDK offers this adapter no FSR 3.1 (offered: {names}); try VICTORY_FSR_VERSION=4 (play.ps1 -FsrVersion 4), or run without -Fsr3/-Fsr4K (VICTORY_FSR_4K) for the title's own upscaling"
+        ),
+        FsrVersion::Fsr4 => format!(
+            "the SDK offers this adapter neither FSR 4.1.2 nor FSR 3.1 (offered: {names}); run without -Fsr3/-Fsr4K (VICTORY_FSR_4K) for the title's own upscaling"
+        ),
+    })
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -736,15 +817,24 @@ fn record_dispatch(
     if code == OK {
         victory_gpu::external::output_written(output);
         ctx.first_dispatch.call_once(|| {
-            tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
+            tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                "FidelityFX 4 recorded the title's temporal dispatch");
+                "FidelityFX recorded the title's temporal dispatch");
+            victory_gpu::overlay::set_upscaler(format!(
+                "AMD FSR {} (PC FidelityFX) · {}×{} → {}×{}",
+                host.provider_name,
+                dispatch.render_size[0],
+                dispatch.render_size[1],
+                output_size[0],
+                output_size[1]
+            ));
         });
     } else {
         once!(
             warn,
             code,
-            "FidelityFX 4 provider rejected the title dispatch"
+            provider = host.provider_name,
+            "FidelityFX provider rejected the title dispatch"
         );
     }
     code
@@ -850,7 +940,7 @@ mod tests {
     #[test]
     fn without_the_dll_the_titles_own_runs() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path()).err().unwrap().contains(DLL));
+        assert!(load(dir.path(), FsrVersion::Fsr3_1).err().unwrap().contains(DLL));
         assert!(!serving());
         let symbol = victory_pe::ImportSymbol::Name {
             hint: 0,
@@ -867,24 +957,58 @@ mod tests {
         names.iter().zip(1..).map(|(name, id)| (id, name.to_string())).collect()
     }
 
-    /// FSR 4.1.2 where the SDK offers it; otherwise the newest 3.1, which
-    /// is what a card without FSR 4 is offered; with neither, said so.
+    /// Asked for 4: FSR 4.1.2 where the SDK offers it; otherwise the newest
+    /// 3.1, which is what a card without FSR 4 is offered; with neither,
+    /// said so.
     #[test]
-    fn the_provider_is_4_1_2_or_else_the_newest_3_1() {
-        assert_eq!(choose(offered(&["3.1.5", "4.1.2", "2.3.4"])), Ok((2, "4.1.2".into())));
-        assert_eq!(choose(offered(&["4.1.2 (ML)", "3.1.5"])), Ok((1, "4.1.2 (ML)".into())));
-        assert_eq!(choose(offered(&["2.3.4", "3.1.4", "3.1.5"])), Ok((3, "3.1.5".into())));
-        assert_eq!(choose(offered(&["3.1.10", "3.1.9"])), Ok((1, "3.1.10".into())));
+    fn asked_for_4_the_provider_is_4_1_2_or_else_the_newest_3_1() {
+        let four = |names: &[&str]| choose(offered(names), FsrVersion::Fsr4);
+        assert_eq!(four(&["3.1.5", "4.1.2", "2.3.4"]), Ok((2, "4.1.2".into())));
+        assert_eq!(four(&["4.1.2 (ML)", "3.1.5"]), Ok((1, "4.1.2 (ML)".into())));
+        assert_eq!(four(&["2.3.4", "3.1.4", "3.1.5"]), Ok((3, "3.1.5".into())));
+        assert_eq!(four(&["3.1.10", "3.1.9"]), Ok((1, "3.1.10".into())));
         // Other versions are not taken for either.
-        assert_eq!(choose(offered(&["4.1.20", "3.1.5", "3.10.0"])), Ok((2, "3.1.5".into())));
-        let none = choose(offered(&["2.3.4", "4.0.3"])).unwrap_err();
+        assert_eq!(four(&["4.1.20", "3.1.5", "3.10.0"]), Ok((2, "3.1.5".into())));
+        let none = four(&["2.3.4", "4.0.3"]).unwrap_err();
         assert!(none.contains("2.3.4, 4.0.3") && none.contains("-Fsr4K"), "{none}");
-        assert!(choose(Vec::new()).unwrap_err().contains("nothing"));
+        assert!(four(&[]).unwrap_err().contains("nothing"));
         assert_eq!(fsr_3_1_patch("3.1.5"), Some(5));
         assert_eq!(fsr_3_1_patch("3.1.5-beta"), Some(5));
         assert_eq!(fsr_3_1_patch("3.1."), None);
         assert_eq!(fsr_3_1_patch("3.10.0"), None);
         assert_eq!(fsr_3_1_patch("4.1.2"), None);
+    }
+
+    /// Asked for 3.1 (the default): the newest 3.1 even where 4 is offered
+    /// (an RDNA4 card); without a 3.1 the run stops, not another version.
+    #[test]
+    fn asked_for_3_1_the_provider_is_the_newest_3_1_even_beside_4() {
+        let three = |names: &[&str]| choose(offered(names), FsrVersion::Fsr3_1);
+        assert_eq!(three(&["4.1.2", "3.1.5", "2.3.4"]), Ok((2, "3.1.5".into())));
+        assert_eq!(three(&["4.1.2", "4.0.3", "3.1.4", "3.1.5"]), Ok((4, "3.1.5".into())));
+        assert_eq!(three(&["3.1.9", "4.1.2", "3.1.10"]), Ok((3, "3.1.10".into())));
+        // Names as some SDK builds spell them.
+        assert_eq!(three(&["FSR 4.1.2", "FSR 3.1.5"]), Ok((2, "FSR 3.1.5".into())));
+        assert_eq!(three(&["v3.1.4"]), Ok((1, "v3.1.4".into())));
+        assert_eq!(choose(offered(&["FSR 4.1.2", "FSR 3.1.5"]), FsrVersion::Fsr4), Ok((1, "FSR 4.1.2".into())));
+        let none = three(&["4.1.2", "2.3.4", "3.10.0"]).unwrap_err();
+        assert!(none.contains("no FSR 3.1") && none.contains("4.1.2, 2.3.4, 3.10.0"), "{none}");
+        assert!(none.contains("VICTORY_FSR_VERSION=4"), "{none}");
+        assert!(three(&[]).unwrap_err().contains("nothing"));
+    }
+
+    #[test]
+    fn the_version_switch_defaults_to_3_1() {
+        assert_eq!(FsrVersion::parse(None), Ok(FsrVersion::Fsr3_1));
+        for v in ["", " ", "3", "3.1", "fsr3", "FSR 3.1", " 3 "] {
+            assert_eq!(FsrVersion::parse(Some(v)), Ok(FsrVersion::Fsr3_1), "{v:?}");
+        }
+        for v in ["4", "4.1", "4.1.2", "FSR4", "fsr 4"] {
+            assert_eq!(FsrVersion::parse(Some(v)), Ok(FsrVersion::Fsr4), "{v:?}");
+        }
+        for v in ["2", "3.0", "5", "quality", "3.1.5"] {
+            assert!(FsrVersion::parse(Some(v)).unwrap_err().contains("expected 3"), "{v:?}");
+        }
     }
 
     #[test]

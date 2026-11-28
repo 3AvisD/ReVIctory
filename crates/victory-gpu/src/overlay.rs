@@ -115,6 +115,20 @@ pub(crate) fn set_menu(open: bool) {
     input::menu_changed(open);
 }
 
+/// The upscaler serving the title's FidelityFX, as the Stats tab names it
+/// (`victory_hle::modules::fidelityfx`); `None`: the title's own.
+static UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Names the upscaler for the Stats tab (read-only there).
+pub fn set_upscaler(line: String) {
+    *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+}
+
+/// What [`set_upscaler`] named last.
+pub(crate) fn upscaler() -> Option<String> {
+    UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Pixels per egui point for a picture `height` lines high, at the scale
 /// asked for (`crate::live::OVERLAY_SCALE`, from `VICTORY_OVERLAY_SCALE`).
 pub(crate) fn pixels_per_point(height: u32, user: f32) -> f32 {

@@ -546,6 +546,7 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
             kv(ui, "Recording lists", format!("{ms:.1} ms (all threads)"), TEXT);
         }
         kv(ui, "Picture", format!("{} × {} · {} draws", s.size.0, s.size.1, s.draws), TEXT);
+        kv(ui, "Upscaler", super::upscaler().unwrap_or_else(|| "the title's own".to_owned()), TEXT);
         if s.dropped > 0 {
             kv(ui, "Draws skipped", format!("{} a frame", s.dropped), AMBER);
         }
