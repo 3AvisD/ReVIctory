@@ -308,7 +308,7 @@ pub fn without_upscaler() {
     victory_gpu::framegen::no_upscaler();
 }
 
-/// A setting the overlay's menu saved (`%LOCALAPPDATA%\victory\overlay.txt`):
+/// A setting the overlay's menu saved (`%LOCALAPPDATA%\revictory\overlay.txt`):
 /// the FSR profile and version it chose for the next start.
 pub fn saved_setting(key: &str) -> Option<String> {
     victory_gpu::overlay::saved_setting(key)

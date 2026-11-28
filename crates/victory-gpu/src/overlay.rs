@@ -41,9 +41,9 @@ pub(crate) fn startup_card() -> bool {
 }
 
 /// The overlay's settings kept from run to run: `key=value` lines in
-/// `%LOCALAPPDATA%\victory\overlay.txt`.
+/// `%LOCALAPPDATA%\revictory\overlay.txt`.
 fn settings_file() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("victory").join("overlay.txt"))
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("overlay.txt"))
 }
 
 /// The value saved for `key`, if any.

@@ -81,7 +81,7 @@ traced indirect light), no popping objects, the intro movie playing as it should
 
    Edit `victory.toml` and set `[paths].game_dir` to your game folder (the folder that
    holds `game_scarlett_master.exe`); steps 3 and 4 read the game's shaders from there.
-   Everything the runtime writes goes to `%LOCALAPPDATA%\victory` unless you set
+   Everything the runtime writes goes to `%LOCALAPPDATA%\revictory` unless you set
    `cache_dir` or `data_dir` (keep them **outside** this folder). AMD's FidelityFX DLLs
    for `-Fsr3` and `-FrameGen` come with the repository in `bin\fidelityfx-2.4.0`
    ([FSR](#amd-fsr-upscaling-and-frame-generation)).
@@ -210,7 +210,7 @@ code is compared first; one that differs is shown as unavailable. God mode refil
 health, so a hit that kills at once still kills. Armour and infinite ammo are not
 offered. *No cheat has been confirmed to work in a logged run yet (2026-11-28).*
 
-Menu choices are saved in `%LOCALAPPDATA%\victory\overlay.txt`.
+Menu choices are saved in `%LOCALAPPDATA%\revictory\overlay.txt`.
 
 ## AMD FSR upscaling and frame generation
 
@@ -250,7 +250,7 @@ FSR 3.1 otherwise. The log names the version it picked ("selected PC upscaler").
 turns on and off live in a run that started with it, and otherwise from the next start.
 The FSR profile and version there are for the next start. A profile
 picked there applies to **every** later run, also without `-Fsr3`; delete the `fsr_`
-lines in `%LOCALAPPDATA%\victory\overlay.txt` to go back to the game's own upscaler.
+lines in `%LOCALAPPDATA%\revictory\overlay.txt` to go back to the game's own upscaler.
 
 **Graphics memory:** the 4K output costs about **2 GB** more. On a 16 GB card, watch the
 overlay's memory line; Windows' budget shrinks while other programs hold the card.
@@ -320,10 +320,10 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 | What | Where |
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
-| The runtime's crash records | `%LOCALAPPDATA%\victory\data\<title id>\crashes.log` |
-| The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\victory\data\<title id>\dumps\` |
-| Menu settings | `%LOCALAPPDATA%\victory\overlay.txt` |
-| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\victory\cache`) |
+| The runtime's crash records | `%LOCALAPPDATA%\revictory\data\<title id>\crashes.log` |
+| The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\dumps\` |
+| Menu settings | `%LOCALAPPDATA%\revictory\overlay.txt` |
+| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
 
 **Something is wrong:**
 
