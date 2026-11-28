@@ -260,33 +260,6 @@ pub(crate) fn written_elsewhere(at: usize, len: usize) {
     pages.dedup();
     COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
     stamp(&pages);
-    tell_textures(&pages);
-}
-
-/// The table's `pages` (page numbers, in order) were written through another
-/// view of their physical pages: textures placed there that shaders pick by
-/// index are looked at again (`crate::descriptor::host::page_written`, as
-/// for a write the runtime tells at the address). The guards' notices of
-/// such writes reach the view written, never the table's address, and the
-/// texture pass found them only in its few looks after an upload ("changed
-/// after its upload with nothing to tell of it"): a texture filled through
-/// the pool after its page was copied stayed as first uploaded, black.
-fn tell_textures(pages: &[usize]) {
-    let mut run: Option<(usize, usize)> = None;
-    for &page in pages {
-        match run {
-            Some((first, last)) if last == page => run = Some((first, page + 1)),
-            _ => {
-                if let Some((first, last)) = run {
-                    crate::descriptor::host::page_written(first * PAGE, (last - first) * PAGE);
-                }
-                run = Some((page, page + 1));
-            }
-        }
-    }
-    if let Some((first, last)) = run {
-        crate::descriptor::host::page_written(first * PAGE, (last - first) * PAGE);
-    }
 }
 
 /// A write through another view of the physical page the table shows at
@@ -302,7 +275,6 @@ pub(crate) fn changed_by_alias(at: usize, len: usize) {
         .collect();
     COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
     stamp(&pages);
-    tell_textures(&pages);
 }
 
 /// Whether the table shows a page of `[start, end)` (it has a stamp): the
@@ -346,17 +318,11 @@ fn guard_elsewhere(start: usize, end: usize) {
         stamp(&pages);
         return;
     }
-    let written = crate::watch::guard_soft_aliases(start, end);
-    let pages: Vec<usize> = written.iter().map(|&(page, _)| page / PAGE).collect();
-    stamp(&pages);
-    // (Textures there are told of a view written while it was open, once,
-    // when it is guarded again; not at every asking while it rests.)
-    let opened: Vec<usize> = written
-        .iter()
-        .filter(|&&(_, opened)| opened)
-        .map(|&(page, _)| page / PAGE)
+    let uncovered: Vec<usize> = crate::watch::guard_soft_aliases(start, end)
+        .into_iter()
+        .map(|page| page / PAGE)
         .collect();
-    tell_textures(&opened);
+    stamp(&uncovered);
 }
 
 /// Diagnostic (`VICTORY_SOFT_EVERY_TIME=1`; off by default): every page the
@@ -799,25 +765,6 @@ mod tests {
         );
         let calm = crate::watch::writes(heap, heap + PAGE, true).unwrap();
         assert!(!newer(&calm, guarded.0), "and nothing new after that");
-
-        // Which of those also tell the textures there (`tell_textures`): a
-        // view open until now, guarded again, yes; one that only cannot be
-        // guarded for the moment, not at every asking.
-        assert!(
-            crate::watch::guard_soft_aliases(heap, heap + PAGE).is_empty(),
-            "guarded since"
-        );
-        let kernel = crate::watch::kernel_writing(pool, 8);
-        assert_eq!(
-            crate::watch::guard_soft_aliases(heap, heap + PAGE),
-            vec![(heap, false)]
-        );
-        drop(kernel);
-        assert_eq!(
-            crate::watch::guard_soft_aliases(heap, heap + PAGE),
-            vec![(heap, true)]
-        );
-        assert!(crate::watch::guard_soft_aliases(heap, heap + PAGE).is_empty());
 
         crate::watch::title_memory_unmapping(heap, 2 * PAGE);
         title_memory_soft(heap, PAGE, false);
