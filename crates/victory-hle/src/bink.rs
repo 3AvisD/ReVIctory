@@ -16,6 +16,10 @@
 //!
 //! Imports bound at load are wrapped ([`SkipMovies`]); a Bink export looked up
 //! with `GetProcAddress` is not.
+//!
+//! Movie sound is the title's own: see [`sound`], which logs it.
+
+mod sound;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -144,6 +148,11 @@ fn in_skip_window() -> bool {
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    if is_bink(dll)
+        && let Some(ours) = sound::wrap(name, address)
+    {
+        return ours;
+    }
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
         let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
@@ -155,11 +164,13 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     wrap_with(mode, dll, name, address)
 }
 
+fn is_bink(dll: &str) -> bool {
+    dll.get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("bink"))
+}
+
 fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
-    let is_bink = dll
-        .get(..4)
-        .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
-    if mode == Mode::Off || !is_bink || address == 0 {
+    if mode == Mode::Off || !is_bink(dll) || address == 0 {
         return address;
     }
     BOUND_AT.get_or_init(std::time::Instant::now);
