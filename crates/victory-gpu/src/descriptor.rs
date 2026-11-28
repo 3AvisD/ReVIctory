@@ -1233,6 +1233,109 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// Whether the words of a placed view that mean nothing are blanked before
+/// its shape is looked up ([`meaningful`]). On by default;
+/// `VICTORY_VIEW_FILLER=1` keeps them, as before.
+fn blanks_filler() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_FILLER").is_none_or(|v| v != "1"))
+}
+
+/// The placed view without the words that mean nothing: the filler of both
+/// descriptions, the words of the view's union that its dimension does not
+/// have, and what follows the address (the console's image format, memory
+/// type and tuning words, an unordered view's counter), which nothing here
+/// reads. The title builds the descriptions on its stack, so the filler is
+/// whatever lay there. With it in the shape there were as many shapes as
+/// garbage: 1.6 million after 3.5 minutes of play. Past the 2^22 that have
+/// numbers (after 10 to 14 minutes) every view was an entry of the table for
+/// good: 17 million of them, 8.8 GB, after 22 minutes, on a PC that then
+/// paged (a tester's two runs of 2026-11-28: 25 fps at first, 10 at the end).
+/// A view of a dimension not known here keeps its words.
+fn meaningful(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> ([u32; 14], [u32; 16]) {
+    let (mut resource, mut view) = (*resource, *desc);
+    // Dimension, (filler), alignment, width, height, depth and levels,
+    // format, samples (2), layout, flags, (filler).
+    (resource[1], resource[13]) = (0, 0);
+    // The words of the view that mean something, before the address: format,
+    // dimension, then (a shader view) the component mapping and a filler word
+    // before the union, which is at word 4 (an unordered view's: at 2).
+    let kept: &[std::ops::Range<usize>] = match (unordered, view[1]) {
+        // Buffer: first element (2 words), elements, stride, flags.
+        (false, 1) => &[0..3, 4..9],
+        // Levels and the clamp of a 1D, 3D or cube texture; a 2D one has
+        // its plane besides.
+        (false, 2 | 8 | 9) => &[0..3, 4..7],
+        (false, 4) => &[0..3, 4..8],
+        // Arrays: levels, first slice and slices, the clamp; a 2D one has
+        // its plane besides. Cube arrays: first face and cubes.
+        (false, 3 | 10) => &[0..3, 4..9],
+        (false, 5) => &[0..3, 4..10],
+        // Multisampled (one word, unused), and arrays of them.
+        (false, 6) => &[0..3, 3..3],
+        (false, 7) => &[0..3, 4..6],
+        // Buffer: first element (2), elements, stride, counter offset (2),
+        // flags.
+        (true, 1) => &[0..2, 2..9],
+        // Level; arrays: first slice and slices; a 2D one its plane; 3D:
+        // first slice and slices.
+        (true, 2) => &[0..2, 2..3],
+        (true, 3 | 8) => &[0..2, 2..5],
+        (true, 4) => &[0..2, 2..4],
+        (true, 5) => &[0..2, 2..6],
+        _ => &[0..2, 2..10],
+    };
+    for (k, word) in view.iter_mut().enumerate() {
+        let address = k == 10 || k == 11;
+        if !address && !kept.iter().any(|r| r.contains(&k)) {
+            *word = 0;
+        }
+    }
+    (resource, view)
+}
+
+/// What `shapes` differ in, for the log: how many are of buffers and of
+/// textures, shader and unordered views, and how many values each word takes
+/// (a word with many is what makes them many).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+fn shapes_differ_in(shapes: &[Shape]) -> String {
+    let mut kinds = [0usize; 4];
+    for (unordered, resource, _) in shapes {
+        kinds[usize::from(*unordered) * 2 + usize::from(resource[0] != 1)] += 1;
+    }
+    let values = |of: &dyn Fn(&Shape) -> u32| shapes.iter().map(of).collect::<std::collections::BTreeSet<u32>>().len();
+    let resource: Vec<usize> = (0..14).map(|k| values(&|s: &Shape| s.1[k])).collect();
+    let view: Vec<usize> = (0..14).map(|k| values(&|s: &Shape| s.2[k])).collect();
+    format!(
+        "of {} looked at: shader views {} of buffers, {} of textures, unordered {} and {}; values each word takes: \
+         resource {resource:?}, view (without the address) {view:?}",
+        shapes.len(),
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        kinds[3]
+    )
+}
+
+/// Says what the shapes differ in when there are twice as many as when it
+/// last did (from 1,024 on).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn say_shapes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(1024);
+    // (Copied out: the recording threads read the table meanwhile.)
+    let (n, shapes): (usize, Vec<Shape>) = {
+        let views = views_read();
+        let n = views.shapes.len();
+        if n < NEXT.load(Relaxed) {
+            return;
+        }
+        (n, views.shapes.iter().rev().step_by((n / 16_384).max(1)).copied().collect())
+    };
+    NEXT.store(n * 2, Relaxed);
+    tracing::info!("shapes of placed views: {n} (VICTORY_VIEW_FILLER=1: with what means nothing); {}", shapes_differ_in(&shapes));
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -1293,8 +1396,13 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
+fn words_for(mut view: View) -> [u32; 2] {
     use std::sync::atomic::Ordering::Relaxed;
+    if let View::Placed(unordered, resource, desc) = &mut view
+        && blanks_filler()
+    {
+        (*resource, *desc) = meaningful(*unordered, resource, desc);
+    }
     if inline() {
         match &view {
             View::Constant(address, size) => {
@@ -2363,6 +2471,95 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// The leak of 2026-11-28: descriptions made on the title's stack, with
+    /// other garbage in their filler each time, are one shape. What means
+    /// something is kept: each such word makes another shape, and comes back.
+    #[test]
+    fn filler_makes_no_shapes() {
+        if !inline() || !blanks_filler() {
+            return;
+        }
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let null = std::ptr::null();
+        // A 2D texture of a size no other test uses, and a view of it.
+        let resource = |g: u32| -> [u32; 14] { [3, g, 0, 0, 7877, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, g] };
+        let shader = |g: u32, level: u32| -> [u32; 16] { [98, 4, 0x1688, g, level, 5, 0, 0, g, g, 0x1000, 13, g, g, g, g] };
+        let unordered = |g: u32| -> [u32; 16] { [28, 4, 1, 0, g, g, g, g, g, g, 0x1000, 13, g, g, g, g] };
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1[4] == 7877).count();
+        for g in 1..5_000 {
+            create_placed_srv(null, &resource(g), &shader(g, 0), at);
+            create_placed_uav(null, &resource(g), &unordered(g), at);
+        }
+        assert_eq!(shapes(), 2, "one shader view's shape, one unordered one's");
+        create_placed_srv(null, &resource(9), &shader(9, 3), at);
+        assert_eq!(shapes(), 3, "another level is another shape");
+        assert_eq!(view(at), Some(View::Placed(false, resource(0), shader(0, 3))));
+    }
+
+    /// Every word of every dimension that means something is kept: what the
+    /// host makes its view of is what the title described.
+    #[test]
+    fn meaningful_words_are_kept() {
+        let kept = |unordered: bool, dimension: u32| {
+            let mut d: [u32; 16] = std::array::from_fn(|k| 0x100 + k as u32);
+            d[1] = dimension;
+            let r: [u32; 14] = std::array::from_fn(|k| 0x200 + k as u32);
+            let (resource, v) = meaningful(unordered, &r, &d);
+            assert_eq!((v[0], v[1], v[10], v[11]), (d[0], d[1], d[10], d[11]), "format, dimension and the address");
+            assert_eq!(v[12..], [0; 4], "nothing reads what follows it");
+            let same: Vec<usize> = (0..14).filter(|&k| resource[k] == r[k]).collect();
+            assert_eq!(same, [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            (2..10).filter(|&k| v[k] == d[k]).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(false, 1), [2, 4, 5, 6, 7, 8]);
+        assert_eq!(kept(false, 2), [2, 4, 5, 6]);
+        assert_eq!(kept(false, 3), [2, 4, 5, 6, 7, 8]);
+        assert_eq!(kept(false, 4), [2, 4, 5, 6, 7]);
+        assert_eq!(kept(false, 5), [2, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(kept(false, 6), [2]);
+        assert_eq!(kept(false, 7), [2, 4, 5]);
+        assert_eq!(kept(false, 8), [2, 4, 5, 6]);
+        assert_eq!(kept(false, 9), [2, 4, 5, 6]);
+        assert_eq!(kept(false, 10), [2, 4, 5, 6, 7, 8]);
+        assert_eq!(kept(true, 1), [2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(kept(true, 2), [2]);
+        assert_eq!(kept(true, 3), [2, 3, 4]);
+        assert_eq!(kept(true, 4), [2, 3]);
+        assert_eq!(kept(true, 5), [2, 3, 4, 5]);
+        assert_eq!(kept(true, 8), [2, 3, 4]);
+        for unknown in [0, 11, 12, 0x7a70_0001] {
+            assert_eq!(kept(false, unknown), (2..10).collect::<Vec<_>>());
+        }
+    }
+
+    /// The layouts are what [`meaningful`] goes by.
+    #[cfg(windows)]
+    #[test]
+    fn meaningful_words_are_where_the_layouts_say() {
+        use std::mem::offset_of;
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+        assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 8);
+        assert_eq!((size_of::<D3D12_TEX2D_SRV>(), size_of::<D3D12_TEX2D_ARRAY_SRV>()), (16, 24));
+        assert_eq!((size_of::<D3D12_TEX1D_ARRAY_SRV>(), size_of::<D3D12_TEXCUBE_ARRAY_SRV>()), (20, 20));
+        assert_eq!((size_of::<D3D12_TEX1D_SRV>(), size_of::<D3D12_TEX3D_SRV>(), size_of::<D3D12_TEXCUBE_SRV>()), (12, 12, 12));
+        assert_eq!((size_of::<D3D12_TEX2DMS_ARRAY_SRV>(), offset_of!(D3D12_BUFFER_SRV, Flags)), (8, 16));
+        assert_eq!((size_of::<D3D12_TEX1D_UAV>(), size_of::<D3D12_TEX2D_UAV>(), size_of::<D3D12_TEX3D_UAV>()), (4, 8, 12));
+        assert_eq!((size_of::<D3D12_TEX1D_ARRAY_UAV>(), size_of::<D3D12_TEX2D_ARRAY_UAV>()), (12, 16));
+        assert_eq!(offset_of!(D3D12_BUFFER_UAV, Flags), 24);
+        assert_eq!(offset_of!(D3D12_RESOURCE_DESC, Alignment), 8);
+        assert_eq!((offset_of!(D3D12_RESOURCE_DESC, Flags), size_of::<D3D12_RESOURCE_DESC>()), (48, 56));
+    }
+
+    /// The log's summary counts the values each word takes.
+    #[test]
+    fn shapes_are_summed_up_word_by_word() {
+        let shapes: Vec<Shape> = (0..10).map(|n| (n % 2 == 1, [n % 5; 14], [n; 14])).collect();
+        let text = shapes_differ_in(&shapes);
+        assert!(text.contains("resource [5, 5,") && text.contains("[10, 10,"), "{text}");
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -2375,8 +2572,9 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (Of words that mean something: the others do not come back.)
+        let resource: [u32; 14] = std::array::from_fn(|k| if matches!(k, 1 | 13) { 0 } else { 0x5ee0_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k > 11 { 0 } else { 0x7a70_0000 + k as u32 });
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
