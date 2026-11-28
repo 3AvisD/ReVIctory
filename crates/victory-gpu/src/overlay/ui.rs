@@ -944,7 +944,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     let margin = 24.0;
     let height = (screen.height() - 2.0 * margin).clamp(240.0, 660.0);
     let width = MENU_WIDTH.min(screen.width() - 2.0 * margin);
-    egui::Window::new("VIctory")
+    egui::Window::new("ReVIctory")
         .id(egui::Id::new("victory menu"))
         .title_bar(false)
         .resizable(false)
@@ -957,7 +957,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("VIctory").size(21.0).color(TEXT));
+                ui.label(RichText::new("ReVIctory").size(21.0).color(TEXT));
                 ui.label(RichText::new("on-screen menu").size(12.0).color(FAINT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let close = ui.add(egui::Button::new(RichText::new("×").size(18.0).color(DIM)).frame(false));
@@ -1079,7 +1079,7 @@ pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
                     ui.horizontal(|ui| {
                         let (mark, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
                         vertical_gradient(ui.painter(), mark, PINK, ORANGE);
-                        ui.label(RichText::new("Starting VIctory").size(16.0).color(TEXT));
+                        ui.label(RichText::new("Starting ReVIctory").size(16.0).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let t = s.elapsed.max(0.0) as u32;
                             ui.label(RichText::new(format!("{}:{:02}", t / 60, t % 60)).size(14.0).color(DIM));
