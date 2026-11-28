@@ -35,6 +35,33 @@ pub struct SoftHooks {
     pub fault: fn(usize, bool, usize) -> bool,
 }
 
+/// `VICTORY_SOFT_PAGES` as a number, read once: 0 (unset, `0` or not a
+/// number) off, 1 the page-mapping copies go into the runtime's table, 2 also
+/// the title's maps into its page pool. The runtime (`victory_hle`'s `xmem`)
+/// reads it from here too, so both sides take the same path.
+pub fn soft_pages_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_SOFT_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0u8)
+            .min(2)
+    })
+}
+
+/// Whether the streaming path of 2026-11-27 11:55 runs (docs/streaming-paths.md):
+/// the table is off, the default. The runtime then maps and copies pages as
+/// it did at 11:55, and this side's pieces that came with the page copier's
+/// rework follow: textures copied back are tiled in as then
+/// (`crate::texback`), read-back buffers are made for each read back
+/// (`crate::host::Host::read_back_pooled`), and neither textures' mapped
+/// bytes nor lists' maps of table entries are kept (`crate::texture`,
+/// `crate::draw`).
+pub(crate) fn streaming_1155() -> bool {
+    soft_pages_level() == 0
+}
+
 static HOOKS: OnceLock<SoftHooks> = OnceLock::new();
 /// Whether a page was ever shown by the table: the hot paths' way out.
 static ANY: AtomicBool = AtomicBool::new(false);

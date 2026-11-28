@@ -2073,13 +2073,14 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// threads asked 1.5 s of 26 s in the freezes of play-20261127-165235, for
 /// the same textures again and again within a frame. An answer may be a
 /// frame old; it is a measure of how much of a texture has arrived (the
-/// upload reads through the kernel), not a promise.
+/// upload reads through the kernel), not a promise. Asked every time on the
+/// streaming path of 11:55 (`crate::soft::streaming_1155`), as then.
 fn mapped_bytes_cached(start: usize, len: usize, ask: impl FnOnce() -> u64) -> u64 {
     type Kept = std::collections::HashMap<(usize, usize), (u64, u64, u64)>;
     thread_local! {
         static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::new(Kept::new());
     }
-    if !crate::toggled!("VICTORY_MAPPED_CACHE") {
+    if crate::soft::streaming_1155() || !crate::toggled!("VICTORY_MAPPED_CACHE") {
         return ask();
     }
     let (frame, changes) = (crate::frame::current(), crate::watch::changes());

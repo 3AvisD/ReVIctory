@@ -26,6 +26,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+/// The way of 11:55, on the streaming path of that build
+/// (`crate::soft::streaming_1155`, the table of streamed pages off).
+mod legacy;
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
@@ -86,7 +90,19 @@ static TICKETS: Mutex<Tickets> = Mutex::new(Tickets { by_at: std::collections::B
 static TRACKING: AtomicBool = AtomicBool::new(false);
 const PRUNE_EVERY: u64 = 256;
 
+/// A ticket for title memory `[at, end)` of `owner`: in [`TICKETS`], or in
+/// the list of 11:55 on that build's streaming path ([`legacy`]). (Taken in
+/// [`Target::new`], one way or the other.)
+#[cfg(test)]
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
+    if crate::soft::streaming_1155() {
+        return legacy::track(owner, at, end);
+    }
+    track_by_at(owner, at, end)
+}
+
+/// [`track`] in [`TICKETS`].
+fn track_by_at(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.next += 1;
@@ -119,6 +135,9 @@ fn invalidate_in(tickets: &mut Tickets, keys: Vec<(usize, u64)>, matches: impl F
 }
 
 pub(crate) fn released(owner: usize) {
+    if crate::soft::streaming_1155() {
+        return legacy::released(owner);
+    }
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
@@ -128,6 +147,14 @@ pub(crate) fn released(owner: usize) {
 }
 
 pub(crate) fn replaced(at: usize) {
+    if crate::soft::streaming_1155() {
+        return legacy::replaced(at);
+    }
+    replaced_by_at(at);
+}
+
+/// [`replaced`] in [`TICKETS`].
+fn replaced_by_at(at: usize) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
@@ -137,6 +164,14 @@ pub(crate) fn replaced(at: usize) {
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
+    if crate::soft::streaming_1155() {
+        return legacy::remapped(at, len);
+    }
+    remapped_by_at(at, len);
+}
+
+/// [`remapped`] in [`TICKETS`].
+fn remapped_by_at(at: usize, len: usize) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
@@ -162,6 +197,15 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        // On the streaming path of 11:55 (`legacy`): the change of mapping
+        // under way is waited for, and held while the ticket is taken.
+        if crate::soft::streaming_1155() {
+            let _mapping = crate::watch::title_memory_reading();
+            let (layout, at, size) = crate::resource::title_texture(resource)?;
+            let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+            let ticket = legacy::track(resource as usize, at, end);
+            return Some(Self { copy, layout, ticket });
+        }
         // The change of mapping under way, if any, is not waited for
         // (`VICTORY_TEXBACK_NOWAIT`, on; 0: waited for, as before). The
         // ticket's place comes from the texture's description, not from what
@@ -186,7 +230,7 @@ impl Target {
         });
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
+        let ticket = track_by_at(resource as usize, at, end);
         if reading.is_none() && (changes % 2 == 1 || crate::watch::changes() != changes) {
             AMID_CHANGE.fetch_add(1, Ordering::Relaxed);
         }
@@ -329,6 +373,10 @@ pub fn waiting_now() -> [u64; 4] {
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    // On the streaming path of 11:55: landed by the relay, as then.
+    if crate::soft::streaming_1155() {
+        return legacy::land(back);
+    }
     let Some(landing) = take(back).and_then(tile) else { return };
     if !aside() {
         let asking = std::time::Instant::now();
@@ -534,16 +582,16 @@ mod tests {
     /// starts, finds it; tickets made invalid or dropped leave the index.
     #[test]
     fn a_change_finds_a_ticket_that_starts_long_before() {
-        let long = track(95, 0x10_0000, 0x90_0000);
-        let other = track(96, 0x95_0000, 0x96_0000);
-        remapped(0x80_0000, 0x1000);
+        let long = track_by_at(95, 0x10_0000, 0x90_0000);
+        let other = track_by_at(96, 0x95_0000, 0x96_0000);
+        remapped_by_at(0x80_0000, 0x1000);
         assert!(!long.valid.load(Ordering::Acquire));
         assert!(other.valid.load(Ordering::Acquire));
         let key = |t: &Arc<Ticket>| TICKETS.lock().unwrap().by_at.values().any(|w| w.upgrade().is_some_and(|x| Arc::ptr_eq(&x, t)));
         assert!(!key(&long));
         assert!(key(&other));
         drop(other);
-        remapped(0x95_0000, 0x1000);
+        remapped_by_at(0x95_0000, 0x1000);
         assert!(TICKETS.lock().unwrap().by_at.range((0x95_0000, 0)..=(0x95_0000, u64::MAX)).next().is_none());
     }
 }

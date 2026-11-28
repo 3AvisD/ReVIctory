@@ -10268,9 +10268,10 @@ impl Host {
     /// ([`crate::texback`]) and for every read back of the exposure metering:
     /// most of the translating threads' waits inside D3D12, 2.3 % of their
     /// wall time over the profile of play-20261127-152416, each at the end
-    /// of a list the submitting thread may stand at.
+    /// of a list the submitting thread may stand at. Made each time on the
+    /// streaming path of 11:55 (`crate::soft::streaming_1155`), as then.
     pub(crate) fn read_back_pooled(&self, size: u64) -> Option<ReadBack> {
-        if !crate::toggled!("VICTORY_READ_BACK_POOL") {
+        if crate::soft::streaming_1155() || !crate::toggled!("VICTORY_READ_BACK_POOL") {
             return self.read_back_buffer(size).map(|b| ReadBack { buffer: Some(b), class: 0 });
         }
         let class = size.max(1).next_power_of_two().max(ReadBack::LEAST);

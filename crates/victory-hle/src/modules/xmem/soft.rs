@@ -43,16 +43,19 @@ pub(super) fn level() -> u8 {
     static LEVEL: AtomicU8 = AtomicU8::new(UNSET);
     match LEVEL.load(Ordering::Relaxed) {
         UNSET => {
-            let level = std::env::var("VICTORY_SOFT_PAGES")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0u8)
-                .min(2);
+            // (Read by the GPU side, which takes the same path:
+            // docs/streaming-paths.md.)
+            let level = victory_gpu::soft_pages_level();
             LEVEL.store(level, Ordering::Relaxed);
             if level > 0 {
                 tracing::info!(
                     level,
                     "page-mapping copies (and with 2 the title's maps into its page pool) go into a table of ours, pages mapped when touched (VICTORY_SOFT_PAGES)"
+                );
+            } else {
+                tracing::info!(
+                    "streaming as at 2026-11-27 11:55: the page copier, the title's maps, DirectStorage and textures copied back of that build \
+                     (VICTORY_SOFT_PAGES off; =1 for the table of streamed pages; docs/streaming-paths.md)"
                 );
             }
             level
@@ -848,6 +851,13 @@ mod tests {
     /// takes it out of the table; a freed reservation leaves it.
     #[test]
     fn one_page_at_two_addresses_and_the_title_taking_one_back() {
+        // The title's maps and frees look at the table only with it on: off,
+        // they take the path of 11:55 (`super::legacy`). `VICTORY_SOFT_PAGES=1`
+        // runs this.
+        if level() == 0 {
+            eprintln!("skipped: the table of streamed pages is off (VICTORY_SOFT_PAGES=1 runs it)");
+            return;
+        }
         let _alone = alone();
         let pages = allocate(2);
         let (pool, heap) = (reserve(2), reserve(4));

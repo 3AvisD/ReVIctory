@@ -946,7 +946,11 @@ impl Lanes {
     /// counts as reads waiting while a worker stood idle if both were so
     /// (`queued_idle_us`, for the 5-second line: reads queued with workers
     /// idle and no staging refusal behind it would be a start not made).
+    /// Not on the streaming path of 11:55, which had no such count.
     fn tick(&mut self) {
+        if super::xmem::streaming_1155() {
+            return;
+        }
         let now = std::time::Instant::now();
         if let Some(last) = self.ticked.replace(now)
             && IDLE_WORKERS.load(Ordering::Relaxed) > 0
@@ -1121,7 +1125,18 @@ impl Lane {
             }
             // The page-mapping copies asked before it, still to be done
             // beside the title: written when they are (`aliases_done_now`).
-            if !super::xmem::status_ready(status.aliases, status.need.as_deref()) {
+            // On the streaming path of 11:55 (`xmem::streaming_1155`), every
+            // copy asked before the entry, done in order, as then.
+            if super::xmem::streaming_1155() {
+                if status.aliases > super::xmem::aliases_done() {
+                    if let Some((_, status)) = self.statuses.front_mut()
+                        && status.held_us == 0
+                    {
+                        status.held_us = counts::now_us();
+                    }
+                    return;
+                }
+            } else if !super::xmem::status_ready(status.aliases, status.need.as_deref()) {
                 super::xmem::status_held(status.aliases, status.need.as_deref());
                 if let Some((_, status)) = self.statuses.front_mut()
                     && status.held_us == 0
@@ -1137,7 +1152,9 @@ impl Lane {
                 return;
             };
             let now_us = counts::now_us();
-            counts::early(status.aliases > super::xmem::aliases_done());
+            if !super::xmem::streaming_1155() {
+                counts::early(status.aliases > super::xmem::aliases_done());
+            }
             counts::written(now_us.saturating_sub(status.enqueued_us), (status.held_us != 0).then(|| now_us.saturating_sub(status.held_us)));
             status.written_us().store(now_us, Ordering::Relaxed);
             let later = self.failures.split_off(&seq);
@@ -1495,7 +1512,8 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     add_ref_instance(array);
     let enqueued = stream_log::now();
     let aliases = super::xmem::aliases_asked();
-    let need = super::xmem::status_needs();
+    // (Every copy asked before it on the streaming path of 11:55.)
+    let need = if super::xmem::streaming_1155() { None } else { super::xmem::status_needs() };
     let enqueued_us = counts::now_us();
     queue(this, Command::Status(Status { array, index, enqueued, aliases, need, enqueued_us, held_us: 0 }));
 }
@@ -1635,6 +1653,33 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if super::xmem::streaming_1155() {
+        // As at 11:55: the source and the inflated bytes in buffers made for
+        // the request (`read_source_1155`).
+        let source = read_source_1155(request).map_err(|hr| fail(hr, "reading the source"))?;
+        // The console's order: zlib first, then BCPack.
+        let source = if bc != 0 && options & ZLIB != 0 {
+            let mut packed = vec![0; request.intermediate_size as usize];
+            let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+            packed.truncate(n);
+            std::borrow::Cow::Owned(packed)
+        } else {
+            source
+        };
+        into_destination(request, size, |out| match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        })?;
+        tracing::trace!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            size,
+            "dstorage: request done"
+        );
+        return Ok(());
+    }
     thread_local! {
         static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1753,6 +1798,21 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
     Tables::parse(&bytes).map_err(|e| e.to_string())
+}
+
+/// A compressed request's source as at 11:55 (the streaming path with the
+/// table of streamed pages off, `xmem::streaming_1155`): borrowed from
+/// memory, or read from the file into a buffer made for it.
+fn read_source_1155(request: &Request) -> Result<std::borrow::Cow<'static, [u8]>, HRESULT> {
+    let size = request.source_size as usize;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `size` bytes until completion.
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    let mut bytes = vec![0; size];
+    read_into(request, &mut bytes)?;
+    Ok(std::borrow::Cow::Owned(bytes))
 }
 
 /// Runs `f` on a compressed request's source: borrowed from memory, or read

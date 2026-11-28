@@ -5736,7 +5736,9 @@ type EntryMap = std::collections::HashMap<EntryKey, (MemoStamp, bool, bool), std
 /// one made again by the next list, page by page (the bigger ones by
 /// `VirtualAlloc`/`VirtualFree`, which wait for the process's address-space
 /// lock beside the page copier's mappings: 1.2 s of 26 s in the freezes of
-/// play-20261127-165235).
+/// play-20261127-165235). Never on the streaming path of 11:55 (the table
+/// of streamed pages off, `crate::soft::streaming_1155`), which had no such
+/// keeping.
 static ROOMS: std::sync::Mutex<Vec<EntryMap>> = std::sync::Mutex::new(Vec::new());
 /// Maps kept at most.
 const ROOMS_MOST: usize = 32;
@@ -5744,7 +5746,7 @@ const ROOMS_MOST: usize = 32;
 pub(crate) static ROOM_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn rooms() -> bool {
-    crate::toggled!("VICTORY_MEMO_ROOMS")
+    !crate::soft::streaming_1155() && crate::toggled!("VICTORY_MEMO_ROOMS")
 }
 
 impl Drop for EntriesReady {
@@ -6630,10 +6632,14 @@ mod memo_tests {
     }
 
     /// A list's map of table entries is kept when its list goes, empty, and
-    /// the next list's first entry takes one kept.
+    /// the next list's first entry takes one kept. (None are kept on the
+    /// streaming path of 11:55: `VICTORY_SOFT_PAGES=1` runs this.)
     #[test]
     fn maps_of_lists_gone_are_taken_by_the_next() {
         use std::sync::atomic::Ordering::Relaxed;
+        if !super::rooms() {
+            return;
+        }
         let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
         let mut ready = EntriesReady::default();
         for n in 0..1000u64 {

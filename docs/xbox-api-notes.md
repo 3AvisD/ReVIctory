@@ -436,6 +436,10 @@ redesign.
 
 ## The soft page table's invariant (`VICTORY_SOFT_PAGES`)
 
+(Without the switch, the default, streaming takes the path of the build of
+2026-11-27 11:55 instead, table and copier rework both left out:
+docs/streaming-paths.md.)
+
 With the switch, a page-mapping copy does not map anything: the runtime
 notes which physical page each destination address shows (a *table page*,
 `crates/victory-hle/src/modules/xmem/soft.rs`), and the GPU side reads and

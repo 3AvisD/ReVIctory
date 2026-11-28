@@ -32,6 +32,7 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod legacy;
 mod soft;
 
 const MIB: usize = 1 << 20;
@@ -182,8 +183,8 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     // Reservations that take physical pages, for the table of streamed
-    // pages (`soft`).
-    if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+    // pages (`soft`; not kept with the table off, as at 11:55).
+    if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER != 0 && !legacy::on() {
         soft::reserved(at as usize, size);
     }
     if !at.is_null() && !placeholder {
@@ -646,11 +647,21 @@ impl Shown {
     }
 }
 
+/// Whether the streaming path of 11:55 runs (`legacy`): the table of
+/// streamed pages is off (`VICTORY_SOFT_PAGES` unset or 0, the default).
+/// DirectStorage follows it (docs/streaming-paths.md).
+pub(crate) fn streaming_1155() -> bool {
+    legacy::on()
+}
+
 /// The kernel is about to write title memory `[at, at + len)` (a file read,
 /// a DirectStorage read to an address): pages the table of streamed pages
 /// shows there are mapped first, since the kernel's write does not fault
-/// (`soft`).
+/// (`soft`). Nothing with the table off (11:55 had no such step).
 pub(crate) fn before_kernel_write(at: usize, len: usize) {
+    if legacy::on() {
+        return;
+    }
     soft::before_kernel_write(at, len);
 }
 
@@ -1264,6 +1275,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    // The table of streamed pages off: the maps of 11:55 (docs/streaming-paths.md).
+    if legacy::on() {
+        return legacy::map_physical_pages(address, n, pages);
+    }
     let base = address as usize;
     // After the page-mapping copies asked before that change these pages
     // ([`map_aliases_later`], [`wait_aliases_over`]).
@@ -1413,6 +1428,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    if legacy::on() {
+        return legacy::map_alias(to, from, len);
+    }
     let (to, from, len) = (to as usize, from as usize, len as usize);
     victory_gpu::title_memory_streamed(to, len);
     let _costed = Costed::begin(None);
@@ -1442,6 +1460,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    if legacy::on() {
+        return legacy::map_aliases(ranges);
+    }
     let _costed = Costed::begin(None);
     lift_thread();
     for &(to, _, len) in ranges {
@@ -2091,6 +2112,9 @@ pub(crate) fn held_while_idle() {
 /// thread gets to it. Ranges mapped from one another, or not on whole pages,
 /// are mapped in the call, after what was asked before.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> bool {
+    if legacy::on() {
+        return legacy::map_aliases_later(ranges);
+    }
     // In the table of streamed pages, at once (`VICTORY_SOFT_PAGES`, `soft`).
     if soft::level() >= 1 {
         if let Some(ok) = soft::copies(ranges) {
@@ -2107,6 +2131,9 @@ pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> bool {
 
 /// [`map_aliases_later`] whatever the switch.
 fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    if legacy::on() {
+        return legacy::defer_aliases(ranges);
+    }
     for &(to, _, len) in ranges {
         victory_gpu::title_memory_streamed(to as usize, len as usize);
     }
@@ -2885,9 +2912,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
     // One cut at a time: a fault on a page of the table of streamed pages
-    // (`soft`) cuts its placeholder without the page lock.
+    // (`soft`) cuts its placeholder without the page lock. (No such fault
+    // with the table off: cut as at 11:55.)
     static CUTS: Mutex<()> = Mutex::new(());
-    let _one = CUTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = (!legacy::on()).then(|| CUTS.lock().unwrap_or_else(|e| e.into_inner()));
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -3148,8 +3176,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     wait_aliases();
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        // The table of streamed pages forgets it first (`soft`).
-        soft::freed(address as usize, size);
+        // The table of streamed pages forgets it first (`soft`; nothing to
+        // forget with the table off).
+        if !legacy::on() {
+            soft::freed(address as usize, size);
+        }
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
