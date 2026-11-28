@@ -667,7 +667,9 @@ pub(crate) fn line(frames: f64) {
          of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), \
          {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
          on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
-         copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT)",
+         copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
+         since the start: textures' mapped bytes answered from what the thread kept {} of {} (VICTORY_MAPPED_CACHE), \
+         lists' maps of table entries taken from those of lists gone {}, kept {} (VICTORY_MEMO_ROOMS)",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -697,7 +699,11 @@ pub(crate) fn line(frames: f64) {
         crate::shadow::held_line(frames),
         crate::host::READ_BACK_COUNTS[0].load(Relaxed),
         crate::host::READ_BACK_COUNTS[0].load(Relaxed) + crate::host::READ_BACK_COUNTS[1].load(Relaxed),
-        crate::texback::AMID_CHANGE.load(Relaxed)
+        crate::texback::AMID_CHANGE.load(Relaxed),
+        crate::texture::MAPPED_CACHE[0].load(Relaxed),
+        crate::texture::MAPPED_CACHE[0].load(Relaxed) + crate::texture::MAPPED_CACHE[1].load(Relaxed),
+        crate::draw::ROOM_COUNTS[0].load(Relaxed),
+        crate::draw::ROOM_COUNTS[1].load(Relaxed)
     );
 }
 
