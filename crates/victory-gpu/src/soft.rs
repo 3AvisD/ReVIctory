@@ -306,9 +306,10 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
 /// Before an answer about `[start, end)`: the other views of the physical
 /// pages the table shows there (the title's page pool) are guarded, so that
 /// a write through them faults and stamps the table's page
-/// (`crate::watch::guard_soft_aliases`); a page one of whose views could
-/// not be guarded is stamped now, and so taken again at every asking until
-/// it can be (as the guards do with a page they cannot cover).
+/// (`crate::watch::guard_soft_aliases`). A page one of whose views was open
+/// until now (written since without a fault) is stamped now, and one whose
+/// view cannot be guarded at every asking until it can be (as the guards
+/// do with a block they make read-only, or cannot cover).
 fn guard_elsewhere(start: usize, end: usize) {
     if every_time() {
         let pages: Vec<usize> = (start / PAGE..end.div_ceil(PAGE))
@@ -698,7 +699,27 @@ mod tests {
         ));
         assert!(crate::watch::asked(heap, heap + PAGE).is_none());
 
-        crate::watch::title_memory_unmapping(heap, PAGE);
+        // The pool's page open across an asking (here the kernel writes it,
+        // and the guards leave it alone; a page that rests after a fault is
+        // the same), written meanwhile with nothing faulting, and guarded
+        // again at the next asking: the table's page is taken again then.
+        // (Before, only the first write's fault stamped it: run
+        // play-20261127-225017, VICTORY_REFRESH_CHECK=1, windows of the heap
+        // stale three refreshes in a row.)
+        let kernel = crate::watch::kernel_writing(pool, 8);
+        let open = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        // SAFETY: mapped read-write, and open while the kernel writes it.
+        unsafe { (pool as *mut u64).add(2).write_volatile(0xbeef) };
+        drop(kernel);
+        let guarded = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(
+            newer(&guarded, open.0),
+            "what came through a view while it was open is taken when it is guarded again"
+        );
+        let calm = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(!newer(&calm, guarded.0), "and nothing new after that");
+
+        crate::watch::title_memory_unmapping(heap, 2 * PAGE);
         title_memory_soft(heap, PAGE, false);
         crate::watch::title_memory_unmapping(pool, 2 * PAGE);
         // SAFETY: ours, and nothing uses them any more.
