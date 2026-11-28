@@ -235,6 +235,13 @@ $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DAT
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
 foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+# The FidelityFX DLLs (FSR 3.1 upscaler, frame generation): bin\fidelityfx-2.4.0
+# in this repository when nothing else names their folder (VICTORY_FIDELITYFX_DIR,
+# or victory.toml's [paths].fidelityfx_dir, which this leaves alone).
+$ffx = Join-Path $PSScriptRoot '..\bin\fidelityfx-2.4.0'
+if (-not $env:VICTORY_FIDELITYFX_DIR -and -not (Test-Path (Join-Path $PSScriptRoot '..\victory.toml')) -and (Test-Path $ffx)) {
+    $env:VICTORY_FIDELITYFX_DIR = (Resolve-Path $ffx).Path
+}
 $discarded = $inherited | Where-Object {
     $_.Name -notin $More.Keys -and -not $_.Value.Equals([Environment]::GetEnvironmentVariable($_.Name))
 } | Sort-Object Name
