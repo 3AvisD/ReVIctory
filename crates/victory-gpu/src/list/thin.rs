@@ -669,7 +669,8 @@ pub(crate) fn line(frames: f64) {
          on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
          copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
          since the start: textures' mapped bytes answered from what the thread kept {} of {} (VICTORY_MAPPED_CACHE), \
-         lists' maps of table entries taken from those of lists gone {}, kept {} (VICTORY_MEMO_ROOMS)",
+         lists' maps of table entries taken from those of lists gone {}, kept {} (VICTORY_MEMO_ROOMS); \
+         big blocks taken from those kept {}, made {}, kept {}, given back {} (VICTORY_BIG_KEEP)",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -703,7 +704,11 @@ pub(crate) fn line(frames: f64) {
         crate::texture::MAPPED_CACHE[0].load(Relaxed),
         crate::texture::MAPPED_CACHE[0].load(Relaxed) + crate::texture::MAPPED_CACHE[1].load(Relaxed),
         crate::draw::ROOM_COUNTS[0].load(Relaxed),
-        crate::draw::ROOM_COUNTS[1].load(Relaxed)
+        crate::draw::ROOM_COUNTS[1].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[0].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[1].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
     );
 }
 
