@@ -564,6 +564,20 @@ pub(crate) fn wait_standin() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_STANDIN").is_some_and(|v| v == "1"))
 }
 
+/// Whether a slot that showed a texture, written with a view of another
+/// texture that waits for its host copy and that the slot cannot go on
+/// showing ([`keeps_shown`]), shows the gray stand-in of the new view's
+/// dimension meanwhile rather than a null view (`VICTORY_SHOWN_STANDIN`, on;
+/// `0`: null, black with alpha 0, as before). The pop watch of
+/// play-20261127-182610 counted 550-1500 such slots made null every two
+/// frames. A texture that went black for the frame or two its new one
+/// waited is one way an object blinks; the stand-in has no host copy to
+/// hold either (integer and multisampled views still get a null one).
+/// With `VICTORY_AB` naming it, on and off while the title runs.
+fn shown_standin() -> bool {
+    crate::toggled!("VICTORY_SHOWN_STANDIN")
+}
+
 /// Whether DXGI `format` (the host's numbering) is read as integers.
 fn integer_format(format: u32) -> bool {
     matches!(
@@ -4077,8 +4091,17 @@ impl HostHeap {
                     KeepIt::Lent(kept) => self.keep_ref(index, kept),
                 });
             // (`VICTORY_WAIT_STANDIN=1`: a texture slot left to wait shows
-            // the gray stand-in rather than nothing.)
-            let standin = !made && later && !self.sampler && wait_standin() && is_texture_view(&view);
+            // the gray stand-in rather than nothing; [`shown_standin`]: so
+            // does one that showed a texture until now, and goes from it to
+            // the stand-in and to its new one, not through black.)
+            let standin = !made
+                && later
+                && !self.sampler
+                && is_texture_view(&view)
+                && (wait_standin()
+                    || shown_standin()
+                        && shown != 0
+                        && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| is_texture_view(&old)));
             let mut stand = None;
             if !made && !self.sampler {
                 if standin {

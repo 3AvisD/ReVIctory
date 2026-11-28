@@ -137,10 +137,10 @@ fn newest_in(first: usize, last: usize) -> Option<u64> {
 
 /// Whether [`nothing_new`] looks at [`NEWEST`] first (`VICTORY_QUICK_CLEAN=0`:
 /// it walks every range's pages, as before). The same answers: only a
-/// "nothing new" the walk would give too is given without it.
+/// "nothing new" the walk would give too is given without it. With
+/// `VICTORY_AB` naming it, on and off while the title runs.
 fn quick_clean() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_CLEAN").is_none_or(|v| v != "0"))
+    crate::toggled!("VICTORY_QUICK_CLEAN")
 }
 
 /// Since the last frame line: refreshes [`nothing_new`] answered from
