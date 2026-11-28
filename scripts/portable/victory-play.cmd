@@ -18,6 +18,11 @@ rem                                  so). The menu (F1, Game settings) turns it 
 rem                                  The game's HUD is kept out of interpolation.
 rem   victory-play.cmd borderless    the whole screen without a frame, the picture at its own
 rem                                  size in the middle (black sides on a wider screen)
+rem   victory-play.cmd softpages     streaming through the software page table (scripts\play.ps1
+rem                                  -SoftPages: VICTORY_SOFT_PAGES=1, with the wide clamp batches
+rem                                  and joined sends played with it). Without it, the streaming
+rem                                  of the build of 2026-11-27 11:55, which loaded textures fast
+rem                                  and never froze (docs/streaming-paths.md).
 rem The words go together in any order: victory-play.cmd fsr3 balanced borderless
 setlocal
 if not exist "%~dp0victory.exe" (
@@ -35,10 +40,12 @@ set "FSR_PROFILE=quality"
 set "VICTORY_FSR_VERSION="
 set "VICTORY_FSR_4K="
 set "VICTORY_FSR_FRAMEGEN="
+set "SOFT_PAGES="
 :words
 if "%~1"=="" goto words_done
 if /i "%~1"=="raytracing" set VICTORY_BVH_BUILDER=1
 if /i "%~1"=="borderless" set VICTORY_BORDERLESS=1
+if /i "%~1"=="softpages" set "SOFT_PAGES=1"
 if /i "%~1"=="fsr3" set "VICTORY_FSR_VERSION=3"
 if /i "%~1"=="fsr4" set "VICTORY_FSR_VERSION=4"
 if /i "%~1"=="framegen" set "VICTORY_FSR_FRAMEGEN=1"
@@ -49,6 +56,13 @@ rem /1: %0 (this file's folder, %~dp0) stays.
 shift /1
 goto words
 :words_done
+if not defined SOFT_PAGES goto soft_done
+set VICTORY_SOFT_PAGES=1
+set VICTORY_INDIRECT_BATCH_WIDE=1
+set VICTORY_CLAMP_SCAN=1
+set VICTORY_JOIN_SEND=1
+echo Streaming through the software page table (softpages)
+:soft_done
 if not defined VICTORY_FSR_VERSION goto fsr_done
 set "VICTORY_FSR_4K=%FSR_PROFILE%"
 if defined VICTORY_FIDELITYFX_DIR echo FSR %VICTORY_FSR_VERSION% %FSR_PROFILE%, AMD's DLL from %VICTORY_FIDELITYFX_DIR%
@@ -64,6 +78,7 @@ if defined VICTORY_FSR_FRAMEGEN if not defined VICTORY_FSR_4K (
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "STAMP=%%i"
 if not exist "%~dp0victory-logs" mkdir "%~dp0victory-logs"
 set "VICTORY_LOG_FILE=%~dp0victory-logs\play-%STAMP%.log"
+if defined SOFT_PAGES set "VICTORY_LOG_FILE=%~dp0victory-logs\play-%STAMP%-softpages.log"
 echo Log: %VICTORY_LOG_FILE%
 
 pushd "%~dp0"

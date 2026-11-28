@@ -1,5 +1,6 @@
 @echo off
-rem The settings scripts\play.ps1 -Fast -Stream plays with (keep in step with it).
+rem The settings scripts\play.ps1 -Fast -Stream plays with (keep in step with it); the
+rem word softpages of victory-play.cmd adds what -SoftPages does.
 rem Called by victory-play.cmd and victory-shaders.cmd; not meant to be run alone.
 
 rem Where the game is: the folder these files are in.
@@ -58,12 +59,19 @@ set VICTORY_PRECISE_BARRIERS=1
 set VICTORY_TITLE_CBV_ALIGN=256
 set VICTORY_TITLE_RING_PAGES=64
 set VICTORY_TITLE_PUMP_RETIRE=1
-set VICTORY_INDIRECT_BATCH_WIDE=1
-set VICTORY_CLAMP_SCAN=1
-set VICTORY_JOIN_SEND=1
+rem (VICTORY_INDIRECT_BATCH_WIDE, VICTORY_CLAMP_SCAN and VICTORY_JOIN_SEND: only with the
+rem software page table, "victory-play.cmd softpages", which sets them.)
+set "VICTORY_INDIRECT_BATCH_WIDE="
+set "VICTORY_CLAMP_SCAN="
+set "VICTORY_JOIN_SEND="
 rem Device-removed data kept to the faulting address (diagnostics builds).
 set VICTORY_D3D12_DRED=faults
 
 rem -Stream.
 set VICTORY_TITLE_STREAM_RING=32
 set VICTORY_TITLE_TEX_JOB_CAPS=2
+
+rem The streaming path of 2026-11-27 11:55 (docs/streaming-paths.md): the software
+rem page table off. "victory-play.cmd softpages" (scripts\play.ps1 -SoftPages) turns the
+rem table on, with the three switches it is played with.
+set "VICTORY_SOFT_PAGES="

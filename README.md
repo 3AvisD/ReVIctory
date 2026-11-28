@@ -108,6 +108,16 @@ built with that feature, request DRED with
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
+Streaming has two paths, chosen at start (docs/streaming-paths.md). By default
+the page copier, the title's page maps, DirectStorage and the textures copied
+back work as in the build of 2026-11-27 11:55, which streamed well (fast
+texture loading, no freezes), and `-Fast`/`-Stream` set that build's switches.
+`-SoftPages` (`VICTORY_SOFT_PAGES=1`; portable: `victory-play.cmd softpages`)
+takes the software page table and the copier rework it builds on instead, and
+with `-Fast` adds the switches played with it (`VICTORY_INDIRECT_BATCH_WIDE=1`,
+`VICTORY_CLAMP_SCAN=1`, `VICTORY_JOIN_SEND=1`). `-More` still overrides any of
+them.
+
 For AMD's PC FidelityFX upscaler in place of the title's console one, set
 `[paths].fidelityfx_dir` in `victory.toml` or `VICTORY_FIDELITYFX_DIR` to the
 folder containing AMD's signed `amd_fidelityfx_upscaler_dx12.dll` (e.g.

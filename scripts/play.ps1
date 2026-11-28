@@ -44,12 +44,10 @@
 #               out, 2026-11-27), and the title's texture level pump retiring finished batches
 #               before it issues more (VICTORY_TITLE_PUMP_RETIRE=1: a job list that touches pages
 #               of the last batch no longer waits a second frame for the title to look at it; the
-#               log's "title streaming" line every 5 s says how often the first list was held),
-#               and less of our own card time between the title's work (docs/card-time.md, "What
-#               was changed"): argument clamps in wider batches of one group each
-#               (VICTORY_INDIRECT_BATCH_WIDE=1, VICTORY_CLAMP_SCAN=1) and the parts of a submission
-#               prepared together sent in one call with a full wait between them
-#               (VICTORY_JOIN_SEND=1; the log's "parts of submissions sent in the call" line).
+#               log's "title streaming" line every 5 s says how often the first list was held).
+#               These are the streaming switches of the build of 2026-11-27 11:55 (c84dac9f), which
+#               streamed well; with -SoftPages, -Fast also sets the three played with the software
+#               page table (see -SoftPages).
 #               Check the log once: "6 of 6 descriptor record stores" patched; if fewer, drop port 2
 #               with -More @{VICTORY_PORT_DESCRIPTORS='0'}.
 # -Cbv          -Fast and port 5 as well (constant buffers read in place, and the tables that hold
@@ -71,6 +69,16 @@
 #               1024 changes, 256 new textures a frame; the 64 lists were used up while moving). The
 #               log's "title streaming" line says "at most N in flight" and how many lists wait.
 #               docs/title-patch-candidates.md has the evidence.
+# -SoftPages    streaming through the software page table (VICTORY_SOFT_PAGES=1) and the page copier's
+#               rework it builds on, instead of the streaming path of 2026-11-27 11:55 that runs by default
+#               (docs/streaming-paths.md: the 11:55 build loaded textures fast and never froze; every
+#               build from 16:22 on streamed badly with the table off). With -Fast (or -Cbv) it also
+#               sets the switches played with the table: less of our own card time between the
+#               title's work (docs/card-time.md, "What was changed"): argument clamps in wider batches
+#               of one group each (VICTORY_INDIRECT_BATCH_WIDE=1, VICTORY_CLAMP_SCAN=1) and the parts
+#               of a submission prepared together sent in one call with a full wait between them
+#               (VICTORY_JOIN_SEND=1; the log's "parts of submissions sent in the call" line). The
+#               log's first xmem line says which path runs.
 # -Memory       less of the card's memory in holes of the blocks of textures (not measured in a run
 #               yet, so not in -Fast): blocks of 32 MiB instead of 64 (VICTORY_POOL_BLOCK_MB=32: a
 #               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
@@ -123,6 +131,7 @@ param(
     [switch]$Fast,
     [switch]$Cbv,
     [switch]$Stream,
+    [switch]$SoftPages,
     [switch]$Memory,
     [switch]$Log,
     [switch]$StreamLog,
@@ -172,14 +181,17 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
-    $settings.VICTORY_INDIRECT_BATCH_WIDE = '1'; $settings.VICTORY_CLAMP_SCAN = '1'; $settings.VICTORY_JOIN_SEND = '1'
+    # (With -SoftPages only: they came with the builds whose streaming was reworked, after 11:55.)
+    if ($SoftPages) { $settings.VICTORY_INDIRECT_BATCH_WIDE = '1'; $settings.VICTORY_CLAMP_SCAN = '1'; $settings.VICTORY_JOIN_SEND = '1' }
     if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'faults' }
 }
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
 if ($Stream) { $settings.VICTORY_TITLE_STREAM_RING = '32'; $settings.VICTORY_TITLE_TEX_JOB_CAPS = '2' }
+# The streaming path: 11:55's unless -SoftPages (docs/streaming-paths.md).
+if ($SoftPages) { $settings.VICTORY_SOFT_PAGES = '1' }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($Log) {
-    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + '.log'
+    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "victory-belobug\logs\$name"
     Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
 }
