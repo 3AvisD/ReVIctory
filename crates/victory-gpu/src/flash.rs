@@ -536,6 +536,10 @@ struct FrameAgg {
     waits: [u32; 2],
     /// Records the lists' budgets refused.
     refused: u64,
+    /// Direct draws and mesh dispatches by pipeline (work as the title
+    /// asked), and their number.
+    direct: HashMap<usize, PipeAgg>,
+    direct_draws: u64,
     looked: bool,
 }
 
@@ -587,6 +591,52 @@ fn dropped(before: &HashMap<usize, PipeAgg>, now: &HashMap<usize, PipeAgg>, afte
         .collect();
     out.sort_by_key(|d| std::cmp::Reverse(d.work[0].min(d.work[2]) - d.work[1]));
     out
+}
+
+/// The pipelines whose direct work (draws and mesh dispatches the title
+/// issued with their counts) in `now` is below `share` of both neighbours',
+/// in a frame that issued at least 80 % of the neighbours' direct calls (a
+/// frame the CPU side did not split differently). Here fewer calls are the
+/// point: the title's CPU side chose not to draw.
+fn not_issued(before: &FrameAgg, now: &FrameAgg, after: &FrameAgg, share: f64) -> Vec<Dropped> {
+    let calls = before.direct_draws.min(after.direct_draws);
+    if (now.direct_draws as f64) < 0.8 * calls as f64 {
+        return Vec::new();
+    }
+    let none = PipeAgg::default();
+    let mut out: Vec<Dropped> = before
+        .direct
+        .iter()
+        .filter_map(|(&pipeline, b)| {
+            let a = after.direct.get(&pipeline)?;
+            let n = now.direct.get(&pipeline).unwrap_or(&none);
+            let least = b.work.min(a.work);
+            let flagged = least >= floor(b.kind) && (n.work as f64) < share * least as f64;
+            flagged.then_some(Dropped {
+                pipeline,
+                work: [b.work, n.work, a.work],
+                execs: [b.execs, n.execs, a.execs],
+                empty: [0; 3],
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| std::cmp::Reverse(d.work[0].min(d.work[2]) - d.work[1]));
+    out
+}
+
+/// A direct draw (`vertices` x `instances`) or mesh dispatch (`instances`
+/// 0: `vertices` groups) of `p` was recorded: counted in the frame.
+pub(crate) fn direct(p: &HostPipeline, vertices: u32, instances: u32) {
+    let pipeline = p.pso.as_raw() as usize;
+    label(pipeline, p);
+    let (kind, work) = if p.mesh { (10, u64::from(vertices)) } else { (0, u64::from(vertices) * u64::from(instances)) };
+    with_frame(crate::frame::current(), |f| {
+        f.direct_draws += 1;
+        let d = f.direct.entry(pipeline).or_default();
+        d.kind = kind;
+        d.execs += 1;
+        d.work += work;
+    });
 }
 
 /// Frames looked at, flagged, flagged with vegetation, too incomplete to
@@ -646,18 +696,46 @@ pub(crate) fn presented() {
 fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
     let (b, n, a) = (&frames[&(f - 1)], &frames[&f], &frames[&(f + 1)]);
     let found = dropped(&b.pipes, &n.pipes, &a.pipes, share());
-    if found.is_empty() {
+    let missing = not_issued(b, n, a, share());
+    if found.is_empty() && missing.is_empty() {
         return;
     }
-    let labels: Vec<(Arc<str>, bool)> =
-        found.iter().map(|d| label_of(d.pipeline).unwrap_or_else(|| ("unnamed".into(), false))).collect();
+    let name = |p: usize| label_of(p).unwrap_or_else(|| ("unnamed".into(), false));
+    let labels: Vec<(Arc<str>, bool)> = found.iter().map(|d| name(d.pipeline)).collect();
+    let missing_labels: Vec<(Arc<str>, bool)> = missing.iter().map(|d| name(d.pipeline)).collect();
     let veg = labels.iter().filter(|l| l.1).count();
+    let veg_missing = missing_labels.iter().filter(|l| l.1).count();
     COUNTS[1].fetch_add(1, Relaxed);
-    if veg > 0 {
+    if veg + veg_missing > 0 {
         COUNTS[2].fetch_add(1, Relaxed);
     }
     static TOLD: AtomicU64 = AtomicU64::new(0);
     if TOLD.fetch_add(1, Relaxed) >= 200 {
+        return;
+    }
+    if !missing.is_empty() {
+        tracing::warn!(
+            "flash watch: frame {f}: the title issued far less direct work of {} pipelines than in the frames before and after \
+             ({veg_missing} vegetation; direct draws and mesh dispatches {} / {} / {}): its CPU side left them out",
+            missing.len(),
+            b.direct_draws,
+            n.direct_draws,
+            a.direct_draws,
+        );
+        for (d, (label, veg)) in missing.iter().zip(&missing_labels).take(8) {
+            tracing::warn!(
+                "flash watch:   {}{label}: direct work {} / {} / {}, calls {} / {} / {}",
+                if *veg { "[veg] " } else { "" },
+                d.work[0],
+                d.work[1],
+                d.work[2],
+                d.execs[0],
+                d.execs[1],
+                d.execs[2],
+            );
+        }
+    }
+    if found.is_empty() {
         return;
     }
     tracing::warn!(
@@ -771,6 +849,20 @@ mod tests {
         // A drop in one neighbour alone is no flash.
         let later = pipes(&[(1, 10, 40, 300)]);
         assert!(dropped(&before, &now, &later, 0.6).is_empty());
+    }
+
+    #[test]
+    fn direct_work_the_title_left_out_for_one_frame_is_flagged() {
+        let frame = |calls: u64, list: &[(usize, u32, u32, u64)]| FrameAgg { direct: pipes(list), direct_draws: calls, ..FrameAgg::default() };
+        let before = frame(1000, &[(1, 10, 30, 3000), (2, 0, 5, 50_000)]);
+        let after = frame(1010, &[(1, 10, 30, 2900), (2, 0, 5, 52_000)]);
+        // The trees' mesh program not issued at all; the draws kept.
+        let now = frame(990, &[(2, 0, 5, 49_000)]);
+        let found = not_issued(&before, &now, &after, 0.6);
+        assert_eq!(found, vec![Dropped { pipeline: 1, work: [3000, 0, 2900], execs: [30, 0, 30], empty: [0; 3] }]);
+        // A frame the CPU side split elsewhere (far fewer calls) says nothing.
+        let split = frame(400, &[(2, 0, 5, 49_000)]);
+        assert!(not_issued(&before, &split, &after, 0.6).is_empty());
     }
 
     #[test]
