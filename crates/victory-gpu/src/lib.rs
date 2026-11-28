@@ -116,6 +116,8 @@ mod upload;
 mod vram;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod watchdraw;
 #[cfg(windows)]
 mod texback;
 

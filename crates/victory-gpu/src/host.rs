@@ -6320,6 +6320,8 @@ impl Host {
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
+        crate::watchdraw::submitted(runs);
+        #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left

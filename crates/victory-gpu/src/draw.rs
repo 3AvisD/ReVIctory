@@ -1886,6 +1886,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // (`VICTORY_WATCH_DRAW`: what this draw's copies hold is compared
+        // with title memory when it is submitted.)
+        #[cfg(feature = "diagnostics")]
+        let _watch = crate::watchdraw::scope(p.stages.iter().any(|s| s.shader.watched));
         // A pass of ours since the last draw (a depth plane drawn for a
         // copy's use): the title's targets, viewports and the rest again.
         if list.take_title_state_lost() {

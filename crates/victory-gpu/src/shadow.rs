@@ -3525,6 +3525,8 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        #[cfg(feature = "diagnostics")]
+        crate::watchdraw::note(list, self, address, len);
         // Memory only the GPU uses (`crate::watch::gpu_only`): the title has
         // nothing to bring up; only kept alive with the list, as the step
         // would have kept it.
@@ -4851,6 +4853,14 @@ impl Shadow {
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
+    }
+
+    /// Diagnostics (`crate::watchdraw`): the CPU side of a copy the title's
+    /// memory is brought into (not one in place, nor of memory only the GPU
+    /// uses), and the title range it stands for (start, bytes).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn watch_view(&self) -> Option<(*const u8, u64, u64)> {
+        (self.place.is_none() && !self.gpu_only && !self.data.is_null()).then_some((self.data.cast_const(), self.start, self.len))
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds

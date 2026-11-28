@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Whether its draws are watched (`crate::watchdraw`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) watched: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -122,6 +125,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(all(windows, feature = "diagnostics"))]
+                watched: crate::watchdraw::watched(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
