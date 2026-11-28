@@ -3147,9 +3147,9 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 /// 26,517 copies of filled textures were let go to stay under the card's
 /// line.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn targets_census() -> [u64; 12] {
+pub(crate) fn targets_census() -> [u64; 14] {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut c = [0u64; 12];
+    let mut c = [0u64; 14];
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -3189,6 +3189,11 @@ pub(crate) fn targets_census() -> [u64; 12] {
         }
         if placed {
             add(10);
+        }
+        // Unused for half a minute, whatever holds it (a slot the title does
+        // not write again keeps what it views for good).
+        if crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60) {
+            add(12);
         }
     }
     c

@@ -710,7 +710,9 @@ fn sweep() {
     let go = || {
         crate::shadow::let_go_idle();
         crate::texture::let_go_idle();
+        crate::texture::trim_through();
         crate::resource::let_go_idle();
+        trim_unneeded();
     };
     if crate::toggled!("VICTORY_SWEEP_ASIDE") {
         if !SWEEPING.swap(true, Ordering::AcqRel) {
@@ -1512,7 +1514,13 @@ static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
 const SPARE_BATCH_MAX: usize = 64;
 
 fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
-    if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+    let taken = {
+        let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = spare.pop();
+        BATCH_LEFT.lock().unwrap_or_else(|e| e.into_inner()).left(spare.len());
+        taken
+    };
+    if let Some(BatchBuf(buf)) = taken {
         return Some(buf);
     }
     // (Named only by the list that takes it, recorded from now on: no wait
@@ -1540,6 +1548,31 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
         }
     }
     drop(overflow);
+}
+
+/// The fewest spare batch buffers there were lately ([`trim_unneeded`]).
+static BATCH_LEFT: Mutex<crate::vram::Spare> = Mutex::new(crate::vram::Spare::new());
+
+/// Lets go of what nothing of ours needed for a while
+/// (`crate::vram::trim_idle`): the spare batch buffers never taken lately,
+/// and the buffers what goes up is sent from and through. The sweep asks.
+fn trim_unneeded() {
+    if !crate::vram::trim_idle() {
+        return;
+    }
+    let gone: Vec<BatchBuf> = {
+        let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let n = BATCH_LEFT.lock().unwrap_or_else(|e| e.into_inner()).unneeded(spare.len(), now_ms());
+        // (The longest given back first: the list takes the latest.)
+        spare.drain(..n).collect()
+    };
+    for BatchBuf(buffer) in gone {
+        // SAFETY: a live buffer.
+        crate::vram::TRIMMED[0].fetch_add(unsafe { buffer.GetDesc() }.Width, Ordering::Relaxed);
+        retire_resource(buffer);
+    }
+    upq::trim();
+    send::trim();
 }
 
 /// Lets go of the spare batch buffers (under the commit floor,

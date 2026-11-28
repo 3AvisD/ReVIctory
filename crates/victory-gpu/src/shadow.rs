@@ -3409,6 +3409,44 @@ fn trimmed(start: u64, len: u64, low: u64, end: u64, unsized_ask: bool) -> [u64;
     }
 }
 
+/// With more than this many bytes of windows, those unused for
+/// [`window_idle_s`] go.
+pub(crate) const WINDOWS_MANY: u64 = 4 << 30;
+
+/// How long a window must have been unused to go while there are more than
+/// [`WINDOWS_MANY`] bytes of them, in seconds (`VICTORY_WINDOW_IDLE_S`, 60;
+/// 0: by free memory alone, as before). With 12 GB of the PC's memory free
+/// nothing went for five minutes: in the four of
+/// play-20261128-164643-fast-softpages none of 1,815 windows (8,368 MB) did.
+pub(crate) fn window_idle_s() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_WINDOW_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60))
+}
+
+/// The idle time of windows (ms) with `bytes` of them, by free memory
+/// `by_ram` and [`window_idle_s`] `set`.
+fn window_idle_ms(by_ram: u64, bytes: u64, set: u64) -> u64 {
+    if set == 0 || bytes <= WINDOWS_MANY { by_ram } else { by_ram.min(set.saturating_mul(1000)) }
+}
+
+/// Windows unused for `ms` and their bytes; of them those no list and no
+/// slot holds, and their bytes.
+pub(crate) fn windows_idle(ms: u64) -> [u64; 4] {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = [0u64; 4];
+    for (key, s) in loose.iter().filter(|(key, s)| own_key(key, s)) {
+        if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, 4) {
+            out[0] += 1;
+            out[1] += s.len;
+            if held_by_map_alone(&loose, key, s) {
+                out[2] += 1;
+                out[3] += s.len;
+            }
+        }
+    }
+    out
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.
@@ -3501,6 +3539,11 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    let idle_ms = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let bytes = map.iter().filter(|(key, s)| own_key(key, s)).map(|(_, s)| s.len).sum();
+        window_idle_ms(idle_ms, bytes, window_idle_s())
+    };
     // First check under a shared read lock whether any window is even
     // eligible to be let go; in steady state none is, so avoiding
     // `LOOSE.write()` prevents stalling concurrent list translation threads.
@@ -7165,6 +7208,18 @@ mod window_tests {
         // Never asked (lowest above highest), or asks outside the window.
         assert_eq!(trimmed(cell, WINDOW, u64::MAX, 0, false), [0, 0]);
         assert_eq!(trimmed(cell, WINDOW, cell - 1, cell + 5, true), [0, 0]);
+    }
+
+    #[test]
+    fn windows_go_sooner_once_there_are_many() {
+        use super::{WINDOWS_MANY, window_idle_ms};
+        // By free memory (five minutes with plenty of it) while they are few.
+        assert_eq!(window_idle_ms(300_000, WINDOWS_MANY, 60), 300_000);
+        // Many: after a minute, or sooner if memory is short.
+        assert_eq!(window_idle_ms(300_000, WINDOWS_MANY + 1, 60), 60_000);
+        assert_eq!(window_idle_ms(2_000, 8_368 << 20, 60), 2_000);
+        // Off.
+        assert_eq!(window_idle_ms(300_000, 8_368 << 20, 0), 300_000);
     }
 
     /// A tail runs from the ask's page to the end of its 4 MiB cell, and an

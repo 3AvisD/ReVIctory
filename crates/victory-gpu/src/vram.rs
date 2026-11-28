@@ -539,6 +539,78 @@ static EVENT: AtomicUsize = AtomicUsize::new(0);
 /// Budget changes the system said, since the start.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether buffers of ours that nothing needed for a while go back to the
+/// system (`VICTORY_TRIM_IDLE`, on; `0`: kept, as before; A/B-able): the
+/// spares each maker kept at the most it ever needed at once
+/// ([`idle_beyond`], [`Spare`]). At the end of
+/// play-20261128-164643-fast-softpages, with the card at 89 % of its budget
+/// and its sweep letting textures go, they were
+/// - of the card's memory 248 MB of buffers what goes up is copied through
+///   (`host::upq`; one of 216 MB, for the megabyte or two a submission
+///   sends), 257 MB of buffers views of targets in another format are copied
+///   through (`texture::alias`), and up to 64 MB of spare batch buffers;
+/// - of the PC's memory 584 MB of what submissions send (`host::send`; one
+///   buffer of 512 MB), and 896 MB of staging blocks for 74 MB of staging.
+pub(crate) fn trim_idle() -> bool {
+    crate::toggled!("VICTORY_TRIM_IDLE")
+}
+
+/// How long something of ours must have been unused to go ([`trim_idle`]).
+pub(crate) const TRIM_AFTER_MS: u64 = 10_000;
+
+/// Of `things` (bytes, and how long each has been unused in ms), those to
+/// let go: unused for [`TRIM_AFTER_MS`] or longer, the biggest first, until
+/// all that is left comes to `keep` bytes or less.
+pub(crate) fn idle_beyond(things: &[(u64, u64)], keep: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..things.len()).filter(|&i| things[i].1 >= TRIM_AFTER_MS).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(things[i].0));
+    let mut left: u64 = things.iter().map(|t| t.0).sum();
+    let mut go = Vec::new();
+    for i in order {
+        if left <= keep {
+            break;
+        }
+        left -= things[i].0;
+        go.push(i);
+    }
+    go
+}
+
+/// The spares of something interchangeable that nobody needed lately: the
+/// fewest there were at any taking since they were last asked about.
+pub(crate) struct Spare {
+    fewest: usize,
+    since: u64,
+}
+
+impl Spare {
+    pub(crate) const fn new() -> Spare {
+        Spare { fewest: usize::MAX, since: 0 }
+    }
+
+    /// One is taken (or given back): `left` spares are there after it.
+    pub(crate) fn left(&mut self, left: usize) {
+        self.fewest = self.fewest.min(left);
+    }
+
+    /// At `now` (ms), with `have` spares: how many of them were never needed
+    /// in the last [`TRIM_AFTER_MS`]; 0 if that has not passed since they were
+    /// last asked about.
+    pub(crate) fn unneeded(&mut self, have: usize, now: u64) -> usize {
+        let first = self.since == 0;
+        if !first && now < self.since.saturating_add(TRIM_AFTER_MS) {
+            return 0;
+        }
+        self.since = now.max(1);
+        let fewest = std::mem::replace(&mut self.fewest, have);
+        if first { 0 } else { fewest.min(have) }
+    }
+}
+
+/// Since the start: bytes of the card's memory and of the PC's given back
+/// for being unused ([`trim_idle`]).
+pub(crate) static TRIMMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Asks the system to set an event of ours whenever it changes the budget
 /// of the card's memory (`IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent`):
 /// [`budget_changed`] then says so within the sweep's next look.
@@ -790,6 +862,26 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         if let Some(line) = crate::ledger::line() {
             tracing::info!("{line}");
         }
+        tracing::info!(
+            "buffers of ours given back as nothing needed them for {} s (VICTORY_TRIM_IDLE={}), since the start: {} MB of the card's memory, {} MB of the PC's; alive now of what views in another format are copied through: {} in {} buffers, of small textures placed at 64 KiB: {}",
+            TRIM_AFTER_MS / 1000,
+            u8::from(trim_idle()),
+            mb(TRIMMED[0].load(Relaxed)),
+            mb(TRIMMED[1].load(Relaxed)),
+            format_args!("{} MB", mb(crate::texture::through_bytes().1)),
+            crate::texture::through_bytes().0,
+            crate::pool::small_line(),
+        );
+        let [idle, idle_bytes, free, free_bytes] = crate::shadow::windows_idle(30_000);
+        tracing::info!(
+            "windows of title memory unused for 30 s: {} {} MB, of them {} {} MB held by no list and no slot (let go after VICTORY_WINDOW_IDLE_S={} s while the windows come to more than {} MB)",
+            idle,
+            mb(idle_bytes),
+            free,
+            mb(free_bytes),
+            crate::shadow::window_idle_s(),
+            mb(crate::shadow::WINDOWS_MANY),
+        );
         let [windows, window_bytes, tails, grid] = crate::shadow::window_trim();
         tracing::info!(
             "windows of title memory outside buffers (the PC's memory the card reads through them): {} alive {} MB; of that, tails (VICTORY_WINDOW_TAILS=1) would leave out about {} MB below the lowest ask of the windows asked for without a length, and a 1 MiB grid (VICTORY_WINDOW_KB=1024) about {} MB outside the asks of the others",
@@ -919,6 +1011,34 @@ mod tests {
         // Evacuating: only those that empty their block.
         let order = drain_order(&candidates, &live, BLOCK, true, false);
         assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [5, 2, 1]);
+    }
+
+    #[test]
+    fn what_is_unused_for_long_goes_the_biggest_first() {
+        let long = TRIM_AFTER_MS;
+        let things = [(216 * MB, long + 1), (8 * MB, long), (16 * MB, 40), (512 * MB, long - 1)];
+        // What was needed lately stays, however big.
+        assert_eq!(idle_beyond(&things, 0), [0, 1]);
+        assert_eq!(idle_beyond(&things, 540 * MB), [0]);
+        assert_eq!(idle_beyond(&things, 752 * MB), Vec::<usize>::new());
+        assert_eq!(idle_beyond(&[], 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn spares_nobody_took_in_a_while_are_unneeded() {
+        let mut spare = Spare::new();
+        // The first asking begins the count.
+        assert_eq!(spare.unneeded(64, 1_000), 0);
+        // 64 there, 50 taken at most at once, all given back.
+        spare.left(14);
+        spare.left(64);
+        assert_eq!(spare.unneeded(64, 5_000), 0, "not long enough");
+        assert_eq!(spare.unneeded(64, 11_000), 14);
+        // Nothing taken since: all of the 50 left.
+        assert_eq!(spare.unneeded(50, 21_000), 50);
+        // All taken at once: none to spare.
+        spare.left(0);
+        assert_eq!(spare.unneeded(50, 31_000), 0);
     }
 
     /// What the title let go of goes before anything it holds: gone, then

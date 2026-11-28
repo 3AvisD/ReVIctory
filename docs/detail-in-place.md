@@ -111,10 +111,9 @@ not have yet when a list reads them. A fence waited for on the CPU before any
 descriptor names the level rules it out for lists sent later; lists already
 sent do not see the new descriptor's level, as it is written after.
 
-Worth it if the replaced copies cost: 54,324 in four minutes, 1 KB to 5 MB
-each, their levels copied on the card (368,377) and 93,944 uploaded. The
-card's copies of them are some 10 MB a frame at the most. Not the first thing
-to do.
+Worth it if the replaced copies cost something: 54,324 in four minutes (8 a
+frame), 368,377 of their levels copied on the card and 93,944 uploaded. What
+those copies cost the card was not measured. Not the first thing to do.
 
 ## Ready ahead of the view
 

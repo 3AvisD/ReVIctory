@@ -1010,7 +1010,7 @@ fn log_memory() {
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; {} {:.0} MB were not used for 30 s, held or not; and {} copies of textures the title fills that the host          copied into {:.0} MB",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -1021,6 +1021,8 @@ fn log_memory() {
         mb(targets[5]),
         targets[6],
         mb(targets[7]),
+        targets[12],
+        mb(targets[13]),
         targets[8],
         mb(targets[9]),
     );
