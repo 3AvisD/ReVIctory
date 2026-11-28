@@ -227,12 +227,11 @@ pub(crate) enum Cost {
     Placed,
     Mapping,
     ReadBack,
-    Windows,
 }
 
 /// Per [`Cost`]: since the last line, times and microseconds, and the
 /// longest.
-static COSTS: [[AtomicU64; 3]; 11] = [const { [const { AtomicU64::new(0) }; 3] }; 11];
+static COSTS: [[AtomicU64; 3]; 10] = [const { [const { AtomicU64::new(0) }; 3] }; 10];
 
 /// `m` locked, the wait timed as `cost` on a translating thread when it is
 /// taken by another ([`timed`]; nothing is timed when it is free).
@@ -259,18 +258,8 @@ impl Drop for Timed {
             c[0].fetch_add(1, Relaxed);
             c[1].fetch_add(us, Relaxed);
             c[2].fetch_max(us, Relaxed);
-            if matches!(cost, Cost::Lock | Cost::TextureQueue | Cost::Slot | Cost::Placed | Cost::Mapping | Cost::Windows) {
-                WAITED.set(WAITED.get() + us);
-            }
         }
     }
-}
-
-std::thread_local! {
-    /// Microseconds this translating thread waited for the locks [`Timed`]
-    /// times, since it began: what of a list's time went to them
-    /// ([`LONGEST`]).
-    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`Timed`] for `cost`.
@@ -293,18 +282,17 @@ pub(crate) fn translate_here(on: bool) {
 
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 10] = [
         "textures made",
         "buffers made",
         "staging",
         "mapped waits (inside those)",
-        "title buffers map lock waits (shadow BUFFERS)",
+        "buffer-map lock waits",
         "texture queue lock waits",
         "slot lock waits",
         "placed textures lock waits",
         "mapping lock waits",
         "read-back buffers made",
-        "windows map lock waits (shadow LOOSE)",
     ];
     let mut out = String::new();
     for (name, c) in NAMES.iter().zip(&COSTS) {
@@ -373,10 +361,6 @@ pub(crate) struct Recording {
     busy: AtomicU64,
     calls: AtomicU64,
     began: AtomicU64,
-    /// Of that: draws, dispatches and indirect executions translated, and
-    /// microseconds its threads waited for locks meanwhile ([`WAITED`]).
-    work: AtomicU64,
-    waited: AtomicU64,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -385,21 +369,7 @@ pub(crate) struct Recording {
 /// took over [`LONG_LIST_US`]. A recording is translated by one thread at a
 /// time, in order: such a list is what the submitting thread waits for
 /// while the other threads have nothing to do.
-static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0 });
-
-/// What [`LONGEST`] keeps of a recording: microseconds translating, calls,
-/// microseconds from its first words to its end, draws and dispatches,
-/// microseconds waited for locks, and the kind of list (0 direct, 2 compute,
-/// 3 copy).
-#[derive(Clone, Copy, Default)]
-struct Longest {
-    busy: u64,
-    calls: u64,
-    span: u64,
-    work: u64,
-    waited: u64,
-    kind: u32,
-}
+static LONGEST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
 const LONG_LIST_US: u64 = 8_000;
 /// Since the last line: submitted recordings that waited for a thread
@@ -436,8 +406,6 @@ impl Recording {
             busy: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             began: AtomicU64::new(0),
-            work: AtomicU64::new(0),
-            waited: AtomicU64::new(0),
         }
     }
 
@@ -463,15 +431,8 @@ impl Recording {
         }
         let span = micros_now().saturating_sub(self.began.load(Relaxed));
         let mut longest = held(&LONGEST);
-        if busy > longest.busy {
-            *longest = Longest {
-                busy,
-                calls: self.calls.load(Relaxed),
-                span,
-                work: self.work.load(Relaxed),
-                waited: self.waited.load(Relaxed),
-                kind: self.kind,
-            };
+        if busy > longest.0 {
+            *longest = (busy, self.calls.load(Relaxed), span);
         }
     }
 
@@ -513,10 +474,7 @@ impl Recording {
             if self.began.load(Relaxed) == 0 {
                 self.began.store(micros_now(), Relaxed);
             }
-            let waited = WAITED.get();
-            let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            self.work.fetch_add(work, Relaxed);
-            self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
+            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(us, Relaxed);
@@ -664,10 +622,10 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
          submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
-         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), \
+         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {:.1} ms from its first words translated to its end), \
          {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
          on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
-         copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
+         copies of textures back left out for a change of mapping under way {} (VICTORY_TEXBACK_NOWAIT); \
          since the start: big blocks taken from those kept {}, made {}, kept {}, given back {} (VICTORY_BIG_KEEP)",
         s[0],
         s[1] / 1000.0,
@@ -680,17 +638,9 @@ pub(crate) fn line(frames: f64) {
         HURRIED.swap(0, Relaxed) as f64 / frames,
         queued[1] as f64 / 1000.0 / frames,
         queued[2] as f64 / 1000.0,
-        longest.busy as f64 / 1000.0,
-        longest.calls,
-        longest.work,
-        longest.waited as f64 / 1000.0,
-        match longest.kind {
-            0 => "direct",
-            2 => "compute",
-            3 => "copy",
-            _ => "other",
-        },
-        longest.span as f64 / 1000.0,
+        longest.0 as f64 / 1000.0,
+        longest.1,
+        longest.2 as f64 / 1000.0,
         LONG_LISTS.swap(0, Relaxed) as f64 / frames,
         LONG_LIST_US / 1000,
         crate::draw::memo_line(frames),
@@ -698,7 +648,7 @@ pub(crate) fn line(frames: f64) {
         crate::shadow::held_line(frames),
         crate::host::READ_BACK_COUNTS[0].load(Relaxed),
         crate::host::READ_BACK_COUNTS[0].load(Relaxed) + crate::host::READ_BACK_COUNTS[1].load(Relaxed),
-        crate::texback::AMID_CHANGE.load(Relaxed),
+        crate::texback::SPENT.load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[0].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[1].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
@@ -1059,10 +1009,10 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-/// Makes the calls of a stream on `list`: how many, whether the last one
-/// closed it, and how many of them drew or dispatched. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
-    let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
+/// Makes the calls of a stream on `list`: how many, and whether the last one
+/// closed it. Once `left` says so only what must not be lost is done.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -1083,7 +1033,6 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        work += u64::from(WORK_OPS.contains(&op));
         if run_plain(op, list, w) {
             continue;
         }
@@ -1169,19 +1118,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             _ => {}
         }
     }
-    (calls, closed, work)
+    (calls, closed)
 }
-
-/// The calls that draw or dispatch ([`translate`]'s count of them).
-const WORK_OPS: [u64; 7] = [
-    Plain::DRAW as u64,
-    Plain::DRAW_INDEXED as u64,
-    Plain::DISPATCH as u64,
-    Plain::DISPATCH_X as u64,
-    Plain::DISPATCH_MESH as u64,
-    Plain::DISPATCH_MESH_X as u64,
-    Plain::EXECUTE_INDIRECT as u64,
-];
 
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).

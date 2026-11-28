@@ -104,9 +104,9 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
 
-/// Copies asked for while a change of mapping was under way, not waited for
-/// ([`Target::new`]), since the start.
-pub(crate) static AMID_CHANGE: AtomicU64 = AtomicU64::new(0);
+/// Copies left out because a change of mapping was under way when their
+/// list asked for them ([`Target::new`]), since the start.
+pub(crate) static SPENT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
@@ -118,20 +118,16 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        // The change of mapping under way, if any, is not waited for
-        // (`VICTORY_TEXBACK_NOWAIT`, on; 0: waited for, as before). The
-        // ticket's place comes from the texture's description, not from what
-        // is mapped; a change that told the tickets (`remapped`) before this
-        // one was made is one a ticket made just after it (as the waiting did)
-        // would not have been told of either, and every change told after is
-        // told to this one too (under `TICKETS`). The runtime's changes come
-        // thick while an area streams in, and readers wait for a writer that
-        // waits for every reader: a fiftieth of the translating threads' wall
-        // time, each holding up its list, in the spike of
-        // play-20261127-152416 (21:28:49-54, 7 fps). (The first version made
-        // such a ticket spent and left the copy out: 38,770 copies in
-        // play-20261127-160407, nearly all, the page copier being at work
-        // most of the time.)
+        // No change of mapping may slip between the place read here and the
+        // ticket: one under way has told the tickets there are (`remapped`)
+        // and not this one. Waited for as before with
+        // `VICTORY_TEXBACK_NOWAIT=0`; else not waited for: if a change began
+        // or was under way meanwhile, the ticket is made spent and this
+        // list's copy is left out (the next list's is made). The runtime's
+        // changes come thick while an area streams in, and readers wait for
+        // a writer that waits for every reader: a fiftieth of the
+        // translating threads' wall time, each holding up its list, in the
+        // spike of play-20261127-152416 (21:28:49-54, 7 fps).
         let waits = !crate::toggled!("VICTORY_TEXBACK_NOWAIT");
         let changes = crate::watch::changes();
         let reading = crate::watch::title_memory_reading_now().or_else(|| {
@@ -144,7 +140,8 @@ impl Target {
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         if reading.is_none() && (changes % 2 == 1 || crate::watch::changes() != changes) {
-            AMID_CHANGE.fetch_add(1, Ordering::Relaxed);
+            ticket.valid.store(false, Ordering::Release);
+            SPENT.fetch_add(1, Ordering::Relaxed);
         }
         Some(Self { copy, layout, ticket })
     }

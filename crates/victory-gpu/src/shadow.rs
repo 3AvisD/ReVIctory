@@ -5519,10 +5519,6 @@ static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::Rw
 /// The map to change. Whoever changes what an ask in `[start, end)` finds
 /// calls [`changed`] for that range under it, before the change.
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    // (Timed only when taken by another, as the other waits of the line.)
-    if let Ok(map) = BUFFERS.try_write() {
-        return map;
-    }
     let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
     BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -6467,7 +6463,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let map = match LOOSE.try_read() {
             Ok(map) => map,
             Err(_) => {
-                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Windows);
+                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
                 LOOSE.read().unwrap_or_else(|e| e.into_inner())
             }
         };
@@ -6476,13 +6472,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
-    let mut map = match LOOSE.try_write() {
-        Ok(map) => map,
-        Err(_) => {
-            let _wait = crate::list::thin::timed(crate::list::thin::Cost::Windows);
-            LOOSE.write().unwrap_or_else(|e| e.into_inner())
-        }
-    };
+    let wait = crate::list::thin::timed(crate::list::thin::Cost::Lock);
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
