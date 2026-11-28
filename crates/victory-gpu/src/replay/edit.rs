@@ -72,13 +72,34 @@ pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
 
 /// Joins the barrier calls with no work between them into one; how many
 /// calls that saved.
+///
+/// With `VICTORY_REPLAY_MERGE_QUIET=1`, only what the renderer's
+/// `VICTORY_JOIN_BARRIERS_MORE` joins (`crate::host::rec::more`): a call
+/// after which only root signatures, pipelines, view heaps and root
+/// constants were set, or one right after the call before that changes a
+/// resource of it again.
 pub fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+    let quiet_only = std::env::var_os("VICTORY_REPLAY_MERGE_QUIET").is_some_and(|v| v == "1");
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     let mut open: Option<usize> = None;
     let mut saved = 0;
+    // Since the open call: quiet state only, and how many such commands.
+    let mut quiet = 0usize;
+    let names = |all: &[Barrier]| -> Vec<u32> {
+        all.iter().filter_map(|b| if let Barrier::Transition { res, .. } = b { Some(*res) } else { None }).collect()
+    };
     for c in cmds {
         match c {
             Cmd::Barriers { all } => {
+                let joins = !quiet_only
+                    || quiet > 0
+                    || open.is_some_and(|i| {
+                        matches!(&out[i], Cmd::Barriers { all: have } if names(have).iter().any(|r| names(&all).contains(r)))
+                    });
+                quiet = 0;
+                if !joins {
+                    open = None;
+                }
                 if let Some(i) = open
                     && let Cmd::Barriers { all: have } = &mut out[i]
                 {
@@ -98,6 +119,15 @@ pub fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
             c => {
                 if c.works() || matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. } | Cmd::Enhanced { .. }) {
                     open = None;
+                }
+                if quiet_only && open.is_some() {
+                    if matches!(c, Cmd::RootSignature { .. } | Cmd::Pipeline { .. } | Cmd::Heaps { .. } | Cmd::Constants { .. }) {
+                        quiet += 1;
+                    } else {
+                        // Anything else is a use of the list that sends what is held.
+                        open = None;
+                        quiet = 0;
+                    }
                 }
                 out.push(c);
             }
