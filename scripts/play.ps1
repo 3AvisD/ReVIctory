@@ -15,8 +15,9 @@
 #               (VICTORY_FSR_FRAMEGEN=1; README.md, "Frame generation"). Needs amd_fidelityfx_framegeneration_dx12.dll
 #               next to the upscaler's DLL, from the same AMD FSR SDK 2.4.0 (Kits\FidelityFX\signedbin); without
 #               it the log says which file to copy and the run upscales only. The menu's Game settings tab (F1)
-#               turns generation on and off while playing. The title's HUD is interpolated with the scene (it can
-#               smear over moving backgrounds); latency grows by about one frame. The overlay's FPS shows presented
+#               turns generation on and off while playing. The title's HUD is kept out of interpolation (a copy of
+#               the picture before its UI composite; -More @{VICTORY_FRAMEGEN_HUDLESS='0'} without it, the HUD then
+#               smears over moving backgrounds); latency grows by about one frame. The overlay's FPS shows presented
 #               frames and the title's ("real"). For an even picture cap the title at half the display's refresh:
 #               -More @{VICTORY_FRAME_INTERVAL_MS='16.667'} on 120 Hz. Without -FrameGen, what the menu chose last.
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the

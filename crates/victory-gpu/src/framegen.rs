@@ -28,8 +28,9 @@
 //!   one frame to the next; the swap chain stays FFX's.
 //! - Our overlay is drawn into a texture of its own that FFX lays over each
 //!   presented frame, real and generated ([`Swap::overlay`]), so it is not
-//!   interpolated. The title's HUD is part of its picture: it is interpolated
-//!   with the scene (see README, "Frame generation").
+//!   interpolated. The title's HUD is kept out of interpolation by the
+//!   picture as it was before the title's UI composite, given to FFX as the
+//!   HUD-less picture ([`hudless_on`], [`capture_hudless`], [`Swap::hudless`]).
 //!
 //! The FFI below is written by hand after the public API headers of AMD's
 //! FidelityFX SDK v2.4.0 (`ffx_api.h`, `ffx_api_types.h`,
@@ -641,8 +642,42 @@ macro_rules! once {
     }};
 }
 
-/// FFX's present thread asks for a generated frame: the title's reset goes
-/// with it, then the dispatch on the context the callback was given.
+/// Every call on a frame generation context, one at a time: the prepare pass
+/// (a title thread, recording its list), the generation (inside the swap
+/// chain's `Present`, on the presenting thread, through [`generate`]),
+/// configuring, making and letting go. The SDK says these are not safe to
+/// run at once, and they are not: its backend appends the context's GPU jobs
+/// to one array without a lock, and a prepare beside a generation left a job
+/// without its pipeline (an access violation in the DLL reading it,
+/// play-20261128-001034 and -001000, a few seconds after the first prepare).
+/// Taken after `STATE` where both are, never held across `Present` (the
+/// generation takes it there).
+static CALLS: Mutex<()> = Mutex::new(());
+
+fn serialized<R>(f: impl FnOnce() -> R) -> R {
+    thread_local! {
+        /// This thread holds [`CALLS`] (FFX calling back into us from inside
+        /// a call of ours goes on without waiting for itself).
+        static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if HOLDING.get() {
+        return f();
+    }
+    let _one = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDING.set(true);
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            HOLDING.set(false);
+        }
+    }
+    let _release = Release;
+    f()
+}
+
+/// FFX's present asks for a generated frame: the title's reset goes with it,
+/// then the dispatch on the context the callback was given, never beside
+/// another call on it ([`CALLS`]).
 unsafe extern "C" fn generate(
     params: *mut ffi::DispatchFrameGeneration,
     context: *mut c_void,
@@ -653,14 +688,17 @@ unsafe extern "C" fn generate(
     if params.is_null() || context.is_null() {
         return ffi::PARAMETER;
     }
-    // SAFETY: FFX passes its description; the context is a live Generator's
-    // handle slot (contexts are taken off the callback before they go).
-    unsafe {
-        if RESET.swap(false, Relaxed) {
-            (*params).reset = true;
+    serialized(|| {
+        // SAFETY: FFX passes its description; the context is a live
+        // Generator's handle slot (contexts are taken off the callback
+        // before they go).
+        unsafe {
+            if RESET.swap(false, Relaxed) {
+                (*params).reset = true;
+            }
+            (api.dispatch)(context.cast(), &raw mut (*params).header)
         }
-        (api.dispatch)(context.cast(), &raw mut (*params).header)
-    }
+    })
 }
 
 /// What the upscaler bridge has for a prepare pass: the textures as it gave
@@ -763,7 +801,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         let mut v1 = v1;
         // SAFETY: a prepare description on a live context, recording on the
         // title's open host list; the textures are held by that list.
-        let code = unsafe { (api.dispatch)(generator.slot(), &mut v1.header) };
+        let code = serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v1.header) });
         if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
             tracing::warn!(
                 code,
@@ -802,7 +840,7 @@ fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare) -> u32
         forward: [0.0, 0.0, 1.0],
     };
     // SAFETY: as for the first form.
-    unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) }
+    serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) })
 }
 
 fn create_generator(api: &Api, key: Key) -> Result<Generator, u32> {
@@ -840,7 +878,7 @@ fn create_generator(api: &Api, key: Key) -> Result<Generator, u32> {
         }
         let mut handle = Box::new(null_mut::<c_void>());
         // SAFETY: a creation chain of live descriptions, read during the call.
-        let code = unsafe { (api.create)(&mut *handle, &mut create.header, null()) };
+        let code = serialized(|| unsafe { (api.create)(&mut *handle, &mut create.header, null()) });
         if code != ffi::OK {
             return Err(code);
         }
@@ -881,7 +919,7 @@ fn quiet(api: &Api, swap_chain: usize, generator: &mut Generator) {
     );
     c.generate = None;
     // SAFETY: a configuration of a live context.
-    let _ = unsafe { (api.configure)(generator.slot(), &mut c.header) };
+    let _ = serialized(|| unsafe { (api.configure)(generator.slot(), &mut c.header) });
 }
 
 fn configuration(
@@ -940,6 +978,11 @@ pub(crate) struct Swap {
     generated: u32,
     statistics: Option<u32>,
     rate: Option<crate::overlay::ui::Generation>,
+    /// Generated frames given a HUD-less picture since the last rate.
+    with_hudless: u32,
+    /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
+    /// and format, the title's picture where the presenter puts it.
+    hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
 }
 
 impl Swap {
@@ -1034,6 +1077,8 @@ impl Swap {
                 generated: 0,
                 statistics: None,
                 rate: None,
+                with_hudless: 0,
+                hudless_full: None,
             },
             swap_chain,
         ))
@@ -1207,12 +1252,15 @@ impl Swap {
     }
 
     /// Configures the present of title frame `frame`, whose picture is
-    /// `rect` of the buffer; retired contexts whose lists have run go first
-    /// (`settle`: waits for the card). Whether a frame is generated before it.
+    /// `rect` of the buffer, with the HUD-less picture `hudless` (or
+    /// none: [`Self::hudless`]); retired contexts whose lists have run go
+    /// first (`settle`: waits for the card). Whether a frame is generated
+    /// before it.
     pub(crate) fn before_present(
         &mut self,
         frame: u64,
         rect: (u32, u32, u32, u32),
+        hudless: Resource,
         settle: impl FnOnce(),
     ) -> bool {
         let Some(api) = API.get() else { return false };
@@ -1240,7 +1288,7 @@ impl Swap {
             for (mut g, _) in gone {
                 // SAFETY: a context of ours that nothing records with or
                 // calls back into any more.
-                let code = unsafe { (api.destroy)(g.slot(), null()) };
+                let code = serialized(|| unsafe { (api.destroy)(g.slot(), null()) });
                 tracing::info!(
                     code,
                     "FidelityFX: a frame generation context made for another size was let go"
@@ -1272,9 +1320,13 @@ impl Swap {
             height: rect.3 as i32,
         };
         let mut c = configuration(display.swap_chain, context, on, frame, rect);
+        if on {
+            c.hudless = hudless;
+            self.with_hudless += u32::from(!hudless.resource.is_null());
+        }
         // SAFETY: a configuration of a live context; the callback's context
         // is its handle slot, which lives as long as it.
-        let code = unsafe { (api.configure)(g.slot(), &mut c.header) };
+        let code = serialized(|| unsafe { (api.configure)(g.slot(), &mut c.header) });
         if code != ffi::OK {
             once!(
                 warn,
@@ -1306,20 +1358,358 @@ impl Swap {
         };
         let real_fps = f64::from(self.real) / seconds;
         let share = f64::from(self.generated) / f64::from(self.real.max(1));
+        let hudless = f64::from(self.with_hudless) / f64::from(self.generated.max(1));
         self.rate = (self.generated > 0 || crate::live::FRAMEGEN.get()).then(|| {
             crate::overlay::ui::Generation {
                 presented_fps: measured.unwrap_or(real_fps * (1.0 + share)),
                 real_fps,
                 measured: measured.is_some(),
                 share,
+                hudless,
             }
         });
         (self.since, self.real, self.generated, self.statistics) = (Instant::now(), 0, 0, count);
+        self.with_hudless = 0;
+    }
+
+    /// This present's HUD-less picture: the copy taken on the title's list
+    /// before its UI composite ([`capture_hudless`]), if one was taken since
+    /// the last present and is of the picture's size, put where the picture
+    /// goes in the buffer (`at`, borderless; black around it as on the
+    /// buffer). Recorded on the presenter's `list`, which runs after the
+    /// title's lists and before the present; none (empty) otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hudless(
+        &mut self,
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        picture: (u32, u32),
+        at: Option<(u32, u32)>,
+        buffer: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Resource {
+        if CAPTURES.swap(0, Relaxed) == 0 || !hudless_on() {
+            return Resource::EMPTY;
+        }
+        let Some(ffx_format) = surface_format(format) else {
+            return Resource::EMPTY;
+        };
+        let title = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // (Without a place in the buffer the picture is the buffer.)
+        let Some((title, size, _)) =
+            title.filter(|(_, size, _)| *size == picture && (at.is_some() || picture == buffer))
+        else {
+            return Resource::EMPTY;
+        };
+        if self
+            .hudless_full
+            .as_ref()
+            .is_none_or(|(_, s, f)| (*s, *f) != (buffer, format))
+        {
+            self.hudless_full = texture(&host.device, buffer, format, Self::OVERLAY_STATE, true)
+                .map(|t| (t, buffer, format));
+        }
+        let Some((full, ..)) = &self.hudless_full else {
+            return Resource::EMPTY;
+        };
+        list.keep(&title);
+        list.keep(full);
+        let read = Self::OVERLAY_STATE;
+        let l = &list.list;
+        // SAFETY: an open list; our two textures, the title's copy kept in
+        // the common state between uses and ours in `read`.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(
+                &title,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            match at {
+                Some((x, y)) => {
+                    // Black around the picture, as the buffer has it.
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        read,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    l.ClearRenderTargetView(
+                        host.rtv(Some(full), None),
+                        &[0.0, 0.0, 0.0, 1.0],
+                        None,
+                    );
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(full),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&title),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    l.CopyTextureRegion(&to, x, y, 0, &from, None);
+                }
+                None => {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        read,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    l.CopyResource(full, &title);
+                }
+            }
+            l.ResourceBarrier(&[
+                crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read),
+                crate::host::transition(
+                    &title,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+            ]);
+        }
+        once!(info, picture = ?size, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
+        Resource {
+            resource: full.as_raw(),
+            description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
+            state: ffi::STATE_PIXEL_COMPUTE_READ,
+        }
     }
 
     /// The rates for the overlay.
     pub(crate) fn rate(&self) -> Option<crate::overlay::ui::Generation> {
         self.rate
+    }
+}
+
+/// The HUD-less picture (`VICTORY_FRAMEGEN_HUDLESS`, on unless `0`; only
+/// with frame generation asked for): the title's picture as it is right
+/// before its UI composite, given to FFX with each generated frame so that
+/// the UI's pixels are kept out of interpolation.
+///
+/// The title draws its HUD (Scaleform) into a target of its own, cleared
+/// each frame, then lays it over the finished picture with one triangle over
+/// the screen of the programs `sga_dr_vs_pos_color_tex` and `default_ps_tex`
+/// into the picture it presents (capture-1, lists 332-337: the TAA2 spatial
+/// upscale writes #66, the UI goes into #3947, `337:14` composites #3947
+/// over #66). Before the first such draw of a frame whose target is the
+/// presented picture's size and format, the target is copied on the title's
+/// list ([`capture_hudless`]); the presenter puts the copy where the picture
+/// goes in the buffer ([`Swap::hudless`]). A frame without it (menus,
+/// another composite) has none, as before.
+pub(crate) fn hudless_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked() && hudless_switch(std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref());
+        if asked() {
+            tracing::info!(on, "FidelityFX frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS)");
+        }
+        on
+    })
+}
+
+fn hudless_switch(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// A program of the title's UI composite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiPart {
+    Vertex,
+    Pixel,
+}
+
+/// The UI composite's programs, by the names in their containers.
+const UI_COMPOSITE: [(&str, &[u8], UiPart); 2] = [
+    ("vertex", b"sga_dr_vs_pos_color_tex", UiPart::Vertex),
+    ("pixel", b"default_ps_tex", UiPart::Pixel),
+];
+
+fn ui_part_of(stage: &str, container: &[u8]) -> Option<UiPart> {
+    UI_COMPOSITE
+        .iter()
+        .find(|(s, name, _)| *s == stage && container.windows(name.len()).any(|w| w == *name))
+        .map(|(.., part)| *part)
+}
+
+/// Its part in the title's UI composite, for a shader of `stage` (none
+/// without the HUD-less picture).
+pub(crate) fn ui_part(stage: &str, container: &[u8]) -> Option<UiPart> {
+    hudless_on().then(|| ui_part_of(stage, container)).flatten()
+}
+
+/// The title's presented picture: width and height, and format (from the
+/// presenter, each present).
+static PICTURE: AtomicU64 = AtomicU64::new(0);
+static PICTURE_FORMAT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn presented_picture(size: (u32, u32), format: DXGI_FORMAT) {
+    PICTURE.store((u64::from(size.0) << 32) | u64::from(size.1), Relaxed);
+    PICTURE_FORMAT.store(format.0, Relaxed);
+}
+
+/// Formats one swap chain format is copied from (as the presenter's).
+fn family(format: i32) -> Option<u8> {
+    Some(match format {
+        27..=32 => 1,
+        87 | 90 | 91 => 2,
+        23..=25 => 3,
+        9..=14 => 4,
+        _ => return None,
+    })
+}
+
+/// Whether a target of `size` and `format` is the presented picture's.
+fn is_picture(size: (u32, u32), format: i32, picture: u64, picture_format: i32) -> bool {
+    let (w, h) = ((picture >> 32) as u32, picture as u32);
+    w != 0 && size == (w, h) && family(format).is_some() && family(format) == family(picture_format)
+}
+
+/// The title's copy of the HUD-less picture (kept in the common state
+/// between uses), its size and format.
+static HUDLESS: Mutex<Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>> = Mutex::new(None);
+/// Copies taken since the last present, and the title frame of the last.
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static CAPTURED_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Before the title's UI composite on `list`, whose first target is
+/// `resource` (host texture `texture`, in the render target state): copies
+/// it, once a frame, if it is the presented picture and frames are being
+/// generated. On the same queue as the presenter, so the copy runs before
+/// that frame's present and after the one before.
+pub(crate) fn capture_hudless(
+    list: &crate::host::HostList,
+    resource: crate::object::This,
+    texture: &ID3D12Resource,
+) {
+    if !crate::live::FRAMEGEN.get() || status() != Status::Ready {
+        return;
+    }
+    // SAFETY: a plain query of a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let size = (desc.Width as u32, desc.Height);
+    // (A copy of the whole texture: one level, one layer, one sample, as ours.)
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1;
+    if !plain
+        || !is_picture(
+            size,
+            desc.Format.0,
+            PICTURE.load(Relaxed),
+            PICTURE_FORMAT.load(Relaxed),
+        )
+    {
+        once!(
+            info,
+            ?size,
+            format = desc.Format.0,
+            "FidelityFX frame generation: a UI composite into another target than the presented picture; no HUD-less picture from it"
+        );
+        return;
+    }
+    let frame = crate::queue::title_presents() + 1;
+    if CAPTURED_FOR.swap(frame, Relaxed) == frame {
+        return;
+    }
+    let mut kept = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if kept
+        .as_ref()
+        .is_none_or(|(_, s, f)| (*s, *f) != (size, desc.Format))
+    {
+        *kept = texture_made(size, desc.Format);
+    }
+    let Some((copy, ..)) = kept.as_ref() else {
+        return;
+    };
+    const RENDER_TARGET: u32 = 0x4;
+    const COPY_SOURCE: u32 = 0x800;
+    crate::list::ensure_state(list, resource, COPY_SOURCE);
+    list.keep(copy);
+    // SAFETY: an open list (its held barriers go first, by its `Deref`); the
+    // title's target is in the copy state, ours common between uses.
+    unsafe {
+        let l = &list.list;
+        l.ResourceBarrier(&[crate::host::transition(
+            copy,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        l.CopyResource(copy, texture);
+        l.ResourceBarrier(&[crate::host::transition(
+            copy,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
+    }
+    crate::list::ensure_state(list, resource, RENDER_TARGET);
+    CAPTURES.fetch_add(1, Relaxed);
+    once!(
+        info,
+        ?size,
+        format = desc.Format.0,
+        frame,
+        "FidelityFX frame generation: the picture is copied before the title's UI composite (HUD-less)"
+    );
+}
+
+fn texture_made(
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+) -> Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)> {
+    let device = &crate::host::host()?.device;
+    texture(device, size, format, D3D12_RESOURCE_STATE_COMMON, false).map(|t| (t, size, format))
+}
+
+/// A texture of ours, in `state`; a render target if `target`.
+fn texture(
+    device: &ID3D12Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+    target: bool,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size.0),
+        Height: size.1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: if target {
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    match unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+    } {
+        Ok(()) => made,
+        Err(e) => {
+            once!(warn, error = %e, ?size, format = format.0, "FidelityFX frame generation: no texture for the HUD-less picture; frames go without it");
+            None
+        }
     }
 }
 
@@ -1412,6 +1802,78 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), Some(17));
         assert_eq!(surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(4));
         assert_eq!(surface_format(DXGI_FORMAT_R32_FLOAT), None);
+    }
+
+    /// Calls on a context never overlap across threads (the prepare beside
+    /// the generation crashed in the DLL), and one made from inside another
+    /// on the same thread does not wait for itself.
+    #[test]
+    fn calls_on_a_context_take_turns() {
+        use std::sync::atomic::AtomicU32;
+        static INSIDE: AtomicU32 = AtomicU32::new(0);
+        static MOST: AtomicU32 = AtomicU32::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..200 {
+                        serialized(|| {
+                            let now = INSIDE.fetch_add(1, Relaxed) + 1;
+                            MOST.fetch_max(now, Relaxed);
+                            // FFX calling back from inside: no deadlock.
+                            serialized(std::hint::spin_loop);
+                            INSIDE.fetch_sub(1, Relaxed);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(MOST.load(Relaxed), 1);
+    }
+
+    /// The UI composite's two programs are found by their names (capture-1,
+    /// `337:14`), each in its own stage; their kin are not.
+    #[test]
+    fn the_ui_composite_is_found_by_its_programs() {
+        let container = |name: &str| {
+            [
+                b"DXBC....".as_slice(),
+                name.as_bytes(),
+                b"\0RDAT".as_slice(),
+            ]
+            .concat()
+        };
+        assert_eq!(
+            ui_part_of("vertex", &container("sga_dr_vs_pos_color_tex")),
+            Some(UiPart::Vertex)
+        );
+        assert_eq!(
+            ui_part_of("pixel", &container("default_ps_tex")),
+            Some(UiPart::Pixel)
+        );
+        assert_eq!(ui_part_of("vertex", &container("sga_dr_vs_pos")), None);
+        assert_eq!(ui_part_of("pixel", &container("sga_dr_ps")), None);
+        assert_eq!(
+            ui_part_of("pixel", &container("sga_dr_vs_pos_color_tex")),
+            None
+        );
+        assert_eq!(ui_part_of("compute", &container("default_ps_tex")), None);
+        assert!(hudless_switch(None) && hudless_switch(Some("1")) && !hudless_switch(Some(" 0")));
+    }
+
+    /// The copy is taken only of a target that is the presented picture:
+    /// its size, and a format the presenter copies alike.
+    #[test]
+    fn only_the_presented_picture_is_taken() {
+        let picture = (3840u64 << 32) | 2160;
+        assert!(is_picture((3840, 2160), 28, picture, 28));
+        assert!(is_picture((3840, 2160), 29, picture, 28)); // its sRGB view's format
+        assert!(!is_picture((3840, 2160), 87, picture, 28));
+        assert!(!is_picture((2560, 1440), 28, picture, 28)); // the UI's own target at another size
+        assert!(!is_picture((3840, 2160), 28, 0, 28)); // nothing presented yet
+        assert!(!is_picture((3840, 2160), 41, picture, 41));
     }
 
     #[test]

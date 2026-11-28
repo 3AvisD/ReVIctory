@@ -15,7 +15,7 @@ rem                                  amd_fidelityfx_framegeneration_dx12.dll nex
 rem                                  upscaler's DLL (AMD FSR SDK 2.4.0, Kits\FidelityFX\
 rem                                  signedbin); without it, upscaling only (the log says
 rem                                  so). The menu (F1, Game settings) turns it on and off.
-rem                                  The game's HUD can smear over moving backgrounds.
+rem                                  The game's HUD is kept out of interpolation.
 rem   victory-play.cmd borderless    the whole screen without a frame, the picture at its own
 rem                                  size in the middle (black sides on a wider screen)
 rem The words go together in any order: victory-play.cmd fsr3 balanced borderless

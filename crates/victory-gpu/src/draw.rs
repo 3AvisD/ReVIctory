@@ -4823,6 +4823,11 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            // The title's UI composite is a triangle over the screen: frame
+            // generation's HUD-less picture is taken right before it.
+            if vertices == 3 && instances == 1 {
+                self.before_ui_composite(list);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4835,6 +4840,22 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// Before a draw of the title's UI composite (both its programs, its
+    /// first target the presented picture's): frame generation takes the
+    /// picture as it is, without the UI (`crate::framegen::capture_hudless`).
+    fn before_ui_composite(&self, list: &HostList) {
+        use crate::framegen::UiPart;
+        let Some(&target) = self.targets.first() else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let has = |part| p.stages.iter().any(|s| s.shader.ui_part == Some(part));
+        if !has(UiPart::Vertex) || !has(UiPart::Pixel) {
+            return;
+        }
+        if let Some(texture) = crate::resource::host_resource(target as This) {
+            crate::framegen::capture_hudless(list, target as This, texture);
         }
     }
 

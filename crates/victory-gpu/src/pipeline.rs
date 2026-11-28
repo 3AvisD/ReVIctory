@@ -68,6 +68,10 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Its part in the title's UI composite, before which frame generation
+    /// takes the HUD-less picture (`crate::framegen::ui_part`).
+    #[cfg(windows)]
+    pub(crate) ui_part: Option<crate::framegen::UiPart>,
     /// Whether its draws are watched (`crate::watchdraw`).
     #[cfg(all(windows, feature = "diagnostics"))]
     pub(crate) watched: bool,
@@ -125,6 +129,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(windows)]
+                ui_part: crate::framegen::ui_part(stage, bytes),
                 #[cfg(all(windows, feature = "diagnostics"))]
                 watched: crate::watchdraw::watched(bytes, stage, &full.to_hex()[..16]),
                 #[cfg(windows)]
