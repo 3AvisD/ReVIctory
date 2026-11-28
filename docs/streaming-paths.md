@@ -80,6 +80,23 @@ the page lock let go for the system calls) and the caches and switches
 above, at their own defaults. docs/xbox-api-notes.md, "The soft page table's
 invariant", describes the table.
 
+Two DirectStorage scheduling switches are on by default on this path only
+(`dstorage.rs`; the log's "dstorage: workers" line says which run):
+
+- `VICTORY_DSTORAGE_ORDER=oldest`: the workers start the oldest submitted
+  batch first, and its costliest reads first, instead of sharing the
+  workers fairly between the queues (`fair`, the 11:55 path's). The title
+  retires its batch ring in order, once or twice a frame (+0x65c0), so a
+  batch done before an older one is not seen until that one is.
+- `VICTORY_DSTORAGE_WAKE=one`: a submit wakes one idle worker per read it
+  adds instead of all of them (`all`). The 32 workers spent 8.4 s of their
+  44.7 s of processor time in such wake-ups in the release profile of
+  2026-11-28 02:30.
+
+The 5-second "dstorage: last" line also gives `read_ms_mean` (a file read's
+mean time) and `longest_request` (the request that ran longest, its reading
+part, its codec and size), on both paths.
+
 ## Tests
 
 `cargo test -p victory-hle` runs the 11:55 path. With `VICTORY_SOFT_PAGES=1`
