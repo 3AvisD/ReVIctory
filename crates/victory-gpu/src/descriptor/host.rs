@@ -3136,6 +3136,12 @@ impl HostHeap {
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
+            // A slot that keeps a texture moved away ([`keep_moved`]) stays
+            // on the copy it keeps: a new copy of the old place is made from
+            // what lies there now, which may be another texture.
+            if self.kept_moved(slot, key) {
+                continue;
+            }
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
@@ -3171,12 +3177,8 @@ impl HostHeap {
         };
         // Kept as the same texture moved elsewhere ([`keep_moved`]): the old
         // place goes away as a rule, and the copy holds the texture still.
-        if keep_moved() {
-            let own = std::ptr::from_ref(self) as usize;
-            let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.get(&(own, index)).is_some_and(|k| k.shown == key && k.intact()) {
-                return false;
-            }
+        if self.kept_moved(index, key) {
+            return false;
         }
         let now = crate::host::now_ms();
         {
@@ -3324,6 +3326,17 @@ impl HostHeap {
         let entry = SafeKeep { shown, new, handle, copy };
         SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
         true
+    }
+
+    /// Whether slot `index`, made from the record `shown`, keeps it by
+    /// [`keep_moved`] with its copy as it was.
+    fn kept_moved(&self, index: u32, shown: u64) -> bool {
+        if !keep_moved() {
+            return false;
+        }
+        let own = std::ptr::from_ref(self) as usize;
+        let kept = SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(&(own, index)).is_some_and(|k| k.shown == shown && k.intact())
     }
 
     /// Whether slot `index` goes on showing its old texture by
