@@ -47,6 +47,10 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+/// The title's TLS index and its rewritten TLS-array loads, for code of
+/// ours that reads the title's thread-local data or compares its code.
+#[cfg(windows)]
+pub use tls::{image_tls_index, is_redirected_load, is_tls_load, redirect_code, same_code};
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

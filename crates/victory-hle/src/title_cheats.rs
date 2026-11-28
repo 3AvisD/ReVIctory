@@ -22,9 +22,12 @@
 //!
 //! The player's ped is `[+0xab56e38]` (what every cheat acts on), the player's
 //! vehicle `[+0xab760c8]`; an entity's id is at +0x9c. Every function and
-//! the instructions that name these globals are compared at load: a cheat
-//! whose bytes differ (another build) is not offered and the tab says
-//! which function. A click is handed to the game only on a thread of the
+//! the instructions that name these globals are compared at load, as the
+//! loader left them (its TLS pass turns each `mov r64, gs:[0x58]` into a
+//! call to a thunk, `victory_loader::same_code`): a cheat whose bytes
+//! differ (another build) is not offered, the tab says which function and
+//! the log the first offset that differs. The title's thread-local block
+//! is read as the redirected code reads it, `TLS array[loader's index]`. A click is handed to the game only on a thread of the
 //! game's that has its task queues (the queue function would otherwise run
 //! it at once, at a random point), and only while the tab is on.
 
@@ -34,7 +37,7 @@ use std::time::Duration;
 
 use victory_gpu::overlay::feed::{self, Cheat, Outcome};
 
-use crate::title_settings::{peek, same_bytes};
+use crate::title_settings::peek;
 
 /// `[+0xab56e38]`: the player's ped.
 const PLAYER_PED: usize = 0xab5_6e38;
@@ -42,8 +45,6 @@ const PLAYER_PED: usize = 0xab5_6e38;
 const PLAYER_VEHICLE: usize = 0xab7_60c8;
 /// The id of an entity, in it.
 const ENTITY_ID: usize = 0x9c;
-/// The title's TLS index (`_tls_index`).
-const TLS_INDEX: usize = 0x6e0_8b2c;
 /// The task queue the game's cheats go to.
 const PHASE: i32 = 4;
 
@@ -162,10 +163,41 @@ fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect()
 }
 
+/// `n` bytes of our own process at `at`, if they can be read.
+fn read(at: usize, n: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out = vec![0u8; n];
+    let mut done = 0usize;
+    // SAFETY: the kernel copies at most `n` bytes into `out`, and fails
+    // where there is nothing to read.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), n, &mut done) };
+    (ok != 0 && done == n).then_some(out)
+}
+
+/// Whether the game's code at `at` is `expected` as the loader left it:
+/// its TLS-array loads (`mov r64, gs:[0x58]`) are calls to the loader's
+/// thunks in memory (`victory_loader::tls`). `Err`: the first offset that
+/// differs (or `None`: not readable).
+fn same_code(at: usize, expected: &[u8]) -> Result<(), Option<usize>> {
+    let live = read(at, expected.len()).ok_or(None)?;
+    if victory_loader::same_code(&live, expected) {
+        return Ok(());
+    }
+    Err(live.iter().zip(expected).position(|(a, b)| a != b))
+}
+
 /// Whether each cheat can be made in the image at `base` (`Err`: which of
 /// the game's functions differ).
 fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
-    let differ: Vec<&str> = CHECKS.iter().filter(|c| !same_bytes(base + c.at, &bytes(c.hex))).map(|c| c.what).collect();
+    let mut differ: Vec<&str> = Vec::new();
+    for c in &CHECKS {
+        if let Err(at) = same_code(base + c.at, &bytes(c.hex)) {
+            let first = at.map_or("not readable".to_owned(), |o| format!("first difference at +{o:#x}"));
+            tracing::info!(what = c.what, at = format_args!("{:#x}", c.at), first = %first, "title cheats: the game's code differs from the expected");
+            differ.push(c.what);
+        }
+    }
     Cheat::ALL
         .iter()
         .map(|&cheat| {
@@ -211,19 +243,24 @@ pub(crate) fn start(base: usize) {
 }
 
 /// Whether this thread has the game's task queues, so that queue 4 takes
-/// the closure for the game's update instead of running it now: the TLS
-/// as the queue function reads it (`+0x2e5b80`: initialised, slot 0's
-/// +0x1400 table, its entry for the phase).
-fn thread_has_queues(base: usize) -> bool {
+/// the closure for the game's update instead of running it now.
+fn thread_has_queues() -> bool {
     let tls: usize;
     // SAFETY: reads the TEB's TLS array pointer (gs:[0x58] on x64 Windows).
     unsafe { std::arch::asm!("mov {}, qword ptr gs:[0x58]", out(reg) tls, options(nostack, readonly, preserves_flags)) };
+    block_has_queues(tls, victory_loader::image_tls_index())
+}
+
+/// [`thread_has_queues`] for the TLS array `tls`, the title's block being
+/// `tls[index]`: the queue function (`+0x2e5b80`) reads the block through
+/// the loader's thunk (`&tls[index]`, `victory_loader::tls`; the image's
+/// `_tls_index` reads 0 then), asks that it is initialised (+8), and takes
+/// the queue table at +0x1400 and its entry for the phase.
+fn block_has_queues(tls: usize, index: u32) -> bool {
     let ready = || -> Option<bool> {
-        let index = peek(base + TLS_INDEX, 4)? as usize;
-        let block = peek(tls + index * 8, 8)? as usize;
+        let block = peek(tls + index as usize * 8, 8)? as usize;
         let initialised = peek(block + 8, 1)? != 0;
-        let slot0 = peek(tls, 8)? as usize;
-        let queues = peek(slot0 + 0x1400, 8)? as usize;
+        let queues = peek(block + 0x1400, 8)? as usize;
         let queue = peek(queues + PHASE as usize * 8, 8)?;
         Some(initialised && queues != 0 && queue != 0)
     };
@@ -242,7 +279,7 @@ fn thread_point() {
     if base == 0 {
         return;
     }
-    if !thread_has_queues(base) {
+    if !thread_has_queues() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if feed::cheat_request_age().is_some_and(|age| age > Duration::from_secs(5)) && !SAID.swap(true, Relaxed) {
             tracing::info!("title cheats: a cheat waits; the game's calls into ours so far came from threads without its task queues");
@@ -439,7 +476,9 @@ mod tests {
         // mov rdi, [rip+d] at the vehicle part's start.
         assert_eq!(target(0x301_1a91, 3, 7), PLAYER_VEHICLE);
         // mov eax, [rip+d] at +0xc of the queue function.
-        assert_eq!(target(RUN_IN_PHASE, 0xe, 0x12), TLS_INDEX);
+        // (The image's _tls_index, which reads 0 once the loader redirected
+        // the TLS loads.)
+        assert_eq!(target(RUN_IN_PHASE, 0xe, 0x12), 0x6e0_8b2c);
         // The weather step's last two stores.
         assert_eq!(target(NEXT_WEATHER, 0xe9, 0xed), WEATHER_FROM);
         assert_eq!(target(NEXT_WEATHER, 0xf8, 0xfc), WEATHER_TO);
@@ -496,11 +535,42 @@ mod tests {
                 assert!(a.is_ok(), "{cheat:?}");
             }
         }
-        // A thread that is not the game's (this one: no title TLS index in
-        // the fake image) never hands a cheat over.
-        assert!(!thread_has_queues(fake.base));
+        // After the loader's TLS pass (run here on the fake image, as on the
+        // title: index 12): the queue function's two TLS-array loads are
+        // calls to thunks now, and every cheat is still offered.
+        let n = bytes(CHECKS[0].hex).len();
+        // SAFETY: committed memory of ours, written above.
+        let code = unsafe { std::slice::from_raw_parts_mut((fake.base + RUN_IN_PHASE) as *mut u8, n) };
+        assert_eq!(victory_loader::redirect_code(code, fake.base + RUN_IN_PHASE, 12).unwrap(), 2);
+        assert_ne!(code, &bytes(CHECKS[0].hex)[..]);
+        fake.write(NEXT_WEATHER + 3, &bytes(&CHECKS[17].hex[6..8]));
+        assert!(verify(fake.base).iter().all(|(_, a)| a.is_ok()));
+        // A byte of the patched function changed elsewhere still counts.
+        fake.write(RUN_IN_PHASE + 0xc, &[0x90]);
+        assert!(verify(fake.base).iter().all(|(_, a)| a.as_ref().is_err_and(|w| w.contains("task queue"))));
         fake.write(RUN_IN_PHASE, &[0x90]);
         assert!(verify(fake.base).iter().all(|(_, a)| a.as_ref().is_err_and(|w| w.contains("task queue"))));
+    }
+
+    /// The title's thread-local block is `tls[index]` (the loader's index,
+    /// not the image's `_tls_index`): a thread has the game's queues when
+    /// that block is initialised and its table at +0x1400 has queue 4.
+    #[test]
+    fn a_thread_has_the_games_queues_by_the_redirected_block() {
+        let mut queues = [0usize; 8];
+        let mut block = vec![0u8; 0x1408];
+        let mut tls = [0usize; 16];
+        block[8] = 1;
+        block[0x1400..0x1408].copy_from_slice(&(queues.as_ptr() as usize).to_le_bytes());
+        tls[12] = block.as_ptr() as usize;
+        assert!(!block_has_queues(tls.as_ptr() as usize, 12));
+        queues[PHASE as usize] = 0x1234;
+        assert!(block_has_queues(std::hint::black_box(tls.as_ptr() as usize), 12));
+        // Not the block at the image's own (zeroed) _tls_index.
+        assert!(!block_has_queues(tls.as_ptr() as usize, 0));
+        block[8] = 0;
+        assert!(!block_has_queues(std::hint::black_box(tls.as_ptr() as usize), 12));
+        std::hint::black_box((&mut queues, &mut tls));
     }
 
     /// A cheat goes to the game's queue function as a closure whose
