@@ -73,6 +73,22 @@ pub(crate) enum Read {
     InPlace(usize, usize),
     /// The memory of a texture: address, bytes.
     Texture(usize, usize),
+    /// A texture's view in a descriptor slot of a table the draw reads.
+    Slot(Slot),
+}
+
+/// A texture slot a watched draw reads through a table.
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    /// The view heap (title object), the slot, the title's record.
+    pub(crate) heap: usize,
+    pub(crate) index: u32,
+    pub(crate) handle: u64,
+    /// Where the shader takes it: stage, root parameter, dword in the table.
+    pub(crate) entry: (u8, u8, u32),
+    /// At the draw: the title record's key, the host slot's, and their
+    /// views' resources (`HostHeap::watch_slot`).
+    pub(crate) at_draw: [u64; 4],
 }
 
 impl Read {
@@ -81,11 +97,13 @@ impl Read {
             Read::Copy(..) => 0,
             Read::InPlace(..) => 1,
             Read::Texture(..) => 2,
+            Read::Slot(_) => 3,
         }
     }
     fn place(&self) -> (usize, usize) {
         match self {
             Read::Copy(_, a, n) | Read::InPlace(a, n) | Read::Texture(a, n) => (*a, *n),
+            Read::Slot(s) => (s.heap ^ (s.index as usize) << 1, 1),
         }
     }
 }
@@ -107,13 +125,14 @@ pub(crate) fn bound(list: &HostList, reads: Vec<Read>, what: &str) {
     DRAWS[(frame & 1) as usize].fetch_add(1, Relaxed);
     static FIRST: AtomicBool = AtomicBool::new(false);
     if !FIRST.swap(true, Relaxed) {
-        let kinds = [0, 1, 2].map(|k| reads.iter().filter(|r| r.kind() == k).count());
+        let kinds = [0, 1, 2, 3].map(|k| reads.iter().filter(|r| r.kind() == k).count());
         tracing::info!(
             what,
             frame,
             copies = kinds[0],
             in_place = kinds[1],
             textures = kinds[2],
+            texture_slots = kinds[3],
             "watched draw (VICTORY_WATCH_DRAW): the first watched draw was recorded"
         );
     }
@@ -226,6 +245,10 @@ fn look(taken: Vec<(u64, Read)>) {
     let mut by = BY_PARITY.lock().unwrap_or_else(|e| e.into_inner());
     for (frame, read) in taken {
         let parity = (frame & 1) as usize;
+        if let Read::Slot(slot) = &read {
+            look_slot(frame, slot);
+            continue;
+        }
         let kind = read.kind();
         let counts = &COUNTS[parity][kind];
         let (from, n) = match &read {
@@ -241,6 +264,7 @@ fn look(taken: Vec<(u64, Read)>) {
             }
             Read::InPlace(a, n) => (*a, (*n).min(1 << 20)),
             Read::Texture(a, n) => (*a, (*n).min(64 << 10)),
+            Read::Slot(_) => continue,
         };
         let mut title = vec![0u8; n];
         crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, n, false);
@@ -285,6 +309,84 @@ fn look(taken: Vec<(u64, Read)>) {
     seen.retain(|_, v| v[0].0 + 120 > frame);
 }
 
+/// What a texture slot showed against the title's record: as the record
+/// says (0), an earlier view of the same resource (1), nothing or a stand-in
+/// (2), another resource (3).
+fn judge([title, shown, title_res, shown_res]: [u64; 4]) -> usize {
+    if title == shown {
+        0
+    } else if shown == 0 {
+        2
+    } else if title_res != 0 && title_res == shown_res {
+        1
+    } else {
+        3
+    }
+}
+
+/// Since the last summary, by frame parity: texture slots looked at; at
+/// the draw, those showing an earlier view of the same resource, nothing,
+/// another resource; the same at the submission.
+static SLOTS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
+static SLOTS_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last summary, per place a shader takes a texture slot from
+/// (stage, root parameter, dword): per parity the resources the title's
+/// records named, and [looked at, wrong at the draw, wrong at the
+/// submission] (wrong: nothing, or another resource).
+type Entries = std::collections::BTreeMap<(u8, u8, u32), [(BTreeSet<u64>, [u64; 3]); 2]>;
+static ENTRIES: Mutex<Entries> = Mutex::new(std::collections::BTreeMap::new());
+
+fn look_slot(frame: u64, slot: &Slot) {
+    let parity = (frame & 1) as usize;
+    let heap = crate::descriptor::heap(slot.heap as crate::object::This);
+    let Some(host) = heap.host() else { return };
+    let now = host.watch_slot(slot.index, slot.handle);
+    let (draw, sent) = (judge(slot.at_draw), judge(now));
+    let counts = &SLOTS[parity];
+    counts[0].fetch_add(1, Relaxed);
+    if draw > 0 {
+        counts[draw].fetch_add(1, Relaxed);
+    }
+    if sent > 0 {
+        counts[3 + sent].fetch_add(1, Relaxed);
+    }
+    {
+        let mut entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() < 512 || entries.contains_key(&slot.entry) {
+            let side = &mut entries.entry(slot.entry).or_default()[parity];
+            if side.0.len() < 8 {
+                side.0.insert(slot.at_draw[2]);
+            }
+            side.1[0] += 1;
+            side.1[1] += u64::from(draw >= 2);
+            side.1[2] += u64::from(sent >= 2);
+        }
+    }
+    if draw >= 2 || sent >= 2 {
+        let told = SLOTS_TOLD.fetch_add(1, Relaxed);
+        if told < 60 || told.is_power_of_two() {
+            tracing::warn!(
+                frame,
+                parity,
+                stage = slot.entry.0,
+                root = slot.entry.1,
+                dword = slot.entry.2,
+                slot = slot.index,
+                at_draw = draw,
+                at_submit = sent,
+                title_record = format_args!("{:#x}", slot.at_draw[0]),
+                shown_at_draw = format_args!("{:#x}", slot.at_draw[1]),
+                shown_at_submit = format_args!("{:#x}", now[1]),
+                title_resource = format_args!("{:#x}", slot.at_draw[2]),
+                shown_resource_at_draw = format_args!("{:#x}", slot.at_draw[3]),
+                shown_resource_at_submit = format_args!("{:#x}", now[3]),
+                "watched draw (VICTORY_WATCH_DRAW): a texture slot it reads does not show the resource the title's record names (2: nothing, 3: another)"
+            );
+        }
+    }
+}
+
 /// Every 60 frames, whatever was seen.
 fn summary() {
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -309,6 +411,33 @@ fn summary() {
         draws[0], draws[1]
     );
     tracing::info!("watched draws (VICTORY_WATCH_DRAW), places read in one parity of frames alone: {only}");
+    let slots = SLOTS.each_ref().map(|p| p.each_ref().map(|c| c.swap(0, Relaxed)));
+    tracing::info!(
+        "watched draws (VICTORY_WATCH_DRAW), texture slots [looked at; at the draw: an earlier view of the same resource, nothing, another resource; at the submission: the same three]: even frames {:?}, odd frames {:?}",
+        slots[0],
+        slots[1]
+    );
+    let entries = std::mem::take(&mut *ENTRIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let line: Vec<String> = entries
+        .iter()
+        .map(|((stage, root, dword), [e, o])| {
+            let res = |s: &BTreeSet<u64>| s.iter().map(|r| format!("{r:#x}")).collect::<Vec<_>>().join("/");
+            let turns = !e.0.is_empty() && !o.0.is_empty() && e.0.is_disjoint(&o.0);
+            format!(
+                "{stage}:{root}:{dword}{} even {} {:?} odd {} {:?}",
+                if turns { " IN TURNS" } else { "" },
+                res(&e.0),
+                e.1,
+                res(&o.0),
+                o.1
+            )
+        })
+        .take(48)
+        .collect();
+    tracing::info!(
+        "watched draws (VICTORY_WATCH_DRAW), texture slots by where the shader takes them (stage:root parameter:dword; IN TURNS: the title names other resources in even and odd frames), the resources named and [looked at, wrong at the draw, wrong at the submission]: {}",
+        line.join("; ")
+    );
 }
 
 #[cfg(test)]
@@ -391,6 +520,18 @@ mod tests {
         // back to the time before: in 102.
         assert_eq!((d(1, 3), d(0, 3), d(0, 4), d(1, 4)), (1, 1, 1, 0));
         drop(still);
+    }
+
+    #[test]
+    fn a_slot_is_judged_by_the_record_it_was_made_from_and_its_resource() {
+        assert_eq!(judge([5, 5, 0x10, 0x10]), 0);
+        // An earlier view of the same resource (a texture streamed in with
+        // more levels): shown as it was, not wrong.
+        assert_eq!(judge([6, 5, 0x10, 0x10]), 1);
+        assert_eq!(judge([6, 0, 0x10, 0]), 2);
+        assert_eq!(judge([6, 5, 0x10, 0x20]), 3);
+        // A record no view's (the title's slot empty) shown otherwise.
+        assert_eq!(judge([0, 5, 0, 0x20]), 3);
     }
 
     #[test]

@@ -2425,6 +2425,25 @@ impl HostHeap {
         self.count
     }
 
+    /// Diagnostics (`crate::watchdraw`): slot `index` against the title's
+    /// record at `handle`: the record's key, the key the host slot was made
+    /// from (0: null or a stand-in), and what each view's resource is (its
+    /// object, or a placed view's memory; 0: none).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn watch_slot(&self, index: u32, handle: u64) -> [u64; 4] {
+        let title = record_key(handle);
+        let shown = self.made.get(index).unwrap_or(0);
+        let resource = |key: u64| -> u64 {
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r as u64,
+                Some(View::Placed(_, _, desc)) => u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                Some(View::Constant(a, _)) => a,
+                _ => 0,
+            }
+        };
+        [title, shown, if title == 0 { 0 } else { resource(title) }, if shown == 0 { 0 } else { resource(shown) }]
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {

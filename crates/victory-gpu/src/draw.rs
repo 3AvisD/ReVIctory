@@ -1785,7 +1785,7 @@ impl State {
         };
         let mut reads = Vec::new();
         let roots = self.roots_ref(compute);
-        for stage in &p.stages {
+        for (number, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             for group in &t.tables.groups {
                 let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
@@ -1796,6 +1796,21 @@ impl State {
                     let Some(view) = crate::descriptor::view(handle) else {
                         continue;
                     };
+                    // A texture's slot: what the host slot shows against the
+                    // title's record, now and at the submission.
+                    if crate::descriptor::host::is_texture_view(&view)
+                        && let Some(heap) = self.heap_of(handle)
+                        && let (Some(host), Some(index)) = (heap.host(), heap.index(handle))
+                        && index < host.count()
+                    {
+                        reads.push(Read::Slot(crate::watchdraw::Slot {
+                            heap: std::ptr::from_ref(heap) as usize,
+                            index,
+                            handle,
+                            entry: (number as u8, group.slot, u.table_offset_dwords),
+                            at_draw: host.watch_slot(index, handle),
+                        }));
+                    }
                     match &view {
                         View::Constant(address, size) => reads.extend(copy(*address, u64::from(*size))),
                         View::Sampler(_) | View::ConsoleSampler(_) => {}
