@@ -577,17 +577,90 @@ fn neutral_kinds() -> bool {
 }
 
 /// Whether a texture slot that would show nothing while its texture waits
-/// shows the gray stand-in instead (`VICTORY_WAIT_STANDIN=1`; off: a null
-/// view, read as zeros, as before): a slot written with a placed texture's
-/// view is null until the texture pass makes it, for as long as the
-/// texture's memory is not mapped, and a made slot whose memory stays away
-/// is made null again (`HostHeap::texture_slot_gone`). Black with alpha 0
-/// against gray with alpha 0.5: which one the title's draws mind less is
-/// what the switch is for (the line "what their waiting slots show now"
-/// says how many slots it concerns).
+/// shows the gray stand-in instead (`VICTORY_WAIT_STANDIN`, on; `0`: a null
+/// view, read as zeros, as before; A/B-able). A slot is left or made null
+/// - when it is written with a view whose texture waits: until the texture
+///   pass makes it, for as long as the texture's memory is not mapped
+///   ([`HostHeap::mirror`]);
+/// - when its texture's memory stays away ([`HostHeap::texture_slot_gone`]);
+/// - when a newer view placed in its memory makes it stale
+///   ([`HostHeap::unmake_stale`]);
+/// - when its texture cannot be made, as a title slot or as one of a table
+///   made for a draw ([`HostHeap::make_at`]).
+///
+/// In play-20261128-164643-fast-softpages 400 to 1,255 slots of textures
+/// not looked at yet showed nothing at a time, and 3,378 made slots were
+/// made null as their memory was found away: sampled, black with alpha 0.
+/// Which views keep the null one, and why: [`waits_gray`].
 pub(crate) fn wait_standin() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_STANDIN").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_WAIT_STANDIN")
+}
+
+/// Whether a slot of `view` that would show nothing shows the gray stand-in
+/// ([`wait_standin`]): a view of a texture the title fills. Not
+/// - the title's own null view (resource 0): zeros are what it asked for;
+/// - a view made before its texture has memory (address 0): the title writes
+///   the slot again when the texture has some, and draws nothing with it
+///   until then;
+/// - a texture the host renders to or writes, not made yet: what nothing was
+///   rendered into reads as zeros, and passes that read their own last
+///   picture (exposure, history, depth) start from that;
+/// - a view whose format is not a picture's ([`gray_fits`]) or that no gray
+///   texture has the shape of: [`neutral_for`] says so itself.
+fn waits_gray(view: &View) -> bool {
+    wait_standin() && is_texture_view(view) && match view {
+        View::Placed(_, _, desc) => placed_address(desc) != 0,
+        View::Shader(0, _) => false,
+        View::Shader(resource, _) => crate::resource::title_fills(*resource as crate::object::This),
+        _ => false,
+    }
+}
+
+/// Whether only views of pictures get the gray stand-in, and data a shader
+/// reads as numbers a null view (`VICTORY_STANDIN_PICTURES`, on; `0`: all
+/// but integer formats, as before; A/B-able): [`gray_fits`].
+fn standin_pictures() -> bool {
+    crate::toggled!("VICTORY_STANDIN_PICTURES")
+}
+
+/// Whether gray (0.5 in every channel) is a fair stand-in for a texture of
+/// DXGI `format` (the host's numbering): colour formats, and the
+/// block-compressed ones. Not
+/// - 16- and 32-bit float and 16-bit normalized formats of one or two
+///   channels, and 32-bit ones of more: heights, distances, depths,
+///   look-up tables. The occlusion image the title's depth pyramid begins
+///   with (`CS_InitDepthPyramidWithCpuOcclusion3x3`, 128x72 R32_FLOAT) is
+///   one: read as 0.5 it would hide what stands behind that depth, read as
+///   zeros (the far plane) it hides nothing;
+/// - depth formats as they are read;
+/// - signed formats: 0 is their middle (a flat normal), which is what the
+///   null view gives.
+fn gray_fits(format: u32) -> bool {
+    !matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_SNORM
+    )
 }
 
 /// Diagnostics: why a slot stopped showing the texture it showed
@@ -783,8 +856,9 @@ static NEUTRAL_SHOWN: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize
 
 /// Since the start, slots given a null view instead of the stand-in: of an
 /// integer format, multisampled, a view with no description whose texture
-/// was not told, and any other (a dimension not known here).
-static NULL_KINDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// was not told, any other (a dimension not known here), and of a format
+/// gray does not stand for ([`gray_fits`]).
+static NULL_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// The "other" null views ([`NULL_KINDS`] 3) by what they are: the view's
 /// kind (constant buffer, shader view of a resource, of a buffer resource,
@@ -857,6 +931,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     };
     let kinds = neutral_kinds();
     let integer = kinds && integer_format(crate::resource::pc_format(format));
+    let data = !integer && standin_pictures() && !gray_fits(crate::resource::pc_format(format));
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: dimension,
@@ -864,7 +939,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         Anonymous: anonymous,
     };
     let (stand, desc) = match dimension {
-        _ if integer => (None, None),
+        _ if integer || data => (None, None),
         TEXTURE2D => (
             Some(Stand::Flat),
             Some(srv(
@@ -927,6 +1002,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         const MULTISAMPLED: [u32; 2] = [6, 7];
         let why = match (view, dimension) {
             _ if integer => 0,
+            _ if data => 4,
             (_, d) if MULTISAMPLED.contains(&d) => 1,
             (View::Shader(_, None), _) => 2,
             _ => 3,
@@ -1002,7 +1078,8 @@ pub(crate) fn neutral_line() -> String {
          was filled from), refused {} (other bytes), {} (nothing readable), {} (zeros), {} (what the copy holds not \
          known), {} given the stand-in as their old copy changed; of the slots given the stand-in for want of room, \
          {} had a texture of the same description elsewhere, {} of another size, {} another; null views given: \
-         {} integer, {} multisampled, {} no description (VICTORY_DEFAULT_STANDIN={}), {} other ({}); slots that \
+         {} integer, {} multisampled, {} no description (VICTORY_DEFAULT_STANDIN={}), {} of data formats \
+         (VICTORY_STANDIN_PICTURES={}), {} other ({}); slots that \
          went on showing another texture until the new one was shown (VICTORY_KEEP_OTHER={}): {} kept, refused {} \
          (another dimension or format) and {} (the copy's fills not told), {} given the stand-in after {} ms; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}",
         u8::from(neutral_kinds()),
@@ -1029,6 +1106,8 @@ pub(crate) fn neutral_line() -> String {
         NULL_KINDS[1].load(Relaxed),
         NULL_KINDS[2].load(Relaxed),
         u8::from(default_kinds()),
+        NULL_KINDS[4].load(Relaxed),
+        u8::from(standin_pictures()),
         NULL_KINDS[3].load(Relaxed),
         null_others_text(),
         u8::from(keep_other()),
@@ -3380,20 +3459,9 @@ impl HostHeap {
         }
         #[cfg(feature = "diagnostics")]
         self.unshown(index, key, Unshown::Away);
-        // (`VICTORY_WAIT_STANDIN=1`: the gray stand-in rather than nothing;
-        // it holds no host copy either.)
-        match view_at(key as u32, (key >> 32) as u32).filter(|view| wait_standin() && is_texture_view(view)) {
-            Some(view) => {
-                self.quick_is(index, 0);
-                self.made.set(index, 0);
-                let stand = neutral_for(&view, self.at(index));
-                self.put(index);
-                self.clear_twin(index);
-                self.neutral_given(index, stand.is_some(), true);
-                self.keep(index, stand);
-            }
-            None => self.unmake(index),
-        }
+        // (The gray stand-in rather than nothing; it holds no host copy
+        // either.)
+        self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -4000,8 +4068,9 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Makes host slot `index` as it is before its view is made: a null
+    /// view of the kind it held, or the gray stand-in ([`waits_gray`]). Under
+    /// its lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -4011,13 +4080,21 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let stand = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if waits_gray(&view) => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.neutral_given(index, stand.is_some(), true);
+        self.keep(index, stand);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4280,13 +4357,18 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        let stand = match &kept {
+            Some(_) => None,
+            None if waits_gray(view) => neutral_for(view, self.at(index)),
+            None => {
+                null_for(view, self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.size_is(index, shown_size(view, matches!(kept, Some(Some(_)))));
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().or(stand));
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -5021,16 +5103,17 @@ impl HostHeap {
                     KeepIt::Owned(kept) => self.keep(index, kept),
                     KeepIt::Lent(kept) => self.keep_ref(index, kept),
                 });
-            // (`VICTORY_WAIT_STANDIN=1`: a texture slot left to wait shows
-            // the gray stand-in rather than nothing; [`shown_standin`]: so
-            // does one that showed a texture until now, and goes from it to
-            // the stand-in and to its new one, not through black.)
+            // ([`waits_gray`]: a texture slot left to wait, or whose texture
+            // cannot be made, shows the gray stand-in rather than nothing;
+            // [`shown_standin`]: so does one that showed a texture until now,
+            // and goes from it to the stand-in and to its new one, not through
+            // black.)
             let standin = !made
-                && later
                 && !self.sampler
                 && is_texture_view(&view)
-                && (wait_standin()
-                    || shown_standin()
+                && (waits_gray(&view)
+                    || later
+                        && shown_standin()
                         && shown != 0
                         && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| is_texture_view(&old)));
             let mut stand = None;
@@ -7238,8 +7321,75 @@ mod tests {
             assert!(stand(30, 4).is_none());
             assert!(stand(42, 5).is_none());
             assert!(stand(98, 6).is_none());
+            // The occlusion image's R32_FLOAT, and as the depth formats are
+            // read: no gray.
+            assert!(stand(41, 4).is_none());
+            assert!(stand(46, 4).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// Gray stands for pictures; not for depths, distances, heights or
+    /// tables of numbers, nor for signed formats, whose middle is zero.
+    #[test]
+    fn gray_stands_for_pictures_not_for_data() {
+        // BC1 to BC7 (no signed ones), 8-bit colours, 10:10:10:2, R11G11B10,
+        // R9G9B9E5, BC6H, 16-bit float colours.
+        for format in [71, 72, 74, 75, 77, 78, 80, 83, 95, 96, 98, 99, 28, 29, 87, 91, 49, 61, 24, 26, 67, 10, 11] {
+            assert!(gray_fits(format), "{format}");
+        }
+        // R32_FLOAT and its wider kin, R16_FLOAT, R16G16_FLOAT, R16_UNORM,
+        // R16G16_UNORM, depths as read, depths, signed ones.
+        for format in [41, 16, 6, 2, 54, 34, 56, 35, 21, 46, 40, 20, 45, 55, 13, 37, 58, 31, 51, 63, 81, 84] {
+            assert!(!gray_fits(format), "{format}");
+        }
+    }
+
+    /// Which slots that would show nothing show gray: those of textures the
+    /// title fills, not its own null views, nor views made before their
+    /// texture has memory, nor buffers.
+    #[test]
+    fn only_textures_the_title_fills_wait_gray() {
+        if !wait_standin() {
+            return;
+        }
+        let placed = |address: u64, dimension: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[10], desc[11]) = (98, 4, address as u32, (address >> 32) as u32);
+            let resource = [dimension, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+            View::Placed(false, resource, desc)
+        };
+        assert!(waits_gray(&placed(0x12_3456_0000, 3)));
+        assert!(!waits_gray(&placed(0, 3)), "no memory yet");
+        assert!(!waits_gray(&placed(0x12_3456_0000, 1)), "a buffer");
+        assert!(!waits_gray(&View::Shader(0, None)), "the title's null view");
+        assert!(!waits_gray(&View::Constant(0x1000, 256)), "a constant buffer");
+    }
+
+    /// A slot whose texture's memory went, or whose view a newer one of the
+    /// same memory made stale, shows the gray stand-in and not nothing; one
+    /// of a data format nothing.
+    #[test]
+    fn a_slot_unmade_shows_gray_not_black() {
+        if host().is_none() || !wait_standin() || !standin_pictures() {
+            return;
+        }
+        let heap = HostHeap::new(false, 16).unwrap();
+        let stood = |format: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[5], desc[10]) = (format, 4, 5768, 1, 0x7000_0000);
+            let resource = [3, 0, 0, 0, 256, 0, 256, 0x9_0001, format, 1, 0, 0x105, 0, 0];
+            let mut slot = [0u32; 8];
+            crate::descriptor::record(slot.as_mut_ptr() as u64, View::Placed(false, resource, desc));
+            let key = record_key(slot.as_ptr() as u64);
+            assert_ne!(key, 0);
+            heap.made.set(3, key);
+            heap.unmake_stale(9, vec![(3, key)]);
+            assert_eq!(heap.made.get(3), Some(0));
+            heap.kept_in(3).is_some()
+        };
+        assert!(stood(98), "BC7: gray");
+        assert!(!stood(41), "R32_FLOAT: zeros");
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

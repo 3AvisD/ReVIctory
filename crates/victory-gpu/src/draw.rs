@@ -3529,7 +3529,21 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            //
+            // (Nor a slot that holds no texture any more: the title writes
+            // its draws' tables by copying records, which are looked at only
+            // some frames later, so a slot here may hold a buffer's view by
+            // now. With room it leaves the queue below; without, each such
+            // slot was held back and counted as a texture the card had no
+            // room for, a pass ending at the 1,025th: 65,424 of the 66,878
+            // in play-20261128-164643-fast-softpages. `VICTORY_FULL_KNOWN_COPY`
+            // undoes this too.)
+            let holds_texture = !full_known_copy()
+                || heap
+                    .handle(index)
+                    .and_then(crate::descriptor::view)
+                    .is_none_or(|view| crate::descriptor::host::is_texture_view(&view));
+            if !room && holds_texture {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 // Nor one whose new view is of a texture with a host copy
