@@ -126,7 +126,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(all(windows, feature = "diagnostics"))]
-                watched: crate::watchdraw::watched(bytes),
+                watched: crate::watchdraw::watched(bytes, stage, &full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })

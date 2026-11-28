@@ -1,26 +1,33 @@
-//! Diagnostics: what the draws of chosen programs read from copies of title
-//! memory, against title memory, when their submission goes to the card
+//! Diagnostics: what the draws of chosen programs read, against title
+//! memory, when their submission goes to the card
 //! (`VICTORY_WATCH_DRAW=<text>[,<text>..]`: programs whose container holds
 //! one of the texts, e.g. `VS_corona`).
 //!
 //! The car lights of play-20261127-182610 were bright in one frame and dim
 //! in the next, over and over, with and without `-Fast` and with `-Safe`:
 //! something the title keeps twice and uses in turns, of which one copy here
-//! is not what the title wrote. A watched draw notes every range of a copy
-//! it has brought up to date ([`note`], from `Shadow::refresh`); once the
-//! submission's refreshes are done ([`submitted`]), each range's copy (its
-//! CPU side: what the card reads, or what was sent to the card's side) is
-//! compared with title memory, where the title has not changed it since (it
-//! waits for the frame's fence before it writes there again). Logged: the
-//! first ranges found unlike (address, bytes, first word unlike, title and
-//! copy), and every 60 frames the counts by frame parity, with the ranges
-//! whose title bytes changed from the frame before (what the title writes
-//! every frame) and those that changed from two frames before but not one
-//! (kept twice).
+//! may not be what the title wrote. When a watched draw is recorded, what it
+//! binds is noted with its list ([`bound`], from `draw.rs`): the buffer
+//! ranges of the views its tables hold, its root views, vertex and index
+//! buffers, constant buffers (those read in place too) and the memory of the
+//! textures it samples. Once the submission's refreshes are done
+//! ([`submitted`]), each buffer range's copy (its CPU side: what the card
+//! reads, or what was sent to the card's side) is compared with title
+//! memory, where the title has not changed it since (it waits for the
+//! frame's fence before it writes there again). Ranges read in place, and
+//! textures, are only hashed: their title bytes are what the card reads (in
+//! place) or what the upload had (textures, not compared here).
+//!
+//! Logged: when a watched shader is first made and a watched draw first
+//! recorded; the first ranges found unlike (address, bytes, first word
+//! unlike, title and copy); and every 60 frames, whatever was seen, the
+//! counts by frame parity: draws, ranges by kind, those unlike title memory,
+//! those whose title bytes changed since last seen and of those the ones
+//! back to what they were the time before (A, B, A: kept twice), and the
+//! ranges read in one parity of frames alone.
 
-use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::host::HostList;
@@ -31,72 +38,129 @@ fn texts() -> &'static [Vec<u8>] {
     static TEXTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     TEXTS.get_or_init(|| {
         std::env::var("VICTORY_WATCH_DRAW")
-            .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(|t| t.as_bytes().to_vec()).collect())
+            .map(|v| parse(&v))
             .unwrap_or_default()
     })
 }
 
-/// Whether a shader of this container is watched.
-pub(crate) fn watched(container: &[u8]) -> bool {
-    texts().iter().any(|t| container.windows(t.len()).any(|w| w == t.as_slice()))
+fn parse(spec: &str) -> Vec<Vec<u8>> {
+    spec.split(',').map(str::trim).filter(|t| !t.is_empty()).map(|t| t.as_bytes().to_vec()).collect()
 }
 
-thread_local! {
-    static WATCHING: Cell<bool> = const { Cell::new(false) };
+fn holds(container: &[u8], texts: &[Vec<u8>]) -> bool {
+    texts.iter().any(|t| container.windows(t.len()).any(|w| w == t.as_slice()))
 }
 
-/// Marks this thread's refreshes as a watched draw's while it lives.
-pub(crate) struct Scope(bool);
-
-pub(crate) fn scope(on: bool) -> Scope {
-    let was = WATCHING.with(|w| w.replace(on));
-    Scope(was)
+/// Whether a shader of this container is watched (logged the first time
+/// one is, with its stage and hash).
+pub(crate) fn watched(container: &[u8], stage: &str, hash: &str) -> bool {
+    let on = holds(container, texts());
+    if on {
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if TOLD.fetch_add(1, Relaxed) < 8 {
+            tracing::info!(stage, hash, "watched draw (VICTORY_WATCH_DRAW): a shader of a watched program was made");
+        }
+    }
+    on
 }
 
-impl Drop for Scope {
-    fn drop(&mut self) {
-        WATCHING.with(|w| w.set(self.0));
+/// What a watched draw reads.
+#[derive(Clone)]
+pub(crate) enum Read {
+    /// A range of a copy of title memory: the copy, address, bytes.
+    Copy(Arc<Shadow>, usize, usize),
+    /// A range the card reads in place: address, bytes.
+    InPlace(usize, usize),
+    /// The memory of a texture: address, bytes.
+    Texture(usize, usize),
+}
+
+impl Read {
+    fn kind(&self) -> usize {
+        match self {
+            Read::Copy(..) => 0,
+            Read::InPlace(..) => 1,
+            Read::Texture(..) => 2,
+        }
+    }
+    fn place(&self) -> (usize, usize) {
+        match self {
+            Read::Copy(_, a, n) | Read::InPlace(a, n) | Read::Texture(a, n) => (*a, *n),
+        }
     }
 }
 
-/// Ranges noted, by the list (its address) whose draw noted them.
-type Noted = HashMap<usize, (u64, Vec<(Arc<Shadow>, usize, usize)>)>;
-static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
+/// Reads noted, by the list (its address) whose draws noted them: the frame
+/// the list was recorded in, the reads.
+static NOTED: Mutex<Option<HashMap<usize, (u64, Vec<Read>)>>> = Mutex::new(None);
 
-/// A watched draw of `list` brings `[address, address + len)` of `shadow` up
-/// to date when the list is submitted.
-pub(crate) fn note(list: &HostList, shadow: &Arc<Shadow>, address: u64, len: u64) {
-    if !WATCHING.with(Cell::get) || len == 0 {
-        return;
-    }
-    let key = std::ptr::from_ref(list) as usize;
+/// Since the summary: watched draws recorded, per parity.
+static DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A watched draw of `list` binds `reads`.
+pub(crate) fn bound(list: &HostList, reads: Vec<Read>, what: &str) {
     let frame = crate::frame::current();
+    DRAWS[(frame & 1) as usize].fetch_add(1, Relaxed);
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    if !FIRST.swap(true, Relaxed) {
+        let kinds = [0, 1, 2].map(|k| reads.iter().filter(|r| r.kind() == k).count());
+        tracing::info!(
+            what,
+            frame,
+            copies = kinds[0],
+            in_place = kinds[1],
+            textures = kinds[2],
+            "watched draw (VICTORY_WATCH_DRAW): the first watched draw was recorded"
+        );
+    }
+    note(std::ptr::from_ref(list) as usize, frame, reads);
+    // (Here too: a summary saying draws were recorded and nothing looked at
+    // is one whose submissions went another way.)
+    summary();
+}
+
+/// [`bound`] of the list `key` in `frame`.
+fn note(key: usize, frame: u64, reads: Vec<Read>) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(HashMap::new);
+    // Lists reset unsent: what they noted is of no use.
+    if noted.len() > 256 {
+        noted.retain(|_, (f, _)| *f + 8 >= frame);
+    }
     let entry = noted.entry(key).or_insert_with(|| (frame, Vec::new()));
     if entry.0 + 8 < frame {
-        // A list reset unsent: what it noted is of no use.
         *entry = (frame, Vec::new());
     }
-    let (address, len) = (address as usize, len as usize);
-    if entry.1.len() < 4096 && !entry.1.iter().any(|(s, a, n)| Arc::ptr_eq(s, shadow) && *a == address && *n == len) {
-        entry.1.push((shadow.clone(), address, len));
+    for read in reads {
+        if entry.1.len() >= 4096 {
+            break;
+        }
+        let place = read.place();
+        let same = |r: &Read| {
+            r.place() == place
+                && match (r, &read) {
+                    (Read::Copy(a, ..), Read::Copy(b, ..)) => Arc::ptr_eq(a, b),
+                    (a, b) => a.kind() == b.kind(),
+                }
+        };
+        if place.1 > 0 && !entry.1.iter().any(same) {
+            entry.1.push(read);
+        }
     }
 }
 
-/// Since the last summary, by frame parity: ranges looked at, of them unlike
-/// title memory, bytes unlike; ranges whose title bytes changed from the
-/// frame before they were last seen in, and of those the ones that are back
-/// to what they were the time before that (A, B, A: kept twice).
-static COUNTS: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+/// Since the last summary, by frame parity and kind of read (copies, in
+/// place, textures): reads looked at, of them unlike title memory, bytes
+/// unlike; reads whose title bytes changed since last seen, and of those
+/// the ones back to what they were the time before (A, B, A: kept twice).
+static COUNTS: [[[AtomicU64; 5]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; 5] }; 3] }; 2];
 static TOLD: AtomicU64 = AtomicU64::new(0);
 
-/// Since the last summary, the ranges looked at in even and in odd frames.
-static BY_PARITY: Mutex<[std::collections::BTreeSet<(usize, usize)>; 2]> =
-    Mutex::new([std::collections::BTreeSet::new(), std::collections::BTreeSet::new()]);
+/// Since the last summary, the places read in even and in odd frames.
+static BY_PARITY: Mutex<[BTreeSet<(usize, usize)>; 2]> = Mutex::new([BTreeSet::new(), BTreeSet::new()]);
 
-/// The title bytes' hash of each range in the last frames it was seen:
-/// (frame, hash) twice.
+/// The title bytes' hash of each place in the last two frames it was seen:
+/// (frame, hash), newest first.
 static SEEN: Mutex<Option<HashMap<(usize, usize), [(u64, u64); 2]>>> = Mutex::new(None);
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -107,66 +171,90 @@ fn hash(bytes: &[u8]) -> u64 {
     h
 }
 
-/// The refreshes of a submission of `lists` are done: their watched ranges
+/// `hash` seen at `frame` for a place last seen as `entry`: (changed since
+/// last seen, back to the time before), and the entry from here on. Seen
+/// again in the same frame, nothing is counted.
+fn track(entry: [(u64, u64); 2], frame: u64, hash: u64) -> (bool, bool, [(u64, u64); 2]) {
+    let [last, older] = entry;
+    if last.0 == frame {
+        return (false, false, [(frame, hash), older]);
+    }
+    let changed = last.0 != 0 && last.1 != hash;
+    let back = changed && older.0 != 0 && older.1 == hash;
+    (changed, back, [(frame, hash), last])
+}
+
+/// The first byte at which `copy` is not `title`, and how many bytes are not.
+fn unlike(title: &[u8], copy: &[u8]) -> Option<(usize, usize)> {
+    let at = title.iter().zip(copy).position(|(a, b)| a != b)?;
+    Some((at, title.iter().zip(copy).filter(|(a, b)| a != b).count()))
+}
+
+/// The refreshes of a submission of `lists` are done: their watched reads
 /// are compared with title memory.
 pub(crate) fn submitted(lists: &[&HostList]) {
     if texts().is_empty() {
         return;
     }
-    // (Each with the frame its list was recorded in.)
-    let taken: Vec<(u64, Arc<Shadow>, usize, usize)> = {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(noted) = noted.as_mut() else { return };
-        lists
-            .iter()
-            .filter_map(|l| noted.remove(&(std::ptr::from_ref(*l) as usize)))
-            .flat_map(|(f, v)| v.into_iter().map(move |(s, a, n)| (f, s, a, n)))
-            .collect()
-    };
-    if taken.is_empty() {
-        return;
+    let keys: Vec<usize> = lists.iter().map(|l| std::ptr::from_ref(*l) as usize).collect();
+    let taken = take(&keys);
+    if !taken.is_empty() {
+        look(taken);
     }
+    summary();
+}
+
+/// What the lists `keys` noted, each with the frame it was recorded in.
+fn take(keys: &[usize]) -> Vec<(u64, Read)> {
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.as_mut().map_or_else(Vec::new, |noted| {
+        keys.iter()
+            .filter_map(|k| noted.remove(k))
+            .flat_map(|(f, v)| v.into_iter().map(move |r| (f, r)))
+            .collect()
+    })
+}
+
+fn look(taken: Vec<(u64, Read)>) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(HashMap::new);
-    for (frame, shadow, address, len) in taken {
+    let mut by = BY_PARITY.lock().unwrap_or_else(|e| e.into_inner());
+    for (frame, read) in taken {
         let parity = (frame & 1) as usize;
-        let counts = &COUNTS[parity];
-        let Some((data, start, size)) = shadow.watch_view() else { continue };
-        let (from, to) = (address.max(start as usize), (address + len).min((start + size) as usize));
-        if from >= to || shadow.writes_pending_in(from, to) {
-            continue;
-        }
-        let n = (to - from).min(1 << 20);
+        let kind = read.kind();
+        let counts = &COUNTS[parity][kind];
+        let (from, n) = match &read {
+            Read::Copy(shadow, address, len) => {
+                let Some((_, start, size)) = shadow.watch_view() else {
+                    continue;
+                };
+                let (from, to) = ((*address).max(start as usize), (address + len).min((start + size) as usize));
+                if from >= to || shadow.writes_pending_in(from, to) {
+                    continue;
+                }
+                (from, (to - from).min(1 << 20))
+            }
+            Read::InPlace(a, n) => (*a, (*n).min(1 << 20)),
+            Read::Texture(a, n) => (*a, (*n).min(64 << 10)),
+        };
         let mut title = vec![0u8; n];
         crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, n, false);
-        // SAFETY: inside the copy's CPU side.
-        let copy = unsafe { std::slice::from_raw_parts(data.add(from - start as usize), n) };
         counts[0].fetch_add(1, Relaxed);
-        // (The newest frame's hash, and the one of the frame before that.)
-        let h = hash(&title);
-        {
-            let mut by = BY_PARITY.lock().unwrap_or_else(|e| e.into_inner());
-            if by[parity].len() < 4096 {
-                by[parity].insert((from, n));
-            }
+        if by[parity].len() < 4096 {
+            by[parity].insert((from, n));
         }
         let entry = seen.entry((from, n)).or_insert([(0, 0), (0, 0)]);
-        if entry[0].0 == frame {
-            entry[0].1 = h;
-        } else {
-            let [last, older] = *entry;
-            if last.0 != 0 && last.1 != h {
-                counts[3].fetch_add(1, Relaxed);
-                if older.0 != 0 && older.1 == h {
-                    counts[4].fetch_add(1, Relaxed);
-                }
-            }
-            *entry = [(frame, h), last];
-        }
-        if let Some(at) = title.iter().zip(copy).position(|(a, b)| a != b) {
-            let unlike = title.iter().zip(copy).filter(|(a, b)| a != b).count();
+        let (changed, back, now) = track(*entry, frame, hash(&title));
+        *entry = now;
+        counts[3].fetch_add(u64::from(changed), Relaxed);
+        counts[4].fetch_add(u64::from(back), Relaxed);
+        let Read::Copy(shadow, ..) = &read else { continue };
+        let Some((data, start, _)) = shadow.watch_view() else { continue };
+        // SAFETY: inside the copy's CPU side (cut to it above).
+        let copy = unsafe { std::slice::from_raw_parts(data.add(from - start as usize), n) };
+        if let Some((at, bytes)) = unlike(&title, copy) {
             counts[1].fetch_add(1, Relaxed);
-            counts[2].fetch_add(unlike as u64, Relaxed);
+            counts[2].fetch_add(bytes as u64, Relaxed);
             let told = TOLD.fetch_add(1, Relaxed);
             if told < 60 || told.is_power_of_two() {
                 let word = |b: &[u8]| {
@@ -179,7 +267,7 @@ pub(crate) fn submitted(lists: &[&HostList]) {
                     copy = shadow.id(),
                     address = format_args!("{from:#x}"),
                     bytes = n,
-                    unlike,
+                    unlike = bytes,
                     first = format_args!("+{at:#x}"),
                     title = format_args!("{:#010x}", word(&title)),
                     held = format_args!("{:#010x}", word(copy)),
@@ -188,24 +276,105 @@ pub(crate) fn submitted(lists: &[&HostList]) {
             }
         }
     }
+    let frame = crate::frame::current();
+    seen.retain(|_, v| v[0].0 + 120 > frame);
+}
+
+/// Every 60 frames, whatever was seen.
+fn summary() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = LAST.load(Relaxed);
-    if frame >= last + 60 && LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_ok() {
-        let line = |p: usize| COUNTS[p].each_ref().map(|c| c.swap(0, Relaxed));
-        let (even, odd) = (line(0), line(1));
-        seen.retain(|_, v| v[0].0 + 120 > frame);
-        let only = {
-            let mut by = BY_PARITY.lock().unwrap_or_else(|e| e.into_inner());
-            let [e, o] = std::mem::take(&mut *by);
-            let list = |a: &std::collections::BTreeSet<(usize, usize)>, b: &std::collections::BTreeSet<(usize, usize)>| {
-                a.difference(b).take(12).map(|(at, n)| format!("{at:#x}+{n:#x}")).collect::<Vec<_>>().join(" ")
-            };
-            format!("even frames only ({}): {}; odd frames only ({}): {}", e.difference(&o).count(), list(&e, &o), o.difference(&e).count(), list(&o, &e))
+    if frame < last + 60 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let side = |p: usize| COUNTS[p].each_ref().map(|k| k.each_ref().map(|c| c.swap(0, Relaxed)));
+    let (even, odd) = (side(0), side(1));
+    let draws = DRAWS.each_ref().map(|d| d.swap(0, Relaxed));
+    let only = {
+        let mut by = BY_PARITY.lock().unwrap_or_else(|e| e.into_inner());
+        let [e, o] = std::mem::take(&mut *by);
+        let list = |a: &BTreeSet<(usize, usize)>, b: &BTreeSet<(usize, usize)>| {
+            a.difference(b).take(12).map(|(at, n)| format!("{at:#x}+{n:#x}")).collect::<Vec<_>>().join(" ")
         };
-        tracing::info!("watched draws (VICTORY_WATCH_DRAW), ranges read in one parity of frames alone: {only}");
-        tracing::info!(
-            "watched draws (VICTORY_WATCH_DRAW), frames {last}-{frame}, [ranges looked at, unlike title memory, bytes unlike, title bytes changed since last seen, of those back to the time before (A, B, A)]: even frames {even:?}, odd frames {odd:?}"
-        );
+        format!("even frames only ({}): {}; odd frames only ({}): {}", e.difference(&o).count(), list(&e, &o), o.difference(&e).count(), list(&o, &e))
+    };
+    tracing::info!(
+        "watched draws (VICTORY_WATCH_DRAW), frames {last}-{frame}: draws recorded even {} odd {}; per kind [copies, in place, textures] of [looked at, unlike title memory, bytes unlike, title bytes changed since last seen, of those back to the time before (A, B, A)]: even frames {even:?}, odd frames {odd:?}",
+        draws[0], draws[1]
+    );
+    tracing::info!("watched draws (VICTORY_WATCH_DRAW), places read in one parity of frames alone: {only}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_are_found_by_text_in_their_container() {
+        let texts = parse(" VS_corona, PS_corona ,");
+        assert_eq!(texts.len(), 2);
+        assert!(holds(b"....VS_corona\0...", &texts));
+        assert!(holds(b"PS_corona", &texts));
+        assert!(!holds(b"VS_coron", &texts));
+        assert!(!holds(b"", &texts));
+    }
+
+    #[test]
+    fn a_place_kept_twice_and_used_in_turns_is_back_every_other_time() {
+        let mut e = [(0, 0), (0, 0)];
+        // First sight: nothing to compare with.
+        let (c, b, n) = track(e, 10, 1);
+        assert!(!c && !b);
+        e = n;
+        // Seen again the same frame: not counted.
+        let (c, b, n) = track(e, 10, 1);
+        assert!(!c && !b);
+        e = n;
+        // A, B, A, B: changed each time, back from the third on.
+        let (c, b, n) = track(e, 11, 2);
+        assert!(c && !b);
+        e = n;
+        let (c, b, n) = track(e, 12, 1);
+        assert!(c && b);
+        e = n;
+        let (c, b, _) = track(e, 13, 2);
+        assert!(c && b);
+        // A, A: unchanged.
+        let (c, b, _) = track([(5, 7), (4, 7)], 6, 7);
+        assert!(!c && !b);
+    }
+
+    #[test]
+    fn reads_noted_by_a_list_are_looked_at_when_it_is_submitted_and_a_double_buffer_shows() {
+        // Title memory the card reads in place: one place the title writes
+        // A, B, A in three frames, one it leaves alone.
+        let mut turns = vec![1u8; 256];
+        let still = vec![7u8; 256];
+        let (a, b) = (turns.as_ptr() as usize, still.as_ptr() as usize);
+        let before = COUNTS.each_ref().map(|p| p[1].each_ref().map(|c| c.load(Relaxed)));
+        for (frame, byte) in [(100u64, 1u8), (101, 2), (102, 1)] {
+            turns.fill(byte);
+            // The same read twice in one list is noted once.
+            note(0x1000, frame, vec![Read::InPlace(a, 256), Read::InPlace(a, 256), Read::InPlace(b, 256)]);
+            let taken = take(&[0x1000]);
+            assert_eq!(taken.len(), 2);
+            assert!(take(&[0x1000]).is_empty());
+            look(taken);
+        }
+        let after = COUNTS.each_ref().map(|p| p[1].each_ref().map(|c| c.load(Relaxed)));
+        let d = |p: usize, k: usize| after[p][k] - before[p][k];
+        // Looked at: two places in frames 100 and 102 (even), two in 101.
+        assert_eq!((d(0, 0), d(1, 0)), (4, 2));
+        // Changed since last seen: the place in turns, in 101 and in 102;
+        // back to the time before: in 102.
+        assert_eq!((d(1, 3), d(0, 3), d(0, 4), d(1, 4)), (1, 1, 1, 0));
+        drop(still);
+    }
+
+    #[test]
+    fn unlike_bytes_are_found_and_counted() {
+        assert_eq!(unlike(&[1, 2, 3, 4], &[1, 2, 3, 4]), None);
+        assert_eq!(unlike(&[1, 2, 3, 4], &[1, 9, 3, 8]), Some((1, 2)));
     }
 }

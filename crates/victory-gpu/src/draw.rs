@@ -1764,6 +1764,83 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// Diagnostics (`VICTORY_WATCH_DRAW`, `crate::watchdraw`): what a draw
+    /// or dispatch of a watched program binds, noted with its list, to be
+    /// compared with title memory once the submission's refreshes are done:
+    /// the views its tables hold (buffer ranges, constant buffers, the
+    /// memory of placed textures), its root views, and the vertex and index
+    /// buffers of a draw. Views a shader picks from the heap by index are
+    /// not known here.
+    #[cfg(feature = "diagnostics")]
+    fn watch_bound(&self, list: &HostList, p: &HostPipeline, compute: bool, indexed: bool) {
+        use crate::watchdraw::Read;
+        let copy = |address: u64, len: u64| -> Option<Read> {
+            let shadow = crate::shadow::find(address, len.max(1))?;
+            let len = len.min(shadow.left(address));
+            Some(if shadow.in_place() {
+                Read::InPlace(address as usize, len as usize)
+            } else {
+                Read::Copy(shadow, address as usize, len as usize)
+            })
+        };
+        let mut reads = Vec::new();
+        let roots = self.roots_ref(compute);
+        for stage in &p.stages {
+            let t = stage.translated();
+            for group in &t.tables.groups {
+                let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
+                    continue;
+                };
+                for u in &group.entries {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let Some(view) = crate::descriptor::view(handle) else {
+                        continue;
+                    };
+                    match &view {
+                        View::Constant(address, size) => reads.extend(copy(*address, u64::from(*size))),
+                        View::Sampler(_) | View::ConsoleSampler(_) => {}
+                        _ => {
+                            if let Some(View::Placed(false, resource, desc)) = crate::descriptor::host::placed_texture(&view) {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                let first = crate::resource::first_mip(&desc);
+                                if let Some(len) = crate::resource::placed_bytes_from(&resource, first) {
+                                    reads.push(Read::Texture(address as usize, len as usize));
+                                }
+                            } else if let Some(read) = crate::descriptor::host::buffer_copy_with(&view, |shadow, address, len| {
+                                if shadow.in_place() {
+                                    Read::InPlace(address as usize, len as usize)
+                                } else {
+                                    Read::Copy(shadow.clone(), address as usize, len as usize)
+                                }
+                            }) {
+                                reads.push(read);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for root in roots {
+            if let Root::View(address) = *root
+                && address != 0
+            {
+                reads.extend(copy(address, 1 << 16));
+            }
+        }
+        if !compute {
+            for s in 0..32 {
+                let v = self.vertex[s];
+                if p.slots & 1 << s != 0 && v.address != 0 && v.size != 0 {
+                    reads.extend(copy(v.address, u64::from(v.size)));
+                }
+            }
+            if indexed && self.index.address != 0 && self.index.size != 0 {
+                reads.extend(copy(self.index.address, u64::from(self.index.size)));
+            }
+        }
+        crate::watchdraw::bound(list, reads, p.name.as_str());
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -1789,6 +1866,10 @@ impl State {
         }
         if !self.bind(list, p, false) {
             return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if p.stages.iter().any(|s| s.shader.watched) {
+            self.watch_bound(list, p, false, indexed);
         }
         let l = &list.list;
         // Vertex buffers the input layout reads: unless the host list was
@@ -1886,10 +1967,6 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        // (`VICTORY_WATCH_DRAW`: what this draw's copies hold is compared
-        // with title memory when it is submitted.)
-        #[cfg(feature = "diagnostics")]
-        let _watch = crate::watchdraw::scope(p.stages.iter().any(|s| s.shader.watched));
         // A pass of ours since the last draw (a depth plane drawn for a
         // copy's use): the title's targets, viewports and the rest again.
         if list.take_title_state_lost() {
@@ -3430,6 +3507,10 @@ impl State {
                 crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
             return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if p.stages.iter().any(|s| s.shader.watched) {
+            self.watch_bound(list, p, true, false);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
