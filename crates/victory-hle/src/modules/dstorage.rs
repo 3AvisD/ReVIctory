@@ -21,7 +21,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::cell::RefCell;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1562,29 +1562,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    thread_local! {
-        static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-    with_source(request, &SOURCE, |source| {
-        let source = source.map_err(|hr| fail(hr, "reading the source"))?;
-        // The console's order: zlib first, then BCPack.
-        let unpack = |source: &[u8]| {
-            into_destination(request, size, |out| match tables {
-                Some(tables) => bcpack::decode(bc, source, out, tables)
-                    .map(|()| out.len())
-                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
-            })
-        };
-        if bc != 0 && options & ZLIB != 0 {
-            scratch(&PACKED, request.intermediate_size as usize, |packed| {
-                let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
-                unpack(&packed[..n])
-            })
-        } else {
-            unpack(source)
-        }
+    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    // The console's order: zlib first, then BCPack.
+    let source = if bc != 0 && options & ZLIB != 0 {
+        let mut packed = vec![0; request.intermediate_size as usize];
+        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        packed.truncate(n);
+        Cow::Owned(packed)
+    } else {
+        source
+    };
+    into_destination(request, size, |out| match tables {
+        Some(tables) => bcpack::decode(bc, &source, out, tables)
+            .map(|()| out.len())
+            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1682,39 +1674,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// Runs `f` on a compressed request's source: borrowed from memory, or read
-/// from the file into this thread's buffer `buffer`.
-fn with_source<R>(
-    request: &Request,
-    buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
-    f: impl FnOnce(Result<&[u8], HRESULT>) -> R,
-) -> R {
+/// A compressed request's source: borrowed from memory, or read from the
+/// file.
+fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
-        return f(Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) }));
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return Ok(Cow::Borrowed(bytes));
     }
-    scratch(buffer, size, |bytes| match read_into(request, bytes) {
-        Ok(()) => f(Ok(bytes)),
-        Err(hr) => f(Err(hr)),
-    })
-}
-
-/// Runs `f` on `len` bytes of this thread's buffer `buffer` (what they hold
-/// is left from before). A buffer is kept between requests up to
-/// `SCRATCH_KEPT` bytes: a fresh one of a few MB costs its allocation and,
-/// as the host maps such blocks anew each time, a page fault per 4 KiB.
-fn scratch<R>(buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    const SCRATCH_KEPT: usize = 16 << 20;
-    buffer.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut kept) if len <= SCRATCH_KEPT => {
-            if kept.len() < len {
-                kept.resize(len, 0);
-            }
-            f(&mut kept[..len])
-        }
-        _ => f(&mut vec![0; len]),
-    })
+    let mut bytes = vec![0; size];
+    read_into(request, &mut bytes)?;
+    Ok(Cow::Owned(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2735,91 +2706,5 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
-    }
-
-    /// The source buffer a thread keeps comes back for the next request,
-    /// at any size up to what it keeps; past that, or while in use, a fresh
-    /// one stands in.
-    #[test]
-    fn scratch_buffers_are_kept_between_requests() {
-        thread_local! {
-            static KEPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        }
-        let first = scratch(&KEPT, 100_000, |b| {
-            b.fill(7);
-            b.as_ptr() as usize
-        });
-        assert_eq!(scratch(&KEPT, 5_000, |b| (b.as_ptr() as usize, b.len(), b[4_999])), (first, 5_000, 7));
-        assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
-        let (outer, inner) = scratch(&KEPT, 10, |b| (b.as_ptr() as usize, scratch(&KEPT, 10, |b| b.as_ptr() as usize)));
-        assert_eq!(outer, first);
-        assert_ne!(inner, first);
-        assert_eq!(scratch(&KEPT, 32 << 20, |b| b.len()), 32 << 20);
-        assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
-    }
-
-    /// Inflate throughput on real streams of the title's: `VICTORY_ZLIB_SAMPLES`
-    /// names a folder of request sources, `<name>_<destination size>.zlib`
-    /// (game data, never in the repository). Each must fill its destination
-    /// exactly; then all are inflated on one thread, into the destination
-    /// from a source buffer made for the request (as before) and from the
-    /// thread's kept one:
-    /// `cargo test --release -p victory-hle zlib_samples -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "needs samples of the title's zlib streams"]
-    fn zlib_samples_throughput() {
-        let dir = std::env::var_os("VICTORY_ZLIB_SAMPLES").expect("VICTORY_ZLIB_SAMPLES");
-        let mut samples = Vec::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "zlib") {
-                continue;
-            }
-            let len: usize = path.file_stem().unwrap().to_str().unwrap().rsplit('_').next().unwrap().parse().unwrap();
-            let src = std::fs::read(&path).unwrap();
-            let mut out = vec![0u8; len];
-            assert_eq!(inflate(&src, &mut out), Ok(len), "{}", path.display());
-            samples.push((src, len));
-        }
-        assert!(!samples.is_empty());
-        let (src, out): (usize, usize) = samples.iter().fold((0, 0), |a, s| (a.0 + s.0.len(), a.1 + s.1));
-        let mut outs: Vec<Vec<u8>> = samples.iter().map(|s| vec![0u8; s.1]).collect();
-        thread_local! {
-            static KEPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        }
-        let mut best = [0f64; 3];
-        for _ in 0..(64 << 20) / out + 3 {
-            for (k, best) in best.iter_mut().enumerate() {
-                let started = Instant::now();
-                for ((src, _), out) in samples.iter().zip(&mut outs) {
-                    match k {
-                        // Inflating alone.
-                        0 => {
-                            let _ = inflate(std::hint::black_box(src), out);
-                        }
-                        // A source buffer per request, filled as a read would.
-                        1 => {
-                            let mut bytes = vec![0; src.len()];
-                            bytes.copy_from_slice(src);
-                            let _ = inflate(&bytes, out);
-                        }
-                        _ => scratch(&KEPT, src.len(), |bytes| {
-                            bytes.copy_from_slice(src);
-                            let _ = inflate(bytes, out);
-                        }),
-                    }
-                }
-                *best = best.max(out as f64 / started.elapsed().as_secs_f64() / 1e6);
-            }
-        }
-        println!(
-            "zlib: {} streams, {:.1} MB in, {:.1} MB out; MB out/s on one thread: inflating {:.0}, with a source buffer per request {:.0}, with the kept one {:.0}",
-            samples.len(),
-            src as f64 / 1e6,
-            out as f64 / 1e6,
-            best[0],
-            best[1],
-            best[2]
-        );
     }
 }
