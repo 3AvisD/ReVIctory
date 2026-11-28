@@ -555,11 +555,15 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         // 49 ms a frame instead of 34, with loops from 43 to 56.)
         let _awake = if options.awake { crate::host::awake::start(&player.device, || true) } else { None };
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
+        for _ in 1..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
             stamps_b.push(player.once(options, &mut b)?);
         }
+        // The first's report (and picture) before the second's last loop:
+        // taken after it, `replay-unchanged.png` was the second's picture.
+        stamps_a.push(player.once(&plain, &mut a)?);
         out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
+        stamps_b.push(player.once(options, &mut b)?);
         out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
         return Ok(out);
     }

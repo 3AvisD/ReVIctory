@@ -75,7 +75,7 @@ with the presented one.
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them; capture-2's are `2097151` and `2097152`). Containers not yet kept beside the capture are looked for in the title's files each time; `VICTORY_RETRANSLATE_KEPT=1` takes only the kept ones |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
@@ -83,6 +83,11 @@ with the presented one.
 | `--debug-layer` | D3D12's debug layer; its errors in the report. Lists it finds wrong as they are made are not sent; `VICTORY_REPLAY_GBV=1` adds GPU-based validation (very slow) |
 | `--load-only` | makes the objects and puts their contents back (copies alone), and stops |
 | `--names <known-shaders.bin>` | only writes `names.txt` in the capture: each title shader's program name from its container (the cache's `pipelines\known-shaders.bin`, then the title's files, `VICTORY_GAME_DIR`), and `traces` for those that run the ray-tracing node test. Reports then name pipelines by it, detailed timing lists the costliest lists, and `--skip-shader` takes the names (`"(traces)"`: every program that traces rays) |
+
+**Shader sets compared turn by turn are not alike**: with `--shaders-b` a
+copy of `--shaders`, the second side's mesh draws, draws and indirect draws
+took ~5.3 ms more (capture-2, three runs). Compare sets on the first side
+(`--shaders`) across runs (docs/card-time.md, third pass).
 
 Use the median of several loops (9), with `--awake`: without it the card's
 clocks fall between runs (capture-2: 49-51 ms instead of 33.9, with loops from
