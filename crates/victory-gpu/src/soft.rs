@@ -695,6 +695,27 @@ pub(crate) fn texture_pages(at: usize, len: usize) -> (usize, Option<u64>) {
     (shown, newest)
 }
 
+/// Whether the table shows every page of `[at, at + len)`, none of them
+/// waits to be looked at ([`PENDING`]), and none was changed since the
+/// asking `asked` ([`crate::watch::next_asking`]) was numbered: what was read
+/// there with that number taken before is what is there. False of memory the
+/// table does not show (nothing here tells of its changes).
+pub(crate) fn unchanged_since(at: usize, len: usize, asked: u64) -> bool {
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    if asked == 0 || len == 0 || !all(at, at.saturating_add(len)) || WAITING.any_in(first, last) {
+        return false;
+    }
+    if newest_in(first, last).is_some_and(|newest| newest <= asked) {
+        return true;
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut pages = 0;
+    stamps.range(first..last).all(|(_, &stamp)| {
+        pages += 1;
+        stamp <= asked
+    }) && pages == last - first
+}
+
 /// Whether a page of `[start, end)` is shown by the table.
 pub(crate) fn any(start: usize, end: usize) -> bool {
     ANY.load(Ordering::Acquire)
@@ -2428,7 +2449,13 @@ mod tests {
                 .expect("the table's")
                 .0;
             TOLD.lock().unwrap().retain(|&p| p != page);
+            // What was read from here on is known to be there (a texture
+            // filled now is shown at the write of its view) ...
+            let read_at = crate::watch::next_asking();
+            assert!(unchanged_since(heap, PAGE, read_at), "{what}: nothing changed yet");
             change();
+            // ... and not any more, before anyone looks again.
+            assert!(!unchanged_since(heap, PAGE, read_at), "{what}: what was read before is not what is there");
             look_again();
             let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
             assert!(

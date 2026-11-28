@@ -95,6 +95,12 @@ pub(crate) struct Staging {
     /// Made for a host copy that replaced one with fewer levels, and not
     /// uploaded yet: its first upload is counted in [`KEEP`].
     replacing: std::sync::atomic::AtomicBool,
+    /// The asking (`crate::watch::next_asking`) numbered before its last
+    /// refresh read title memory, and that of the refresh that filled it
+    /// last, if it read the texture whole (0: not known):
+    /// `crate::resource::there_now`.
+    began: std::sync::atomic::AtomicU64,
+    read_at: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a host copy that replaces one with fewer levels
@@ -1021,6 +1027,10 @@ impl PreludeUpload {
             }
         } else {
             self.staging.note_held();
+            // (Those begun, those the title made that wait in the queue, and
+            // the one this upload goes with: never too early a number.)
+            let after = crate::host::submissions().0 + crate::queue::queued() + 1;
+            self.staging.note_filled(&self.copy, after);
         }
         Some(first_upload)
     }
@@ -1407,6 +1417,13 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    /// The host copy `copy` holds, once submission `after` has run (0: it
+    /// has), what the staging buffer was filled from
+    /// (`crate::resource::there_now`).
+    fn note_filled(&self, copy: &crate::resource::HostTexture, after: u64) {
+        copy.filled_by(self.read_at.load(std::sync::atomic::Ordering::Relaxed), after);
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -1439,6 +1456,7 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        self.began.store(crate::watch::next_asking(), std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
@@ -1562,6 +1580,7 @@ impl Staging {
                     return false;
                 }
                 self.detile(read);
+                self.read_at.store(0, std::sync::atomic::Ordering::Relaxed);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1668,6 +1687,7 @@ impl Staging {
             if got != 0 {
                 last.hash = Some(digest(read));
                 self.detile(read);
+                self.read_at.store(0, Relaxed);
             }
             got
         });
@@ -1712,6 +1732,9 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        // (Read whole, unless the caller says otherwise after this.)
+        let began = self.began.load(std::sync::atomic::Ordering::Relaxed);
+        self.read_at.store(began, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1919,12 +1942,18 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
+    let asked = crate::watch::next_asking();
+    let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest(read) == held
-    })
+    });
+    // (Its bytes are known as of now: `crate::resource::there_now`.)
+    if same {
+        copy.read_again(asked);
+    }
+    same
 }
 
 /// What title memory at another place holds against a texture's host copy
@@ -2358,6 +2387,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         card: Mutex::new(card),
         replacing: std::sync::atomic::AtomicBool::new(replacing),
+        began: std::sync::atomic::AtomicU64::new(0),
+        read_at: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

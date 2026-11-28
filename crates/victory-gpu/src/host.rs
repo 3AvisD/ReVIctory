@@ -6272,6 +6272,8 @@ impl Host {
     /// # Safety
     /// As [`Host::send_parts`].
     unsafe fn send_parts_as(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
+        // (The textures on their way to the card first, for a moment at most.)
+        crate::texture::ahead::land();
         let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
         if join && !cuts.is_empty() {
             if let Some(joints) = joints::take(self, cuts.len(), value) {

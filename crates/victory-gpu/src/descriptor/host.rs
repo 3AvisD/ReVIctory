@@ -565,6 +565,32 @@ fn make_neutral(stand: Stand, opaque: bool) -> Option<ID3D12Resource> {
     }
 }
 
+/// Whether a slot written with a view of a texture that is on the card
+/// already, whole and as title memory has it, shows it at once
+/// (`VICTORY_SHOW_KNOWN`, on; `0`: when the texture pass gets to it, as
+/// before; A/B-able).
+///
+/// A slot written with a placed texture's view was left for the texture
+/// pass whatever it views: null, the stand-in or what it showed before, for
+/// the frame or more until the pass looked. In
+/// play-20261128-164643-fast-softpages the pass made 1,234,675 slots whose
+/// memory was there (a mean of 78 ms after they were written, half within
+/// 33), and recorded 439,289 uploads for them: two slots in three viewed a
+/// texture the card had whole, and showed something else for a frame or two
+/// nevertheless. On the console a slot shows what it is written with from
+/// the next draw on. (Only of memory the runtime's table of streamed pages
+/// shows, `VICTORY_SOFT_PAGES`: its changes are all told.)
+fn show_known() -> bool {
+    crate::toggled!("VICTORY_SHOW_KNOWN")
+}
+
+/// Since the start, slots written with a placed texture's view that are not
+/// a table's: shown at once ([`show_known`]), and left for the pass as the
+/// card has no copy with those levels, as its upload has not run (or what
+/// it was filled from is not known), as its memory changed since or nothing
+/// tells.
+pub(crate) static SHOWN_KNOWN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Whether the stand-in of a view not there yet has the view's dimension
 /// for 1D, 3D and cube views too, and integer views read zeros
 /// (`VICTORY_NEUTRAL_KINDS`, on; `0`: gray for 2D views and their arrays
@@ -1081,7 +1107,12 @@ pub(crate) fn neutral_line() -> String {
          {} integer, {} multisampled, {} no description (VICTORY_DEFAULT_STANDIN={}), {} of data formats \
          (VICTORY_STANDIN_PICTURES={}), {} other ({}); slots that \
          went on showing another texture until the new one was shown (VICTORY_KEEP_OTHER={}): {} kept, refused {} \
-         (another dimension or format) and {} (the copy's fills not told), {} given the stand-in after {} ms; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}",
+         (another dimension or format) and {} (the copy's fills not told), {} given the stand-in after {} ms; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}; \
+         slots written with a texture's view and no table's: {} showed it at once as the card had it whole \
+         (VICTORY_SHOW_KNOWN={}), left for the pass: {} as the card had no copy with those levels, {} as its upload had \
+         not run, {} as its memory had changed or nothing told; looks that found a texture's levels not all mapped and \
+         waited for them (VICTORY_WHOLE_LEVELS_MS={}): {}; submissions that waited for uploads on their way \
+         (VICTORY_TEXTURES_LAND_US={}): {}, {} ms in all, {} had all of them by then",
         u8::from(neutral_kinds()),
         u8::from(keep_shown_full()),
         UNKEPT_FULL.load(Relaxed),
@@ -1117,6 +1148,17 @@ pub(crate) fn neutral_line() -> String {
         OTHER_COUNTS[3].load(Relaxed),
         keep_other_ms(),
         u8::from(standin_opaque()),
+        SHOWN_KNOWN[0].load(Relaxed),
+        u8::from(show_known()),
+        SHOWN_KNOWN[1].load(Relaxed),
+        SHOWN_KNOWN[2].load(Relaxed),
+        SHOWN_KNOWN[3].load(Relaxed),
+        crate::draw::whole_levels_ms(),
+        crate::draw::WHOLE_WAITS.load(Relaxed),
+        crate::texture::ahead::land_us(),
+        crate::texture::ahead::LANDED_FOR[0].load(Relaxed),
+        crate::texture::ahead::LANDED_FOR[1].load(Relaxed) / 1000,
+        crate::texture::ahead::LANDED_FOR[2].load(Relaxed),
     )
 }
 
@@ -4996,7 +5038,7 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle, matches!(view, View::Unordered(..)));
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && (view.is_buffer() || waiting.is_some()) && !self.known_now(index, &view);
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5139,6 +5181,22 @@ impl HostHeap {
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// Whether slot `index`, written with `view`, can show it now
+    /// ([`show_known`]). Not a slot of a table draws read lately: the draw
+    /// that reads it makes it.
+    fn known_now(&self, index: u32, view: &View) -> bool {
+        let View::Placed(false, resource, desc) = view else {
+            return false;
+        };
+        let address = placed_address(desc);
+        if resource[0] == 1 || address == 0 || self.sampler || !show_known() || self.tabled_lately(index, crate::frame::current()) {
+            return false;
+        }
+        let found = crate::resource::there_now(address, resource, crate::resource::first_mip(desc));
+        SHOWN_KNOWN[found as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        found == crate::resource::There::Yes
     }
 
     /// Whether slot `index` is made from the record `words` and stays so, as
@@ -7327,6 +7385,71 @@ mod tests {
             assert!(stand(46, 4).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// A slot written with a view of a texture the card has whole, as title
+    /// memory has it, shows it at the write; not while its upload is on its
+    /// way, nor once its memory changed, nor for levels the copy is without:
+    /// then it waits for the pass, gray.
+    #[test]
+    fn a_slot_shows_at_once_what_the_card_has() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_test_at_a_time();
+        if host().is_none() || !show_known() || !wait_standin() || !crate::resource::held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels, whole pages of it the table's.
+        let resource = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = (crate::resource::placed_bytes(&resource).unwrap() as usize).next_multiple_of(64 << 10);
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        crate::soft::title_memory_soft(at, len, true);
+        let texture = crate::resource::texture_at(at as u64, &resource).unwrap();
+        crate::resource::want_level(texture, 2);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(copy.base, 2);
+        // (Other tests' submissions begun before the texture was made hold
+        // its slots back: until they have run.)
+        let began = std::time::Instant::now();
+        while crate::pool::begun_before(&copy.texture).is_some() && began.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let heap = HostHeap::new(false, 16).unwrap();
+        let mut slots = [[0u32; 8]; 8];
+        let mut written = 0u32;
+        // What slot after slot shows once written with a view from `first`:
+        // the texture, or the stand-in.
+        let mut shows = |first: u32| {
+            let index = written;
+            written += 1;
+            let handle = slots[index as usize].as_mut_ptr() as u64;
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (98, 4, 5768, first, 9 - first);
+            (desc[10], desc[11]) = (at as u32, (at as u64 >> 32) as u32);
+            crate::descriptor::record(handle, View::Placed(false, resource, desc));
+            heap.mirror(index, handle, false);
+            let kept = heap.kept_in(index);
+            assert!(kept.is_some(), "never nothing");
+            heap.made.get(index) == Some(record_key(handle)) && kept.is_some_and(|k| k.as_raw() == copy.texture.as_raw())
+        };
+        use windows::core::Interface;
+        // Made, not filled; filled by a submission that has not run; filled.
+        assert!(!shows(2));
+        *copy.holds.lock().unwrap() = Some((2, crate::texture::Digest(7)));
+        copy.filled_by(crate::watch::next_asking(), u64::MAX);
+        assert!(!shows(2));
+        copy.filled_by(crate::watch::next_asking(), 0);
+        assert!(shows(2));
+        // Smaller levels alone, and larger ones than the copy has.
+        assert!(shows(4));
+        assert!(!shows(0));
+        // Its memory written, and read again.
+        crate::soft::title_memory_soft(at, len, true);
+        assert!(!shows(2));
+        copy.read_again(crate::watch::next_asking());
+        assert!(shows(2));
+        crate::soft::title_memory_soft(at, len, false);
+        assert!(!shows(2), "not the table's: nothing tells of its changes");
     }
 
     /// Gray stands for pictures; not for depths, distances, heights or

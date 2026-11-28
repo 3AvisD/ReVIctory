@@ -1209,6 +1209,12 @@ pub(crate) struct HostTexture {
     /// have and the title has not written since are copied from it on the
     /// card (`VICTORY_KEEP_LEVELS`, `crate::texture` `card_offer`).
     pub(crate) before: std::sync::Mutex<Option<std::sync::Weak<HostTexture>>>,
+    /// What its last upload brought was read from title memory after this
+    /// asking was numbered (`crate::watch::next_asking`; 0: not known, or not
+    /// the whole texture), and is there once this submission has run
+    /// ([`there_now`]).
+    read_at: std::sync::atomic::AtomicU64,
+    after: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1563,6 +1569,83 @@ pub(crate) fn copy_covers(this: This, first: u32) -> bool {
     }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(host, _)| !held_only() || host.base == 0 || host.base <= base_level(&r.desc, first))
+}
+
+/// What [`there_now`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum There {
+    /// The copy holds what the view shows, on the card.
+    Yes = 0,
+    /// There is no copy with those levels.
+    NoCopy = 1,
+    /// Its upload has not run yet, or what it was filled from is not known.
+    Filling = 2,
+    /// Its title memory changed since, or nothing tells whether it did.
+    Changed = 3,
+}
+
+/// [`there_now`] by what is known of a copy: filled from what was read after
+/// the asking `read_at` (0: not known), by a submission that has run or not,
+/// its title memory unchanged since or not.
+#[cfg(any(windows, test))]
+fn there(covers: bool, read_at: u64, ran: bool, unchanged: impl FnOnce(u64) -> bool) -> There {
+    if !covers {
+        There::NoCopy
+    } else if read_at == 0 || !ran {
+        There::Filling
+    } else if !unchanged(read_at) {
+        There::Changed
+    } else {
+        There::Yes
+    }
+}
+
+/// Whether the texture placed at `address` (its description's words `desc`)
+/// has a host copy that holds what a view from level `first` shows, as title
+/// memory has it now, with its upload run: a slot written with such a view
+/// can show it at once (`descriptor::host`, `VICTORY_SHOW_KNOWN`). Says so
+/// only of memory the runtime's table of streamed pages shows, whose every
+/// change is stamped (`crate::soft::unchanged_since`). A use of the texture
+/// if so.
+#[cfg(windows)]
+pub(crate) fn there_now(address: u64, desc: &[u32; 14], first: u32) -> There {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let Some(this) = placed_known(address, desc) else {
+        return There::NoCopy;
+    };
+    let r = resource(this);
+    if !fills(&r.desc) || !held_only() {
+        return There::NoCopy;
+    }
+    // (Not waited for: whoever makes it now shows it later, as before.)
+    let Ok(made) = r.host.made.try_lock() else {
+        return There::Filling;
+    };
+    let Some((host, _)) = made.as_ref() else {
+        return There::NoCopy;
+    };
+    let covers = host.tiled.is_none() && (host.base == 0 || host.base <= base_level(&r.desc, first));
+    let held = host.holds.lock().unwrap_or_else(|e| e.into_inner()).map(|(from, _)| from);
+    // (A copy in place of one with fewer levels is not whole until its
+    // `grown` is taken; one filled from a later level than the view's is
+    // without the ones before it.)
+    let whole = !host.grown.load(Relaxed) && held.is_some_and(|from| from <= first.max(host.base));
+    let read_at = if whole { host.read_at.load(SeqCst) } else { 0 };
+    let ran = host.after.load(SeqCst) <= crate::host::submissions().1;
+    let bytes = held.and_then(|from| placed_bytes_from(&r.desc.words(), from));
+    let found = there(covers, read_at, ran, |asked| {
+        bytes.is_some_and(|bytes| crate::soft::unchanged_since(address as usize, bytes as usize, asked))
+    });
+    if found == There::Yes && (crate::texture::host_wrote(this as usize) || alias_of(this).is_some()) {
+        return There::NoCopy;
+    }
+    if found == There::Yes {
+        let now = crate::host::moment();
+        if r.host.used.load(Relaxed) != now {
+            r.host.used.store(now, Relaxed);
+        }
+    }
+    found
 }
 
 /// A view of the placed texture `this` that starts at level `first` is made
@@ -3194,6 +3277,24 @@ impl HostTexture {
         self.bytes
     }
 
+    /// An upload of what was read after the asking `read_at` (0: not told)
+    /// is in it once submission `after` has run (0: now).
+    pub(crate) fn filled_by(&self, read_at: u64, after: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // (Not told of while the two are changed.)
+        self.read_at.store(0, SeqCst);
+        self.after.store(after, SeqCst);
+        self.read_at.store(read_at, SeqCst);
+    }
+
+    /// What it holds was found to be what title memory holds, read after the
+    /// asking `asked`.
+    pub(crate) fn read_again(&self, asked: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // (Only if its fill told of itself: one that did not was not whole.)
+        let _ = self.read_at.fetch_update(SeqCst, SeqCst, |was| (was != 0 && was < asked).then_some(asked));
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -3215,6 +3316,8 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             before: Default::default(),
+            read_at: Default::default(),
+            after: Default::default(),
             flags,
         }
     }
@@ -3243,6 +3346,8 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             before: Default::default(),
+            read_at: Default::default(),
+            after: Default::default(),
             flags,
         }
     }
@@ -5819,6 +5924,20 @@ float4 lit() : SV_Target { return 1.0; }
         let room = |free: u64| (10_650 * MB).saturating_sub(free) + kept < line;
         assert!(!room(policy_free(budget, 10_650 * MB, kept, usable, sparse, false)));
         assert!(room(policy_free(budget, 10_650 * MB, kept, usable, sparse, true)));
+    }
+
+    /// A slot shows its texture at the write only if the card has it whole,
+    /// its upload has run, and its memory is as it was read.
+    #[test]
+    fn a_texture_is_there_once_filled_and_while_its_memory_stays() {
+        let still = |at: u64| move |asked: u64| asked >= at;
+        assert_eq!(there(true, 10, true, still(10)), There::Yes);
+        assert_eq!(there(false, 10, true, still(10)), There::NoCopy);
+        // Not told what it was filled from; its upload not run; changed
+        // since it was read.
+        assert_eq!(there(true, 0, true, still(0)), There::Filling);
+        assert_eq!(there(true, 10, false, still(10)), There::Filling);
+        assert_eq!(there(true, 10, true, still(11)), There::Changed);
     }
 
     /// The census of sparse blocks: only blocks under half full count, a
