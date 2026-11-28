@@ -4134,6 +4134,8 @@ impl State {
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    self.flash_direct(x, 0);
                     true
                 }
                 Err(_) => false,
@@ -4966,6 +4968,8 @@ impl State {
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            self.flash_direct(count, instances);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5090,6 +5094,8 @@ impl State {
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            self.flash_direct(indices, instances);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5100,6 +5106,17 @@ impl State {
 }
 
 impl State {
+    /// A direct draw or mesh dispatch (`instances` 0) was recorded, for the
+    /// flash detector (`crate::flash`).
+    #[cfg(feature = "diagnostics")]
+    fn flash_direct(&self, vertices: u32, instances: u32) {
+        if crate::flash::on()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+        {
+            crate::flash::direct(p, vertices, instances);
+        }
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
@@ -5296,6 +5313,8 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
+        #[cfg(feature = "diagnostics")]
+        let from_batch = batch.is_some();
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -5411,6 +5430,11 @@ impl State {
         };
         if kind == MESH {
             self.mesh_scissor(list, false);
+        }
+        // What the execution ran, read back once the list has run.
+        #[cfg(feature = "diagnostics")]
+        if crate::flash::on() {
+            crate::flash::executed(list, p, (kind, stride, max), arguments, &args, (&bounded, at), from_batch);
         }
         if kind == DISPATCH {
             self.buffers_written();
