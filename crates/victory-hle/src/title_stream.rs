@@ -47,17 +47,17 @@ use std::time::{Duration, Instant};
 /// An instruction that addresses a global RIP-relative: its offset in the
 /// image, its bytes, where its displacement lies in them, and the global's
 /// offset it names.
-struct Site {
-    at: usize,
-    bytes: &'static [u8],
-    disp: usize,
-    global: usize,
+pub(crate) struct Site {
+    pub(crate) at: usize,
+    pub(crate) bytes: &'static [u8],
+    pub(crate) disp: usize,
+    pub(crate) global: usize,
 }
 
 impl Site {
     /// The global's offset as the bytes say: the next instruction's offset
     /// plus the displacement.
-    fn target(&self) -> Option<usize> {
+    pub(crate) fn target(&self) -> Option<usize> {
         let disp = i32::from_le_bytes(self.bytes.get(self.disp..self.disp + 4)?.try_into().ok()?);
         usize::try_from((self.at + self.bytes.len()) as i64 + i64::from(disp)).ok()
     }
@@ -68,23 +68,23 @@ const POOL_USED: usize = 0x98d_26d8;
 const POOL_LIMIT: usize = 0x9c3_e060;
 const POOL_PEAK: usize = 0x75d_db98;
 const POOL_OVER: usize = 0x98d_26d0;
-const RING_SUBMITTED: usize = 0x9c3_e078;
-const RING_RESERVED: usize = 0x78f_6970;
-const RING_SLOTS: usize = 0x78f_6968;
-const RING_RETIRED: usize = 0x9c3_e0a0;
+pub(crate) const RING_SUBMITTED: usize = 0x9c3_e078;
+pub(crate) const RING_RESERVED: usize = 0x78f_6970;
+pub(crate) const RING_SLOTS: usize = 0x78f_6968;
+pub(crate) const RING_RETIRED: usize = 0x9c3_e0a0;
 const RING_BEGUN: usize = 0x9c3_e0a8;
 const LISTS_FREE: usize = 0x9c3_e110;
-const LISTS_WAITING: usize = 0x9c3_d808;
-const LISTS_ISSUED: usize = 0x9c3_d818;
+pub(crate) const LISTS_WAITING: usize = 0x9c3_d808;
+pub(crate) const LISTS_ISSUED: usize = 0x9c3_d818;
 const LISTS_RETIRING: usize = 0x9c3_d828;
-const FRAME: usize = 0xa94_37ac;
+pub(crate) const FRAME: usize = 0xa94_37ac;
 const LIST_POOL: usize = 0x92a_7f50;
 
 /// The job lists: 64 of 0x98 bytes; the next at +0, the frame a list is due
 /// at +0x88.
-const LISTS: usize = 64;
+pub(crate) const LISTS: usize = 64;
 const LIST_BYTES: usize = 0x98;
-const LIST_DUE: usize = 0x88;
+pub(crate) const LIST_DUE: usize = 0x88;
 
 const SITES: [Site; 15] = [
     // +0x221c0c0 (the pool's reserve): add rsi, [used] ; mov rax, [limit] ;
@@ -133,7 +133,7 @@ fn peek(address: usize, n: usize) -> Option<u64> {
 
 /// Whether every site's bytes are the title's (the first that is not, if one).
 fn verify(base: usize) -> Result<(), usize> {
-    for site in &SITES {
+    for site in SITES.iter().chain(&crate::title_pump::SITES) {
         let same = site.bytes.iter().enumerate().all(|(i, &b)| peek(base + site.at + i, 1) == Some(u64::from(b)));
         if !same || site.target() != Some(site.global) {
             return Err(site.at);
@@ -388,6 +388,9 @@ fn run(base: usize) {
             // Said while the title streams or wants to (quiet in menus).
             if now.begun != start.begun || now.waiting.is_some_and(|n| n > 0) {
                 window.line(&start, &now, seconds);
+                if let Some(pump) = crate::title_pump::line() {
+                    tracing::info!("title pump (VICTORY_TITLE_PUMP_POLL, VICTORY_TITLE_PUMP_WHY): {pump}");
+                }
             }
             start = now;
             began = Instant::now();
