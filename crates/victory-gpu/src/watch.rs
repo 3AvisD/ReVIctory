@@ -383,7 +383,7 @@ impl Notes {
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
         self.each(first, last, |p, w| {
-            out.push((p, w));
+            put_note(&mut out, (p, w), first, last);
             true
         });
         out
@@ -450,6 +450,17 @@ struct Held<'a> {
     write: Vec<std::sync::RwLockWriteGuard<'a, Shard>>,
 }
 
+/// Adds a note of pages `[first, last)` to `out`: with the first, room for as
+/// many as there can be, or a first piece of a long range's. (Grown from
+/// nothing they were a tenth of what the submitting thread spent in the
+/// heap. Most ranges have none, and take no memory.)
+pub(crate) fn put_note(out: &mut Vec<(usize, u64)>, note: (usize, u64), first: usize, last: usize) {
+    if out.capacity() == 0 {
+        out.reserve(last.saturating_sub(first).clamp(1, 128));
+    }
+    out.push(note);
+}
+
 impl Held<'_> {
     /// The place among those held of the part of `page`.
     fn place(&self, page: usize) -> usize {
@@ -472,10 +483,15 @@ impl Held<'_> {
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         match piece_range(first, last) {
-            Some(range) => range
-                .map(|piece| piece_of(first, last, piece))
-                .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
-                .collect(),
+            Some(range) => {
+                let mut all = Vec::new();
+                for (from, to) in range.map(|piece| piece_of(first, last, piece)) {
+                    for (&p, &w) in self.shard(from).written.range(from..to) {
+                        put_note(&mut all, (p, w), first, last);
+                    }
+                }
+                all
+            }
             None => {
                 let all = if self.write.is_empty() {
                     self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
@@ -974,13 +990,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
-    let mut pieces: Vec<(usize, usize)> = ranges
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let asked_of = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !gpu_only(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)));
+    pieces.extend(asked_of);
     if pieces.len() < 2 {
         return;
     }

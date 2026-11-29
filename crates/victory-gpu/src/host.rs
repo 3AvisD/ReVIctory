@@ -6491,7 +6491,11 @@ impl Host {
                 note_ask_cover(fronts, whole);
             }
             let ranges: Vec<(usize, usize)> = match &whole {
-                Some(whole) => whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)).collect(),
+                Some(whole) => {
+                    let mut ranges = Vec::with_capacity(whole.len());
+                    ranges.extend(whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)));
+                    ranges
+                }
                 None => {
                     let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
                     for list in runs {
@@ -9451,11 +9455,14 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
 /// new part of the submission beginning at each of `parts`: the same spans,
 /// in the same order (`front_tests`).
 fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize]) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
+    let lists: Vec<&[(usize, usize, usize, bool)]> = lists.collect();
+    // (As many copies as the longest list has, at least.)
+    let room = lists.iter().map(|l| l.len()).max().unwrap_or(0);
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(room, Default::default());
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(room);
+    let mut given: Vec<u32> = Vec::with_capacity(room);
     let mut part = 1;
-    for (n, copies) in lists.enumerate() {
+    for (n, copies) in lists.into_iter().enumerate() {
         if parts.contains(&n) {
             part += 1;
         }
@@ -9488,10 +9495,10 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
             shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
         }
     }
-    join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
-        .into_iter()
-        .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
-        .collect()
+    let spans = join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts);
+    let mut out = Vec::with_capacity(spans.len());
+    out.extend(spans.into_iter().filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to))));
+    out
 }
 
 #[cfg(test)]
