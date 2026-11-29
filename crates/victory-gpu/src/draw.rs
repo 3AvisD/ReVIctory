@@ -4119,6 +4119,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
+        if crate::flashrec::recording()
+            && let Some(name) = p.stages.iter().find_map(|s| crate::flashrec::culls(s.shader.hash.as_str()))
+        {
+            crate::flashrec::note(|| self.culling_text(name, [x, y, z]));
+        }
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
@@ -4626,6 +4632,23 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// For the frame recording: a dispatch of one of the title's culling
+    /// programs, and what it is given, as the list is made.
+    #[cfg(feature = "diagnostics")]
+    fn culling_text(&self, name: &str, groups: [u32; 3]) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!("cull {name} {}x{}x{}", groups[0], groups[1], groups[2]);
+        for (slot, root) in self.compute.iter().enumerate() {
+            let _ = match root {
+                Root::None => Ok(()),
+                Root::Table(at) => write!(out, " t{slot}={}", crate::flashrec::table(*at)),
+                Root::Constants(words) => write!(out, " w{slot}={:x?}", &words[..words.len().min(12)]),
+                Root::View(at) => write!(out, " v{slot}={}", crate::flashrec::constants(*at, 256)),
+            };
+        }
+        out
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per

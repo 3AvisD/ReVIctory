@@ -6,8 +6,12 @@
 //! Nothing is compressed or written until the recording ends, so it disturbs
 //! the frame times little. Then they go to a folder of its own in
 //! `VICTORY_REC_FOLDER` (`%LOCALAPPDATA%\revictory\captures`): a PNG each, in
-//! order, those that look unlike the frames around them with `-flash` in the
-//! name, and `frames.csv`. `VICTORY_REC=0`: no key.
+//! order, `frames.csv` (with how many parts of each look unlike the frames
+//! around it: a hint, as what moves fast does too) and `events.txt`: what was
+//! noted of those frames ([`note`]): the dispatches of the title's culling
+//! programs ([`cull`]), reads ahead of the write they stand behind
+//! (`crate::host::early`), fetches caught in the middle of a flight
+//! (`crate::host::torn`). `VICTORY_REC=0`: no key.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -118,6 +122,7 @@ fn look() {
             MISSED.store(0, Relaxed);
             KEPT.store(0, Relaxed);
             SPAN.store(0, Relaxed);
+            NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
             STATE.store(RECORDING, Relaxed);
             tracing::info!(frame = crate::frame::current(), "frame recording: begun (F11)");
         }
@@ -420,8 +425,96 @@ fn clock(utc_ms: u64) -> String {
     format!("{:02}:{:02}:{:02}.{:03}", s / 3600 % 24, s / 60 % 60, s % 60, utc_ms % 1000)
 }
 
-fn file_name(n: usize, p: &Picture, flash: usize) -> String {
-    format!("{n:04}-f{}{}.png", p.frame, if flash > 0 { "-flash" } else { "" })
+fn file_name(n: usize, p: &Picture) -> String {
+    format!("{n:04}-f{}.png", p.frame)
+}
+
+/// What was noted while recording: the frame, the time (`now_ms`), the words.
+static NOTES: Mutex<VecDeque<(u64, u64, String)>> = Mutex::new(VecDeque::new());
+/// Notes kept at most.
+const NOTES_AT_MOST: usize = 600_000;
+/// Frames noted before the first picture kept, and behind the last.
+const AROUND: u64 = 8;
+
+/// Whether a recording is going on.
+pub(crate) fn recording() -> bool {
+    STATE.load(Relaxed) == RECORDING
+}
+
+/// Notes `what()` of the frame being made, while recording.
+pub(crate) fn note(what: impl FnOnce() -> String) {
+    if !recording() {
+        return;
+    }
+    let what = what();
+    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if notes.len() >= NOTES_AT_MOST {
+        notes.pop_front();
+    }
+    notes.push_back((crate::frame::current(), crate::host::now_ms(), what));
+}
+
+/// The notes of frames `from` to `to` and some around them, a line each.
+fn noted(notes: &VecDeque<(u64, u64, String)>, (from, to): (u64, u64)) -> String {
+    let mut out = String::new();
+    for (frame, ms, what) in notes.iter().filter(|n| n.0 + AROUND >= from && n.0 <= to + AROUND) {
+        let _ = writeln!(out, "f{frame} {ms} {what}");
+    }
+    out
+}
+
+/// The title's programs that cull what is drawn (by the hash of their code).
+const CULLS: [(&str, &str); 9] = [
+    ("55679a0547649d0b", "tree"),
+    ("89d08e561897d4e5", "tree_imposter"),
+    ("9209777e8face9dd", "grass"),
+    ("17af15c4015cb4b6", "prop"),
+    ("fdd56d97a806bcca", "prop_nocull"),
+    ("42f717f1b4d18e94", "simple"),
+    ("1c4b3c0547e3e6fa", "slod"),
+    ("9146291b38ea9ce1", "meshlet_args"),
+    ("42683eebec081520", "pyramid"),
+];
+
+/// What `hash` culls, if it does.
+pub(crate) fn culls(hash: &str) -> Option<&'static str> {
+    CULLS.iter().find(|c| c.0 == hash).map(|c| c.1)
+}
+
+/// A hash of bytes, for telling them apart.
+fn folded(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+/// A table's first descriptors at `table`, and the constants they show, as
+/// they are now.
+pub(crate) fn table(table: u64) -> String {
+    const SLOTS: usize = 8;
+    let mut slots = [0u8; SLOTS * 32];
+    if table == 0 || !crate::host::read_into(table as *const u8, &mut slots) {
+        return "not there".into();
+    }
+    let mut out = format!("{:08x}", folded(&slots));
+    for k in 0..SLOTS {
+        if let Some(crate::descriptor::View::Constant(at, size)) = crate::descriptor::view(table + k as u64 * 32) {
+            let _ = write!(out, " c{k}={}", constants(at, size as usize));
+        }
+    }
+    out
+}
+
+/// Constants at `at`: a hash of them, and the first.
+pub(crate) fn constants(at: u64, size: usize) -> String {
+    let mut bytes = vec![0u8; size.min(1024)];
+    if at == 0 || bytes.is_empty() || !crate::host::read_into(at as *const u8, &mut bytes) {
+        return format!("{at:#x}:not there");
+    }
+    let first: Vec<String> = bytes
+        .chunks_exact(4)
+        .take(4)
+        .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect();
+    format!("{at:#x}+{size:#x}:{:08x}({})", folded(&bytes), first.join("."))
 }
 
 /// The list of the frames: a line each.
@@ -436,7 +529,7 @@ fn listed(kept: &VecDeque<Picture>, found: &[usize]) -> String {
         let _ = writeln!(
             csv,
             "{},{},{},{},{},{},{flash},{:#x},{},{},{},{},{}",
-            file_name(n, p, flash),
+            file_name(n, p),
             p.frame,
             clock(p.utc_ms),
             p.ms,
@@ -484,7 +577,13 @@ fn save(kept: VecDeque<Picture>) -> bool {
         tracing::warn!(error = %e, "frame recording: the list of frames was not saved");
         failed.fetch_add(1, Relaxed);
     }
-    let pictures = Mutex::new(kept.into_iter().zip(found.iter().copied()).enumerate());
+    let notes = std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Err(e) = std::fs::write(folder.join("events.txt"), noted(&notes, frames)) {
+        tracing::warn!(error = %e, "frame recording: what was noted was not saved");
+        failed.fetch_add(1, Relaxed);
+    }
+    drop(notes);
+    let pictures = Mutex::new(kept.into_iter().enumerate());
     std::thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
@@ -493,9 +592,9 @@ fn save(kept: VecDeque<Picture>) -> bool {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
                 loop {
                     let next = pictures.lock().unwrap_or_else(|e| e.into_inner()).next();
-                    let Some((n, (p, flash))) = next else { return };
+                    let Some((n, p)) = next else { return };
                     let png = crate::capture::png(p.width as u32, p.height as u32, &p.rgb);
-                    if let Err(e) = std::fs::write(folder.join(file_name(n, &p, flash)), png)
+                    if let Err(e) = std::fs::write(folder.join(file_name(n, &p)), png)
                         && failed.fetch_add(1, Relaxed) == 0
                     {
                         tracing::warn!(error = %e, "frame recording: a picture was not saved");
@@ -509,7 +608,6 @@ fn save(kept: VecDeque<Picture>) -> bool {
         ?frames,
         kept = total,
         missed = MISSED.load(Relaxed),
-        flashes = found.iter().filter(|&&n| n > 0).count(),
         not_saved = failed.load(Relaxed),
         folder = %folder.display(),
         "frame recording: saved"
@@ -614,11 +712,26 @@ mod tests {
         let csv = listed(&kept, &[0, 3, 0]);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines.len(), 4);
-        assert!(lines[2].starts_with("0001-f6-flash.png,6,00:00:00.198,198,33,0,3,0x10,1,1,1,1,"), "{}", lines[2]);
+        assert!(lines[2].starts_with("0001-f6.png,6,00:00:00.198,198,33,0,3,0x10,1,1,1,1,"), "{}", lines[2]);
         // Two frames are missing between 6 and 9.
         assert!(lines[3].starts_with("0002-f9.png,9,00:00:00.297,297,99,2,0,"), "{}", lines[3]);
         let columns = |l: &str| l.split(',').count();
         assert!(lines.iter().all(|l| columns(l) == columns(lines[0])));
+    }
+
+    #[test]
+    fn the_notes_of_the_frames_kept_are_saved() {
+        let notes: VecDeque<(u64, u64, String)> =
+            [1, 20, 25, 30, 60].into_iter().map(|f| (f, f * 33, format!("n{f}"))).collect();
+        assert_eq!(noted(&notes, (25, 28)), "f20 660 n20\nf25 825 n25\nf30 990 n30\n");
+        assert_eq!(culls("55679a0547649d0b"), Some("tree"));
+        assert_eq!(culls("0"), None);
+        assert_ne!(folded(&[1, 2]), folded(&[2, 1]));
+        // Memory that is not there is said, not read.
+        assert_eq!(constants(0, 16), "0x0:not there");
+        assert_eq!(table(0), "not there");
+        let words = [1u32, 2, 3, 4, 5];
+        assert!(constants(words.as_ptr() as u64, 20).ends_with("(00000001.00000002.00000003.00000004)"));
     }
 
     /// How long a 4K frame takes the keeping thread and a saving one.

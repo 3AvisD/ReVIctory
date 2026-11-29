@@ -495,6 +495,23 @@ impl Unlanded {
 /// is new.
 fn say(kind: usize, w: &Write, read: (usize, usize), reader: (u64, u64), by: &str) {
     COUNTS[usize::from(w.in_place)][kind].fetch_add(1, Ordering::Relaxed);
+    // (Not what is written in place: the title's heap, declared whole.)
+    #[cfg(feature = "diagnostics")]
+    if !w.in_place {
+        crate::flashrec::note(|| {
+            format!(
+                "early {kind} write {:#x}+{:#x} of {:#x} by {} read {:#x}+{:#x} of {:#x}+{:#x} by {by}",
+                w.from,
+                w.to - w.from,
+                w.span.0,
+                w.by,
+                read.0,
+                read.1,
+                reader.0,
+                reader.1
+            )
+        });
+    }
     #[cfg(test)]
     ALL[kind].fetch_add(1, Ordering::Relaxed);
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
