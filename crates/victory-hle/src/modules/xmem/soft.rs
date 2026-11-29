@@ -146,8 +146,9 @@ thread_local! {
 /// since those views were left, in all; 21 nanoseconds the calls waited for
 /// the page lock, 22 for the change of mapping, 23 for old views to go, 24
 /// microseconds in the unmappings beside the title, 25 how many those were,
-/// 26 views that left and were unmapped in one call (a page over another).
-static COUNTS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
+/// 26 views that left and were unmapped in one call (a page over another), 27
+/// pages DirectStorage wrote straight into ([`writes_pages`]).
+static COUNTS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
 /// The longest of one call since the line, as 21, 22 and 23 of [`COUNTS`].
 static LONGEST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -1037,6 +1038,72 @@ pub(crate) fn before_kernel_write(at: usize, len: usize) {
     }
 }
 
+/// Whether what DirectStorage writes to an address goes straight into the
+/// pages the table shows there (`VICTORY_SOFT_WRITE_PAGES=1`, off), as with a
+/// page list, instead of having each page mapped first
+/// ([`before_kernel_write`]). In play-20261128-205700 that mapped 300 to 3,000
+/// pages a second, each a system call or two and an unmapping later; nobody
+/// had touched them and, as far as the faults say, hardly anybody did after.
+fn writes_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SOFT_WRITE_PAGES").is_some_and(|v| v != "0"))
+}
+
+/// The pages behind a destination ([`behind`]), held.
+pub(crate) struct Behind {
+    slices: Vec<Slice>,
+    within: usize,
+    len: usize,
+}
+
+/// The pages the table shows at `[at, at + len)`, if it shows all of them and
+/// none is mapped (nor being mapped) at its address.
+pub(super) fn behind(at: usize, len: usize) -> Option<Behind> {
+    if len == 0 || !writes_pages() {
+        return None;
+    }
+    behind_now(at, len)
+}
+
+fn behind_now(at: usize, len: usize) -> Option<Behind> {
+    let first = at - at % PAGE;
+    let end = at.checked_add(len)?;
+    let table = table();
+    let mut slices = Vec::with_capacity((end - first).div_ceil(PAGE));
+    for page in (first..end).step_by(PAGE) {
+        slices.push(table.get(&page).filter(|e| !e.mapped && !e.busy)?.slice.clone());
+    }
+    Some(Behind { slices, within: at - first, len })
+}
+
+impl Behind {
+    /// Runs `fill` on the bytes, in place if the pages are consecutive ones,
+    /// else on a buffer that is copied into them; tells who looks at the
+    /// addresses that show them. `None`: the host failed (nothing was told).
+    pub(crate) fn write<E>(&self, fill: impl FnOnce(&mut [u8]) -> Result<usize, E>) -> Option<Result<(), E>> {
+        let runs = super::runs_of(self.slices.iter());
+        let filled = match super::window_of(&runs, self.within, self.len) {
+            Some(mut window) => fill(window.bytes()).map(drop),
+            None => {
+                let mut data = vec![0; self.len];
+                match fill(&mut data) {
+                    Ok(n) => {
+                        if !super::write_runs(&runs, self.within, &data[..n]) {
+                            return None;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        let slices: Vec<Option<Slice>> = self.slices.iter().cloned().map(Some).collect();
+        super::tell_written(super::shown_of(&slices, self.within, self.len));
+        count(27, self.slices.len() as u64);
+        Some(filled)
+    }
+}
+
 /// Maps the page at `page` as the table shows it, unless it is mapped:
 /// whether it is now.
 fn map_now(page: usize) -> bool {
@@ -1201,7 +1268,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     if level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let n: [u64; 27] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let n: [u64; 28] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let [read, written, passed, told_elsewhere, through_other, gpu_only] = victory_gpu::soft_counts();
     let (pages, mapped) = {
         let table = table();
@@ -1243,7 +1310,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
              {:.1} of them mapped beside it; {:.1} views left to be unmapped beside it, {:.1} of them unmapped in its call after all; {:.1} maps where the old view was still to go; \
              at most {} unmappings and {} mappings to do beside it; {:.1} of those maps of the page the old view shows, the views left {:.1} ms before on average; {:.1} pages over another; \
              per second the calls waited {:.2} ms for the page lock (one at most {:.2}), {:.2} ms for the change of mapping (at most {:.2}), {:.2} ms for old views to go before either (at most {:.2}); \
-             an unmapping beside them takes {:.0} us",
+             an unmapping beside them takes {:.0} us; pages DirectStorage wrote straight into, not mapped (VICTORY_SOFT_WRITE_PAGES) {:.1}",
             aside(),
             per(calls),
             per(scattered),
@@ -1266,6 +1333,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
             n[23] as f64 / 1e6 / secs,
             LONGEST[2].swap(0, Ordering::Relaxed) as f64 / 1e6,
             n[24] as f64 / n[25].max(1) as f64,
+            per(n[27]),
         )
     })
 }
@@ -1679,6 +1747,60 @@ mod tests {
         assert!((0..4).all(|k| mapped_at(cpu + k * PAGE) == Some(true)));
         scatter(cpu, &[0; 4]);
         assert!(within(|| (0..4).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// What is written into the pages behind an address is there for who reads
+    /// it, through the table and at the address, and nothing is mapped for it;
+    /// pages that are mapped, or are not the table's, are not taken.
+    #[test]
+    fn pages_behind_an_address_are_written_with_no_mapping() {
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(4);
+        let cpu = reserve(4);
+        // In place, and (the pages out of order) through a buffer.
+        for order in [[0, 1, 2, 3], [2, 0, 3, 1]] {
+            scatter(cpu, &order.map(|i: usize| pages[i]));
+            let (at, len) = (cpu + PAGE + 0x100, 2 * PAGE);
+            let before = through_table(cpu + PAGE);
+            let behind = behind_now(at, len).expect("the table's, not mapped");
+            let mut round = 0u8;
+            let wrote = behind.write(|out: &mut [u8]| {
+                assert_eq!(out.len(), len);
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = (i % 251) as u8;
+                }
+                round += 1;
+                Ok::<usize, ()>(len)
+            });
+            assert_eq!((wrote, round), (Some(Ok(())), 1));
+            assert_eq!(super::super::TOLD.take(), [(at, len)]);
+            assert!((0..4).all(|k| state(cpu + k * PAGE) == MEM_RESERVE && mapped_at(cpu + k * PAGE) == Some(false)));
+            assert_eq!(through_table(cpu + PAGE), before, "the bytes before it");
+            assert_eq!(through_table(cpu + 2 * PAGE), Some(u64::from_le_bytes(std::array::from_fn(|i| ((0xff00 + i) % 251) as u8))));
+            // SAFETY: the table shows it; the fault maps it.
+            let seen = |i: usize| unsafe { ((at + i) as *const u8).read_volatile() };
+            for i in [0, 1, PAGE - 0x101, PAGE - 0x100, PAGE, len - 1] {
+                assert_eq!(seen(i), (i % 251) as u8, "{i}");
+            }
+            // Mapped by that: no longer taken.
+            assert!(behind_now(at, len).is_none());
+            // An error is the caller's, and is told.
+            let failed = behind_now(cpu, 8).expect("not touched").write(|_| Err(5));
+            assert_eq!(failed, Some(Err(5)));
+            assert_eq!(super::super::TOLD.take(), [(cpu, 8)]);
+            scatter(cpu, &[0; 4]);
+            settled();
+            assert!(behind_now(cpu, 8).is_none(), "nothing there");
+        }
+        // Off unless asked for.
+        scatter(cpu, &pages);
+        assert!(behind(cpu, 8).is_none());
+        scatter(cpu, &[0; 4]);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 

@@ -2074,6 +2074,14 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // Into the pages behind the address, if they are the table of streamed
+        // pages' and mapped nowhere there (`VICTORY_SOFT_WRITE_PAGES`).
+        if let Some(behind) = super::xmem::pages_behind(request.destination as usize, len) {
+            if let Some(filled) = behind.write(&mut fill) {
+                return filled;
+            }
+            tracing::warn!(len, "dstorage: a destination's pages could not be written; written at its address");
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.

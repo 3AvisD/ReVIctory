@@ -858,20 +858,11 @@ impl Drop for View {
     }
 }
 
-/// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
-/// each), as runs of consecutive slices of one section: each run's first
-/// slice and its length in pages. One look at the page table. `None`
-/// if a page is unknown or `pages` ends early.
-fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
-    let end = offset.checked_add(len)?;
-    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let table = page_table();
+/// `slices` as runs of consecutive ones of one section: each run's first and
+/// its length in pages.
+fn runs_of<'a>(slices: impl Iterator<Item = &'a Slice>) -> Vec<(Slice, usize)> {
     let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let Some(slice) = table.pages.get(page) else {
-            tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
-            return None;
-        };
+    for slice in slices {
         match runs.last_mut() {
             Some((first, n))
                 if Arc::ptr_eq(&first.section, &slice.section)
@@ -882,7 +873,26 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             _ => runs.push((slice.clone(), 1)),
         }
     }
-    Some(runs)
+    runs
+}
+
+/// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
+/// each), as runs of consecutive slices of one section: each run's first
+/// slice and its length in pages. One look at the page table. `None`
+/// if a page is unknown or `pages` ends early.
+fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
+    let end = offset.checked_add(len)?;
+    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let table = page_table();
+    let mut slices: Vec<&Slice> = Vec::with_capacity(pages.len());
+    for page in pages {
+        let Some(slice) = table.pages.get(page) else {
+            tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
+            return None;
+        };
+        slices.push(slice);
+    }
+    Some(runs_of(slices.into_iter()))
 }
 
 /// Whether the title owns every page under bytes `[offset, offset + len)`.
@@ -917,8 +927,14 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
-    let (mut within, mut done) = (offset % PAGE, 0);
-    for (slice, n) in &runs {
+    write_runs(&runs, offset % PAGE, data)
+}
+
+/// Copies `data` into `runs`, from `within` bytes into the first; false if the
+/// host fails.
+fn write_runs(runs: &[(Slice, usize)], mut within: usize, data: &[u8]) -> bool {
+    let mut done = 0;
+    for (slice, n) in runs {
         let k = (n * PAGE - within).min(data.len() - done);
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
@@ -969,8 +985,12 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
+    window_of(&runs(pages, offset, len)?, offset, len)
+}
+
+/// [`page_window`] of `runs`, if they are one.
+fn window_of(runs: &[(Slice, usize)], offset: usize, len: usize) -> Option<PageWindow> {
+    let [(slice, n)] = runs else {
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
@@ -1003,14 +1023,21 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         let table = page_table();
         touched.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    shown_of(&slices, offset % PAGE, len)
+}
+
+/// [`shown_at`] of bytes `[offset, offset + len)` of `slices`, `offset` in
+/// the first.
+fn shown_of(slices: &[Option<Slice>], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = offset + len;
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
         let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
         for (i, slice) in slices.iter().enumerate() {
             let Some(slice) = slice else { continue };
             // The bytes of this page that the write covers.
-            let lo = if i == 0 { offset % PAGE } else { 0 };
-            let hi = (end - (first + i) * PAGE).min(PAGE);
+            let lo = if i == 0 { offset } else { 0 };
+            let hi = (end - i * PAGE).min(PAGE);
             pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
         }
     }
@@ -1036,7 +1063,20 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
+    tell_written(shown_at(pages, offset, len));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread told as written ([`tell_written`]).
+    static TOLD: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`pages_written`], of the addresses that show the bytes.
+fn tell_written(shown: Vec<(usize, usize)>) {
+    #[cfg(test)]
+    TOLD.with_borrow_mut(|told| told.extend(&shown));
+    for (at, bytes) in shown {
         #[cfg(all(windows, feature = "diagnostics"))]
         victory_gpu::title_memory_landed(at, bytes);
         if stream_notice() {
@@ -1045,6 +1085,11 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
             victory_gpu::title_memory_written(at, bytes, true);
         }
     }
+}
+
+/// [`soft::behind`], for a destination of DirectStorage's.
+pub(crate) fn pages_behind(at: usize, len: usize) -> Option<soft::Behind> {
+    if legacy::on() { None } else { soft::behind(at, len) }
 }
 
 /// What the title's mapping calls cost since the last asking, for the
