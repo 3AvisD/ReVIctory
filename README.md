@@ -12,8 +12,9 @@ then for higher frame rates and a correct picture.
 - [Status](#status)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
-- [Launcher options](#launcher-options)
-- [The portable launcher](#the-portable-launcher)
+- [The launcher](#the-launcher)
+- [Script options](#script-options)
+- [The portable scripts](#the-portable-scripts)
 - [The in-game overlay](#the-in-game-overlay)
 - [AMD FSR upscaling and frame generation](#amd-fsr-upscaling-and-frame-generation)
 - [Streaming](#streaming)
@@ -28,9 +29,9 @@ then for higher frame rates and a correct picture.
 
 ## Status
 
-*As of 2026-11-28.* Measured on one PC: Ryzen 9 9950X3D, 64 GB RAM, Radeon RX 9070 XT
+*As of 2026-11-29.* Measured on one PC: Ryzen 9 9950X3D, 64 GB RAM, Radeon RX 9070 XT
 (16 GB), game on an internal NVMe drive, Series X profile (2560×1440 rendered, 3840×2160
-output), diag build, default launcher settings.
+output), diag build, default settings.
 
 | | |
 |---|---|
@@ -39,6 +40,7 @@ output), diag build, default launcher settings.
 | Streaming | No freezes; textures and models keep up at normal speeds and catch up quickly at high speed |
 | Graphics memory | ~80–90% of the budget Windows gives, with headroom kept on purpose |
 | Ray tracing (`-RayTracing`) | Works, ~15 fps; being optimised |
+| FSR | FSR 4 or 3.1 upscaling, and frame generation with the HUD kept out of it |
 | Shaders | Every shader the title uses translates |
 | Audio | Music, effects, TV and phone-call speakers, reverb |
 
@@ -50,8 +52,14 @@ traced indirect light), no popping objects, the intro movie playing as it should
 
 - Frame rate is not yet a steady 30 everywhere.
 - Ray tracing costs about half the frame rate.
-- Very rarely a surface shows the wrong texture or turns gray for a moment while it
-  is swapped.
+- A surface can still turn gray for a moment while its texture is swapped. Two fixes
+  made this rarer (2026-11-29); not every cause is found.
+- In some sessions trees and props vanish for single frames. One fault behind it is
+  fixed; the flashes were still recorded after that, so the cause is not settled.
+- Some cars and trucks lose their painted body at certain angles and look black. Being
+  investigated.
+- Frame generation can leave faint ghosts of moving things at low frame rates. FSR 4's
+  ghosts less than 3.1's, but it is given a fixed camera in place of the game's.
 - Interiors lit mainly by visible lamps can look slightly dimmer than intended
   (raise the lighting stand-in with `F7` or in the menu).
 - The first run of a new build stutters until the driver has made its pipelines
@@ -82,57 +90,74 @@ traced indirect light), no popping objects, the intro movie playing as it should
    Edit `victory.toml` and set `[paths].game_dir` to your game folder (the folder that
    holds `game_scarlett_master.exe`); steps 3 and 4 read the game's shaders from there.
    Everything the runtime writes goes to `%LOCALAPPDATA%\revictory` unless you set
-   `cache_dir` or `data_dir` (keep them **outside** this folder). AMD's FidelityFX DLLs
-   for `-Fsr3` and `-FrameGen` come with the repository in `bin\fidelityfx-2.4.0`
-   ([FSR](#amd-fsr-upscaling-and-frame-generation)).
+   `cache_dir` or `data_dir` (keep them **outside** this folder).
 
-2. **Build** (several minutes the first time, about a minute after):
+2. **Build** (several minutes the first time, two or three after):
 
    ```powershell
-   cargo build --locked --profile diag -p victory --features diagnostics
+   cargo build --locked --release -p victory
    ```
 
-   The `diag` build logs in detail and is what all measurements are made with. A
-   `release` build (`cargo build --locked --release -p victory`) is slightly faster
-   and logs far less; play it with `-Build release`.
+3. **Put `target\release\victory.exe` into the game's folder and start it.** Without
+   arguments it opens [the launcher](#the-launcher), which needs nothing else next to
+   it: the game is found there, and AMD's FidelityFX DLLs are inside the executable.
 
-3. **Translate the shaders** (minutes; can be stopped and resumed):
+4. **Press Translate** (minutes; can be stopped and resumed), **then Warm used.** "Warm
+   all" makes every pipeline ever recorded, about an hour the first time.
 
-   ```powershell
-   .\scripts\play.ps1 -Shaders
-   ```
+5. **Press Play.** Defaults: capped at 30 fps, the intro plays, the game's own upscaler.
 
-4. **Make the pipelines ahead** (can be stopped and resumed). `-Warm` does the ones
-   earlier runs used; `-WarmAll` does every one ever recorded, which takes about an
-   hour the first time.
+**From the script instead**, with a `diag` build, which logs in detail and is what all
+measurements are made with:
 
-   ```powershell
-   .\scripts\play.ps1 -WarmAll
-   ```
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+.\scripts\play.ps1 -Shaders
+.\scripts\play.ps1 -WarmAll
+.\scripts\play.ps1 -Exe "C:\Games\GTA6\game_scarlett_master.exe" -Log
+```
 
-5. **Play:**
+Use your own executable's path; `-Build release` plays the release build. The first
+line printed names the `victory.exe` it runs.
 
-   ```powershell
-   .\scripts\play.ps1 -Exe "C:\Games\GTA6\game_scarlett_master.exe" -Log
-   ```
+Run either from a normal account window, not as administrator: the driver then keeps
+its shader cache in the usual place.
 
-   Use your own executable's path. The first line printed names the `victory.exe` it
-   runs. Run it from a normal window, not as administrator: the driver then keeps its
-   shader cache in the usual place. Defaults: capped at 30 fps, the intro plays
-   (`-More @{ VICTORY_SKIP_BINK = '1' }` skips it), the game's own upscaler.
-
-Re-run step 3 only when the shader translator changes (the release notes or a commit
-will say so). Re-run step 4 after a new build or a new GPU driver.
+Translate again only when the shader translator changes (the release notes or a commit
+will say so). Warm again after a new build or a new GPU driver.
 
 **Before playing,** close what holds the graphics card or a lot of memory (browsers
 with many tabs, Discord or its hardware acceleration, AMD Chat, screen recorders):
 Windows gives the game less video memory while they run. Each copy of the game commits
 about 30 GB of memory, so make sure no earlier copy of `victory.exe` is still running.
 
-## Launcher options
+## The launcher
+
+`victory.exe` started without arguments opens a window that does what `scripts\play.ps1`
+does, with the same settings (a test keeps the two alike). What is under the pointer is
+explained at the bottom; `Enter` plays, `Esc` closes.
+
+| Part | What is in it |
+|---|---|
+| **Game** | Where the game is. Found by itself if `victory.exe` is in its folder |
+| **Picture** | Upscaler and profile, FSR version, frame generation and which FSR makes it, frame cap, Series X or S, borderless, ray tracing |
+| **Performance** | The fast renderer, larger streaming limits and software page table (all recommended), constant buffers in place, smaller texture blocks, the log |
+| **Safe settings**, **Defaults** | The first thing to try when something is wrong; everything as recommended |
+| **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
+| **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |
+| **Logs** | Opens `%LOCALAPPDATA%\revictory\logs`. What the game's process printed is in `launcher-output.txt` there |
+
+The window hides while the game runs and comes back with its exit code. The FSR profile
+and version, frame generation and the cap are shared with the menu in the game (`F1`);
+the rest is kept in `%LOCALAPPDATA%\revictory\launcher.txt`. All other commands
+(`victory run`, `shaders`, `warm`, ...) work as before. Settings left over in the
+environment are not passed on, as with the script.
+
+## Script options
 
 `scripts\play.ps1` sets everything the fork is played with. By default it turns on
-`-Fast`, `-Stream` and `-SoftPages` and caps the title at 30 fps.
+`-Fast`, `-Stream` and `-SoftPages` and caps the title at 30 fps, or at what the menu in
+the game was set to last.
 
 | Option | What it does |
 |---|---|
@@ -156,7 +181,10 @@ Useful settings for `-More`:
 
 | Setting | What it does |
 |---|---|
-| `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped (`'16.667'` caps at 60); also live in the menu |
+| `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped (`'16.667'` caps at 60); also live in the menu, which keeps it for later runs |
+| `VICTORY_FRAMEGEN_VERSION = '3'` | Frame generation by FSR 3.1 instead of FSR 4 |
+| `VICTORY_TEXTURES_AT_ONCE = '0'`, `VICTORY_MOVED_LEVELS = '0'`, `VICTORY_SWEEP_FIRST = '0'` | Turn off the fixes of 2026-11-29 (gray textures, late scene data), to compare |
+| `VICTORY_SUBMIT_PREP = '1'` | Experimental: work prepared when the title submits it. No gain measured yet |
 | `VICTORY_AMBIENT = '0'` | Turns off the lighting stand-in (the title's own indirect light only) |
 | `VICTORY_REFLECT_STANDIN = '0'` | Turns off the reflection stand-in |
 | `VICTORY_STARTUP_CARD = '1'` | Shows the startup progress card (off by default) |
@@ -165,10 +193,10 @@ Useful settings for `-More`:
 
 Every `VICTORY_…` setting is described in a comment where the code reads it.
 
-## The portable launcher
+## The portable scripts
 
-`scripts\portable` holds a launcher for a PC without the source code: put
-`victory.exe` and the three `victory-*.cmd` files next to the game's executable.
+`scripts\portable` is the older way without the source code (the launcher in
+`victory.exe` does all of it): put `victory.exe` and the three `victory-*.cmd` files next to the game's executable.
 
 | File | Use |
 |---|---|
@@ -225,11 +253,13 @@ can also make a frame between each two of the game's (frame generation).
 - `amd_fidelityfx_upscaler_dx12.dll`
 - `amd_fidelityfx_framegeneration_dx12.dll` (frame generation)
 
-`play.ps1` uses that folder by itself. To use other copies, name their folder with
-`VICTORY_FIDELITYFX_DIR` or `fidelityfx_dir` in `victory.toml` (either one wins over
-`bin`). The portable launcher sets the folder in `victory-settings.cmd`.
+`play.ps1` uses that folder by itself, and `victory.exe` has copies in it, which the
+launcher writes to `%LOCALAPPDATA%\revictory\fidelityfx-2.4.0`. To use others, name
+their folder with `VICTORY_FIDELITYFX_DIR` or `fidelityfx_dir` in `victory.toml` (either
+one wins), or put them into a `fidelityfx` folder next to `victory.exe`. The portable
+scripts set the folder in `victory-settings.cmd`.
 
-**Launch with a profile:**
+**Choose a profile** in the launcher, or with the script:
 
 ```powershell
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality
@@ -246,19 +276,34 @@ can also make a frame between each two of the game's (frame generation).
 `-Fsr4K <profile> -FsrVersion 4` uses FSR 4.1.2 where AMD's SDK offers it for the card,
 FSR 3.1 otherwise. The log names the version it picked ("selected PC upscaler").
 
-**From the menu:** `F1` → Game Settings → **Upscaling & Frame Generation**. Frame generation
-turns on and off live in a run that started with it, and otherwise from the next start.
-The FSR profile and version there are for the next start. A profile
-picked there applies to **every** later run, also without `-Fsr3`; delete the `fsr_`
-lines in `%LOCALAPPDATA%\revictory\overlay.txt` to go back to the game's own upscaler.
+**What changes while playing** (`F1` → Game Settings, and Runtime for the cap), in a run
+started with the PC upscaler:
 
-**Graphics memory:** the 4K output costs about **2 GB** more. On a 16 GB card, watch the
-overlay's memory line; Windows' budget shrinks while other programs hold the card.
+| Setting | Changes |
+|---|---|
+| Frame generation on or off | At once |
+| FSR 3.1 or 4 | At once, with a short hitch; about 350 MB more while both exist |
+| Frame cap | At once, the game's own limiter and time step with it; kept for later runs |
+| Profile, or the upscaler on or off | At the next start: the game sizes its textures by it when it starts |
+
+What the menu saves applies to the next start unless the script names something else
+(`-Fsr3`, `-Fsr4K`). To go back to the game's own upscaler, choose it in the launcher or
+delete the `fsr_` lines in `%LOCALAPPDATA%\revictory\overlay.txt`. The live FSR version
+and cap are new (2026-11-29) and little tested.
+
+**Graphics memory:** about 0.65 GB more was measured with `quality` and frame generation.
+It is counted in the budget by itself. On a 16 GB card, watch the overlay's memory line;
+Windows' budget shrinks while other programs hold the card.
+
+**Frame rate:** a lower profile frees up the card. Where the processor is the limit, as it
+is in most busy places now, the frame rate stays the same.
 
 **Frame generation:**
 
 - Needs `-Fsr3` or `-Fsr4K` (it takes the PC upscaler's depth and motion vectors) and the
   frame-generation DLL; without the DLL the log names the file and the run only upscales.
+- Made by FSR 4 where the card has it, otherwise by 3.1 (`VICTORY_FRAMEGEN_VERSION=3`:
+  always). `VICTORY_FRAMEGEN_DEBUG=1` shows AMD's debug view.
 - The game's HUD is kept out of interpolation (`VICTORY_FRAMEGEN_HUDLESS`, on), so text
   and the minimap don't smear.
 - It adds about one frame of latency.
@@ -344,12 +389,18 @@ other way round.
 1. Delete any old `D:\victory-captures\go`. Clear out old `capture-<n>` folders now, not
    while the game runs: each run makes its folder at launch and records shaders into it.
 2. Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`.
-3. When the moment is on screen, run `New-Item D:\victory-captures\go`. The game pauses
+3. When the moment is on screen, run `New-Item D:\victory-captures\go` (or press the button
+   in the menu's Tools tab; either way delete `go` before the next launch). The game pauses
    a few seconds while it writes about 7 GB. In a cutscene it can take about 3 s longer to
    start (it waits up to 100 frames for one whose lists were all recorded).
 
 `victory replay <folder> --pixel x,y` then traces any pixel back through every draw.
 This found the car-lamp flicker and the black walls.
+
+**Frame recordings** (diag builds), for what shows for a frame only: `F11` starts one and
+`F11` again ends it. It is written to `%LOCALAPPDATA%\revictory\captures` with each frame's
+picture, what ran in it and what happened meanwhile. `VICTORY_REC_GB` sets how much memory
+it may hold (4).
 
 **Profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` samples the
 busiest threads' stacks. Keep `target\diag\victory.pdb` from the same build to read it.
