@@ -450,6 +450,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Which of the parts the list is cut into at its waits
+    /// ([`State::replay`]) records now.
+    part: u32,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1914,6 +1917,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.part = self.part.wrapping_add(1);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -5020,7 +5024,8 @@ impl State {
             let (key, shape) = table_keys(table, n, templates.then_some(&group.cbvs[..]), read);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            let part = self.part;
+            if let Some(known) = self.fresh_tables.get_mut(&key).filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES"))) {
                 let first = known.first;
                 self.table_counts[1] += 1;
                 // This reader had it brought up to date, and nothing in the
@@ -5109,7 +5114,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             if holds && crate::descriptor::host::null_released() {
@@ -6058,12 +6063,38 @@ impl<T: Eq, const N: usize> Eq for Few<T, N> {}
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    /// The part of the list it was made in ([`State::part`]).
+    part: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Since the last frame-rate line: draws and dispatches whose table was made
+/// in a part of their list ahead of a cut.
+pub(crate) static CUT_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// A draw's table was made by a part of its list ahead of a cut: whether it is
+/// made again (`VICTORY_CUT_TABLES`, on; `0`: used as it is, as before).
+///
+/// A list is cut at its waits for memory values into host lists that are
+/// submitted, land and are reset each on its own (`crate::list`). Their dynamic
+/// slots are kept until the last has run, but the constant buffers those show
+/// are in scratch memory of the host list that recorded them
+/// ([`fresh_constant`]), which is another list's as soon as that one has run
+/// and was reset: the pool gives the chunk given back last, so the next list
+/// recorded takes it, and writes its own constants there when it is submitted.
+/// A part behind the cut stands at its wait meanwhile, or is on the card: its
+/// draws read that list's constants. With one frame at a time on the card
+/// little is recorded between the two; with the next frame's lists recorded by
+/// then it is a matter of which comes first. (In the frame of capture-2 no
+/// table is read across a cut; [`CUT_TABLES`] counts them.)
+fn made_before_a_cut(again: bool) -> bool {
+    CUT_TABLES.fetch_add(1, Ordering::Relaxed);
+    again
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
