@@ -7804,7 +7804,7 @@ mod tests {
         let slots = [[0u32; 8]; 8];
         let at = |index: u32| Some(slots[index as usize].as_ptr() as u64);
         let mut desc = [0u32; 16];
-        (desc[4], desc[5], desc[10], desc[11]) = (2, 5, 0x10000, 0x7ff1);
+        (desc[1], desc[4], desc[5], desc[10], desc[11]) = (4, 2, 5, 0x10000, 0x7ff1);
         crate::descriptor::record(at(3).unwrap(), View::Placed(false, [3, 0, 0, 0, 64, 0, 32, 0x7_0001, 98, 1, 0, 0x105, 0, 0], desc));
         heap.queue_texture(3, true, false, 7);
         let own = std::ptr::from_ref(&heap) as usize;
