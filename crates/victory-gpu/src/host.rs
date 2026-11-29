@@ -11009,6 +11009,10 @@ impl Meter {
                 );
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 tracing::info!("{}", crate::descriptor::host::neutral_line());
+                #[cfg(feature = "diagnostics")]
+                for line in crate::late::lines() {
+                    tracing::info!("{line}");
+                }
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
                 }

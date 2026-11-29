@@ -2084,6 +2084,8 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::title_memory_landed(request.destination as usize, len);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {

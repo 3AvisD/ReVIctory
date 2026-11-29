@@ -1648,6 +1648,40 @@ pub(crate) fn there_now(address: u64, desc: &[u32; 14], first: u32) -> There {
     found
 }
 
+/// Counted (`crate::late`): why [`there_now`] found no copy of what a slot
+/// was written with.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn no_copy_why(address: u64, desc: &[u32; 14], first: u32) {
+    use crate::late::Missing;
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::late::on() {
+        return;
+    }
+    let mut had = false;
+    let why = match placed_known(address, desc) {
+        None => Missing::Unnamed,
+        Some(this) => {
+            let r = resource(this);
+            let other = !fills(&r.desc) || !held_only() || crate::texture::host_wrote(this as usize) || alias_of(this).is_some();
+            let needed = base_level(&r.desc, first);
+            match r.host.made.try_lock().ok().as_deref() {
+                None => Missing::Other,
+                Some(_) if other => Missing::Other,
+                Some(Some((host, _))) if host.tiled.is_none() && host.base > needed => Missing::Fewer,
+                Some(Some(_)) => Missing::Other,
+                Some(None) => {
+                    let gone = crate::late::let_go_ago(this as usize, needed);
+                    // (The sweep's letting go leaves the last levels' mark.)
+                    let again = r.host.grown.load(Relaxed) && r.host.wanted.load(Relaxed) != u32::MAX;
+                    had = !again && gone.is_some_and(|(_, had)| had);
+                    Missing::None { again, gone: gone.map(|(ms, _)| ms) }
+                }
+            }
+        }
+    };
+    crate::late::missing(why, had, address, first, placed_bytes_from(desc, first).unwrap_or(0));
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -3281,6 +3315,8 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::late::let_go(at, host.base);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             if let Some(&backing) = as_backed.get(&at) {
@@ -4022,6 +4058,8 @@ impl Drop for Resource {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             crate::texlate::gone(address);
+            #[cfg(feature = "diagnostics")]
+            crate::late::texture_gone(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

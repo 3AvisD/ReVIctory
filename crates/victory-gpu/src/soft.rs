@@ -623,6 +623,8 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
         COUNTS[5].fetch_add(len.div_ceil(PAGE) as u64, Ordering::Relaxed);
     }
     let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).collect();
+    #[cfg(feature = "diagnostics")]
+    crate::late::mapped(at, len);
     note(&pages, Seen::Done);
 }
 

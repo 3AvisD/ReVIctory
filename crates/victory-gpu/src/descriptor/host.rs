@@ -323,6 +323,27 @@ pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
         .min()
 }
 
+/// Counts (`crate::late`): whether a slot's view is read from all of
+/// `[start, end)`, and whether the memory is of a texture a slot views.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn views_of(start: u64, end: u64) -> (bool, bool) {
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = (false, false);
+    for spans in heaps.iter().filter_map(std::sync::Weak::upgrade) {
+        let spans = spans.lock().unwrap_or_else(|e| e.into_inner());
+        for at in spans.overlapping(start, end) {
+            // (One that starts there ends the one before it.)
+            if at < start && spans.by_start.contains_key(&start) {
+                continue;
+            }
+            let Some((_, slots)) = spans.by_start.get(&at) else { continue };
+            found.1 |= !slots.is_empty();
+            found.0 |= at <= start && slots.iter().any(|slot| spans.first.get(slot).is_some_and(|&(_, held)| held >= end));
+        }
+    }
+    found
+}
+
 /// The lowest level that a view of the placed texture at `start` shows,
 /// over the slots shaders pick by index that hold one now. The title
 /// views a texture from the first level it holds. `None`: no such slot.
@@ -3298,6 +3319,8 @@ impl HostHeap {
         // and what changed is told here before the notes are taken
         // (`crate::soft::each_frame`).
         crate::soft::each_frame();
+        #[cfg(feature = "diagnostics")]
+        crate::late::tick();
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
@@ -4417,6 +4440,14 @@ impl HostHeap {
             _ => false,
         };
         self.queue_texture(index, texture, seen, crate::frame::current());
+        #[cfg(feature = "diagnostics")]
+        if !seen
+            && let Some(View::Placed(false, resource, desc)) = view
+            && resource[0] != 1
+        {
+            let bytes = |first: u32| crate::resource::placed_bytes_from(resource, first);
+            crate::late::viewed(placed_address(desc), resource, crate::resource::first_mip(desc), bytes);
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -5323,6 +5354,10 @@ impl HostHeap {
         }
         let found = crate::resource::there_now(address, resource, crate::resource::first_mip(desc));
         SHOWN_KNOWN[found as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if found == crate::resource::There::NoCopy {
+            crate::resource::no_copy_why(address, resource, crate::resource::first_mip(desc));
+        }
         found == crate::resource::There::Yes
     }
 

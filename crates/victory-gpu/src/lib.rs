@@ -24,6 +24,8 @@ mod texlate;
 #[cfg(windows)]
 mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod late;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod compose;
@@ -169,6 +171,10 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use soft::{SoftHooks, soft_counts, soft_pages_level, title_memory_soft, title_memory_soft_mapped, use_soft_pages};
+/// DirectStorage's bytes are at an address the title sees them at (counts,
+/// diagnostics builds: `late`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use late::landed as title_memory_landed;
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
