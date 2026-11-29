@@ -6626,6 +6626,14 @@ impl Host {
             crate::flash::submitted(runs);
         }
         #[cfg(feature = "diagnostics")]
+        if crate::flashrec::recording() {
+            let kind = spans::title_kind();
+            crate::flashrec::goes(|| format!("run {this_submission} kind {kind} of {} lists, parts at {parts:?}", runs.len()));
+            for list in runs {
+                crate::flashrec::list_goes(list.list.as_raw() as usize, || list.said_briefly());
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
@@ -7373,6 +7381,8 @@ impl HostList {
             crate::flash::ran(self);
         }
         #[cfg(feature = "diagnostics")]
+        crate::flashrec::reset(self.list.as_raw() as usize);
+        #[cfg(feature = "diagnostics")]
         self.rt_ran();
         self.changed_something();
         #[cfg(feature = "diagnostics")]
@@ -8032,6 +8042,22 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    /// For the frame recording: the list, the programs it binds and its
+    /// bottom-of-pipe writes.
+    #[cfg(feature = "diagnostics")]
+    fn said_briefly(&self) -> String {
+        let deferred = self.deferred();
+        let writes: Vec<String> = deferred.writes.iter().map(|(at, what, _)| format!("{at:#x}={what:?}")).collect();
+        let refreshes = deferred.copies.iter().filter(|s| matches!(s, Step::Refresh(..))).count();
+        format!(
+            "{:#x} steps {} refreshes {refreshes} programs {} writes [{}]",
+            self.list.as_raw() as usize,
+            deferred.copies.len(),
+            deferred.programs.said(),
+            writes.join(" ")
+        )
     }
 
     /// The program bound now, for the log (where the list notes them,

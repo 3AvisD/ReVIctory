@@ -91,6 +91,11 @@ pub(crate) fn title_queue_kind(kind: u32) {
     TITLE_KIND.set(kind);
 }
 
+/// What [`title_queue_kind`] was told last.
+pub(super) fn title_kind() -> u32 {
+    TITLE_KIND.get()
+}
+
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.

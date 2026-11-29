@@ -11,7 +11,13 @@
 //! noted of those frames ([`note`]): the dispatches of the title's culling
 //! programs ([`cull`]), reads ahead of the write they stand behind
 //! (`crate::host::early`), fetches caught in the middle of a flight
-//! (`crate::host::torn`). `VICTORY_REC=0`: no key.
+//! (`crate::host::torn`). And `lists.txt`: of each frame, in the order they
+//! were given to the card, the submissions, what went up ahead of them, their
+//! lists with their indirect executions by pipeline ([`Exec`]): how many, how
+//! many of them ran nothing and the groups of all, as the arguments stand in
+//! title memory when the frame's submissions have landed. Nothing is read back
+//! for that: what shaders wrote comes to title memory anyway.
+//! `VICTORY_REC=0`: no key.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -73,6 +79,8 @@ struct Job {
     utc_ms: u64,
     causes: [u64; 4],
     phase: u32,
+    /// What went to the card for the frame.
+    went: Vec<Went>,
 }
 
 enum Told {
@@ -123,6 +131,8 @@ fn look() {
             KEPT.store(0, Relaxed);
             SPAN.store(0, Relaxed);
             NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            WENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            LISTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             STATE.store(RECORDING, Relaxed);
             tracing::info!(frame = crate::frame::current(), "frame recording: begun (F11)");
         }
@@ -236,6 +246,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         utc_ms: utc.as_millis() as u64,
         causes: crate::descriptor::host::pop_causes(),
         phase: crate::ab::bits(),
+        went: std::mem::take(&mut *WENT.lock().unwrap_or_else(|e| e.into_inner())),
     });
     if !tell(Told::Frame(job)) {
         WAITING.fetch_sub(1, Relaxed);
@@ -253,6 +264,8 @@ struct Picture {
     height: usize,
     rgb: Vec<u8>,
     parts: Vec<[f32; 3]>,
+    /// What `lists.txt` says of it.
+    lists: String,
 }
 
 /// How many pixels a side go into one.
@@ -362,6 +375,8 @@ fn read(job: Job, at_most: usize) -> Option<Picture> {
     while crate::host::submissions().1 < job.flown {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    let mut pages = Pages::default();
+    let lists = said(&job.went, job.frame, |at, out| pages.read(at, out, |at, page| crate::host::read_into(at as *const u8, page)));
     let f = job.taken.footprint.Footprint;
     let (width, height, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let mut data = std::ptr::null_mut();
@@ -388,6 +403,7 @@ fn read(job: Job, at_most: usize) -> Option<Picture> {
         height: h,
         rgb,
         parts,
+        lists,
     })
 }
 
@@ -459,6 +475,167 @@ fn noted(notes: &VecDeque<(u64, u64, String)>, (from, to): (u64, u64)) -> String
     let mut out = String::new();
     for (frame, ms, what) in notes.iter().filter(|n| n.0 + AROUND >= from && n.0 <= to + AROUND) {
         let _ = writeln!(out, "f{frame} {ms} {what}");
+    }
+    out
+}
+
+/// An indirect execution of a list: its host pipeline, kind and stride, the
+/// records at most, and where the title's arguments and count are.
+#[derive(Clone, Copy)]
+pub(crate) struct Exec {
+    pub(crate) pipeline: usize,
+    pub(crate) kind: u32,
+    pub(crate) stride: u32,
+    pub(crate) max: u32,
+    pub(crate) arguments: u64,
+}
+
+/// Of a list being recorded (by its D3D12 list): what it has so far.
+#[derive(Default)]
+struct OfList {
+    execs: Vec<Exec>,
+    texts: Vec<String>,
+    /// Executions and draws left out, and why.
+    dropped: std::collections::BTreeMap<String, u32>,
+}
+
+/// What went to the card, in order.
+enum Went {
+    Text(String),
+    List(String, OfList),
+}
+
+static LISTS: Mutex<std::collections::BTreeMap<usize, OfList>> = Mutex::new(std::collections::BTreeMap::new());
+static WENT: Mutex<Vec<Went>> = Mutex::new(Vec::new());
+/// The names of host pipelines seen.
+static NAMES: Mutex<std::collections::BTreeMap<usize, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn of_list(list: usize, f: impl FnOnce(&mut OfList)) {
+    f(LISTS.lock().unwrap_or_else(|e| e.into_inner()).entry(list).or_default());
+}
+
+/// The list gets an indirect execution.
+pub(crate) fn executed(list: usize, name: &str, exec: Exec) {
+    if !recording() {
+        return;
+    }
+    {
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if !names.contains_key(&exec.pipeline) {
+            names.insert(exec.pipeline, name.to_owned());
+        }
+    }
+    of_list(list, |l| l.execs.push(exec));
+}
+
+/// An execution of the list's was left out.
+pub(crate) fn left_out(list: usize, why: impl FnOnce() -> String) {
+    if recording() {
+        let why = why();
+        of_list(list, |l| *l.dropped.entry(why).or_default() += 1);
+    }
+}
+
+/// The list gets something worth a line.
+pub(crate) fn in_list(list: usize, what: impl FnOnce() -> String) {
+    if recording() {
+        let what = what();
+        of_list(list, |l| l.texts.push(what));
+    }
+}
+
+/// The list is begun anew.
+pub(crate) fn reset(list: usize) {
+    if recording() {
+        LISTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&list);
+    }
+}
+
+/// The list goes to the card; `what` it is.
+pub(crate) fn list_goes(list: usize, what: impl FnOnce() -> String) {
+    if recording() {
+        let of = LISTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&list).unwrap_or_default();
+        WENT.lock().unwrap_or_else(|e| e.into_inner()).push(Went::List(what(), of));
+    }
+}
+
+/// Something goes to the card, or comes back, at this place in the order.
+pub(crate) fn goes(what: impl FnOnce() -> String) {
+    if recording() {
+        let what = what();
+        WENT.lock().unwrap_or_else(|e| e.into_inner()).push(Went::Text(what));
+    }
+}
+
+/// The work a record of arguments asks for: groups, or vertex instances.
+fn work(kind: u32, record: &[u8]) -> u64 {
+    let word = |i: usize| record.get(i * 4..i * 4 + 4).map_or(0, |b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+    match kind {
+        0 | 1 => word(0).saturating_mul(word(1)),
+        _ => word(0).saturating_mul(word(1)).saturating_mul(word(2)),
+    }
+}
+
+/// Title memory read a page at a time (a frame's thousands of arguments lie
+/// close together, and each read is a call of the system's).
+#[derive(Default)]
+struct Pages(std::collections::BTreeMap<u64, Option<Vec<u8>>>);
+
+impl Pages {
+    fn read(&mut self, at: u64, out: &mut [u8], page: impl Fn(u64, &mut [u8]) -> bool) -> bool {
+        const PAGE: u64 = 4096;
+        for (i, b) in out.iter_mut().enumerate() {
+            let at = at + i as u64;
+            let held = self.0.entry(at / PAGE).or_insert_with(|| {
+                let mut bytes = vec![0; PAGE as usize];
+                page(at / PAGE * PAGE, &mut bytes).then_some(bytes)
+            });
+            match held {
+                Some(bytes) => *b = bytes[(at % PAGE) as usize],
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// What went to the card for `frame`, as lines; `read` reads title memory.
+fn said(went: &[Went], frame: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> String {
+    let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = format!("== f{frame}\n");
+    for w in went {
+        let (what, of) = match w {
+            Went::Text(text) => {
+                let _ = writeln!(out, "{text}");
+                continue;
+            }
+            Went::List(what, of) => (what, of),
+        };
+        let _ = writeln!(out, "list {what}");
+        for text in &of.texts {
+            let _ = writeln!(out, "  {text}");
+        }
+        for (why, n) in &of.dropped {
+            let _ = writeln!(out, "  left out {n}: {why}");
+        }
+        // By pipeline: executions, not read, empty, work, from, to.
+        let mut by: std::collections::BTreeMap<(usize, u32), (u32, u32, u32, u64, u64, u64)> = Default::default();
+        for e in &of.execs {
+            let mut bytes = vec![0u8; (e.stride * e.max.clamp(1, 64)) as usize];
+            let there = read(e.arguments, &mut bytes);
+            let work = bytes.chunks(e.stride.max(4) as usize).map(|r| work(e.kind, r)).fold(0u64, u64::saturating_add);
+            let of = by.entry((e.pipeline, e.kind)).or_insert((0, 0, 0, 0, u64::MAX, 0));
+            of.0 += 1;
+            of.1 += u32::from(!there);
+            of.2 += u32::from(there && work == 0);
+            of.3 = of.3.saturating_add(if there { work } else { 0 });
+            of.4 = of.4.min(e.arguments);
+            of.5 = of.5.max(e.arguments);
+        }
+        for ((pipeline, kind), (n, unread, empty, work, from, to)) in by {
+            let name = names.get(&pipeline).map_or("?", String::as_str);
+            let _ = writeln!(out, "  indirect {kind} {n} unread {unread} empty {empty} work {work} at {from:#x}..{to:#x} {name}");
+        }
     }
     out
 }
@@ -583,6 +760,11 @@ fn save(kept: VecDeque<Picture>) -> bool {
         failed.fetch_add(1, Relaxed);
     }
     drop(notes);
+    let lists: String = kept.iter().map(|p| p.lists.as_str()).collect();
+    if let Err(e) = std::fs::write(folder.join("lists.txt"), lists) {
+        tracing::warn!(error = %e, "frame recording: what ran was not saved");
+        failed.fetch_add(1, Relaxed);
+    }
     let pictures = Mutex::new(kept.into_iter().enumerate());
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -631,6 +813,7 @@ mod tests {
             height: 1,
             rgb: vec![9; bytes],
             parts: Vec::new(),
+            lists: String::new(),
         }
     }
 
@@ -732,6 +915,45 @@ mod tests {
         assert_eq!(table(0), "not there");
         let words = [1u32, 2, 3, 4, 5];
         assert!(constants(words.as_ptr() as u64, 20).ends_with("(00000001.00000002.00000003.00000004)"));
+    }
+
+    #[test]
+    fn what_went_to_the_card_is_said_in_order() {
+        let memory: Vec<u8> = [3u32, 2, 1, 0, 5, 5].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let read = |at: u64, out: &mut [u8]| match memory.get(at as usize..at as usize + out.len()) {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                true
+            }
+            None => false,
+        };
+        let exec = |arguments, kind, stride| Exec { pipeline: 77, kind, stride, max: 1, arguments };
+        let of = OfList {
+            execs: vec![exec(0, 10, 12), exec(12, 10, 12), exec(4096, 10, 12)],
+            texts: vec!["cull".into()],
+            dropped: [("no pipeline".to_owned(), 2)].into(),
+        };
+        let went = [Went::Text("run 1".into()), Went::List("0x10".into(), of), Went::Text("up".into())];
+        assert_eq!(
+            said(&went, 9, read),
+            "== f9\nrun 1\nlist 0x10\n  cull\n  left out 2: no pipeline\n  \
+             indirect 10 3 unread 1 empty 1 work 6 at 0x0..0x1000 ?\nup\n"
+        );
+        // A page is read once, across its end too, and none that is not there.
+        let asked = std::cell::Cell::new(0);
+        let page = |at: u64, out: &mut [u8]| {
+            asked.set(asked.get() + 1);
+            out.fill((at / 4096) as u8);
+            at < 8192
+        };
+        let (mut pages, mut two) = (Pages::default(), [9; 2]);
+        assert!(pages.read(4095, &mut two, page) && pages.read(4000, &mut [0; 8], page));
+        assert_eq!((two, asked.get()), ([0, 1], 2));
+        assert!(!pages.read(8191, &mut two, page));
+        // Vertices by instances, whatever comes behind them.
+        assert_eq!(work(0, &memory[..16]), 6);
+        assert_eq!(work(1, &memory[..20]), 6);
+        assert_eq!(work(2, &[]), 0);
     }
 
     /// How long a 4K frame takes the keeping thread and a saving one.

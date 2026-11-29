@@ -115,6 +115,14 @@ impl Programs {
         self.names.get(&self.bound.last()?.1).cloned()
     }
 
+    /// For the frame recording: how many times a program was bound, the first
+    /// of them and the last.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn said(&self) -> String {
+        let name = |b: Option<&(u32, usize)>| b.and_then(|b| self.names.get(&b.1)).map_or("", String::as_str);
+        format!("{} from {} to {}", self.bound.len(), name(self.bound.first()), name(self.bound.last()))
+    }
+
     /// What was bound at `step`.
     fn at(&self, step: usize) -> String {
         if !names() {
