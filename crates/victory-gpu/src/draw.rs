@@ -4160,6 +4160,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.rt_end(rt);
         self.buffers_written();
+        #[cfg(feature = "diagnostics")]
+        if crate::flashrec::keeps_pyramid()
+            && p.stages.iter().any(|s| crate::flashrec::culls(s.shader.hash.as_str()) == Some("pyramid"))
+        {
+            self.keep_pyramid(list);
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -4639,6 +4645,69 @@ impl State {
         }
     }
 
+    /// For the frame recording: copies out the first level of what the pass
+    /// that makes the depth pyramid wrote.
+    #[cfg(feature = "diagnostics")]
+    fn keep_pyramid(&self, list: &HostList) {
+        use crate::descriptor::View;
+        let Some(host) = crate::host::host() else { return };
+        let tables = self.compute.iter().filter_map(|r| match r {
+            Root::Table(at) if *at != 0 => Some(*at),
+            _ => None,
+        });
+        let written = tables.flat_map(|at| (0..8).map(move |k| at + k * 32)).find_map(|at| {
+            let mut there = [0u8; 32];
+            if !crate::host::read_into(at as *const u8, &mut there) {
+                return None;
+            }
+            match crate::descriptor::view(at)? {
+                View::Unordered(resource, ..) if crate::resource::buffer_bytes(resource as This).is_none() => Some(resource as This),
+                View::Placed(true, resource, desc) if resource[0] != 1 => {
+                    crate::resource::texture_at(u64::from(desc[10]) | u64::from(desc[11]) << 32, &resource)
+                }
+                _ => None,
+            }
+        });
+        let Some(resource) = written else { return };
+        let Some(copy) = crate::resource::host_copy(resource) else { return };
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        // SAFETY: a live texture; outputs for one subresource.
+        unsafe {
+            let desc = copy.texture.GetDesc();
+            host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+        }
+        if total == 0 || total > 16 << 20 {
+            return;
+        }
+        let Some(back) = host.read_back_pooled(total) else { return };
+        let bring = |wanted: D3D12_RESOURCE_STATES| {
+            if let Some((texture, before)) = list.transition(resource, wanted.0 as u32) {
+                let barrier = crate::host::transition(texture, D3D12_RESOURCE_STATES(before as i32), wanted);
+                // SAFETY: an open list, a live texture.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
+        };
+        bring(D3D12_RESOURCE_STATE_COPY_SOURCE);
+        let buffer: &ID3D12Resource = &back;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: an open list, live resources.
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        bring(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        crate::flashrec::image(list.list.as_raw() as usize, crate::flashrec::Image { back, footprint });
+    }
+
     /// For the frame recording: a dispatch of one of the title's culling
     /// programs, and what it is given, as the list is made.
     #[cfg(feature = "diagnostics")]
@@ -4652,6 +4721,12 @@ impl State {
                 Root::Constants(words) => write!(out, " w{slot}={:x?}", &words[..words.len().min(12)]),
                 Root::View(at) => write!(out, " v{slot}={}", crate::flashrec::constants(*at, 256)),
             };
+            if let (Root::Table(at), "pyramid") = (root, name) {
+                for k in 0..8 {
+                    let shown = crate::descriptor::view_text(at + k * 32);
+                    let _ = write!(out, " [{slot}.{k} {shown}]");
+                }
+            }
         }
         out
     }

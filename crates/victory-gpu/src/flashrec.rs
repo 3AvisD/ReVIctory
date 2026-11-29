@@ -17,7 +17,11 @@
 //! many of them ran nothing and the groups of all, as the arguments stand in
 //! title memory when the frame's submissions have landed. Nothing is read back
 //! for that: what shaders wrote comes to title memory anyway.
-//! `VICTORY_REC=0`: no key.
+//! The depth pyramid the culling tests against is kept too, of each frame, as
+//! the pass that makes it leaves it (`hzb.bin`: per picture 128x64 of the
+//! nearest and 128x64 of the farthest of its first level, as floats, zeros
+//! where there is none), which is one copy on the card a frame:
+//! `VICTORY_REC_HZB=0` leaves it out. `VICTORY_REC=0`: no key.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -266,6 +270,8 @@ struct Picture {
     parts: Vec<[f32; 3]>,
     /// What `lists.txt` says of it.
     lists: String,
+    /// The depth pyramid ([`images`]); empty: none.
+    pyramid: Vec<f32>,
 }
 
 /// How many pixels a side go into one.
@@ -377,6 +383,8 @@ fn read(job: Job, at_most: usize) -> Option<Picture> {
     }
     let mut pages = Pages::default();
     let lists = said(&job.went, job.frame, |at, out| pages.read(at, out, |at, page| crate::host::read_into(at as *const u8, page)));
+    let (pyramid, said_of_it) = images(&job.went);
+    let lists = lists + &said_of_it;
     let f = job.taken.footprint.Footprint;
     let (width, height, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let mut data = std::ptr::null_mut();
@@ -404,6 +412,7 @@ fn read(job: Job, at_most: usize) -> Option<Picture> {
         rgb,
         parts,
         lists,
+        pyramid,
     })
 }
 
@@ -495,8 +504,116 @@ pub(crate) struct Exec {
 struct OfList {
     execs: Vec<Exec>,
     texts: Vec<String>,
+    images: Vec<Image>,
     /// Executions and draws left out, and why.
     dropped: std::collections::BTreeMap<String, u32>,
+}
+
+/// A level of a texture on its way back.
+pub(crate) struct Image {
+    pub(crate) back: crate::host::ReadBack,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
+/// The pyramid's picture in `hzb.bin`.
+const HZB: (usize, usize) = (128, 64);
+
+/// Whether the depth pyramid is kept.
+pub(crate) fn keeps_pyramid() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    recording() && *ON.get_or_init(|| std::env::var_os("VICTORY_REC_HZB").is_none_or(|v| v != "0"))
+}
+
+/// The list copies a level of a texture out.
+pub(crate) fn image(list: usize, image: Image) {
+    of_list(list, |l| l.images.push(image));
+}
+
+/// The first channel of a texel, of the formats a depth pyramid has.
+fn depth(format: i32, texel: &[u8]) -> Option<(usize, f32)> {
+    let word = |n: usize| u32::from_le_bytes([texel[n], texel[n + 1], texel[n + 2], texel[n + 3]]);
+    let half = |h: u16| {
+        let (sign, exp, man) = (h >> 15, (h >> 10) & 31, h & 1023);
+        let v = match exp {
+            0 => f32::from(man) / 16_777_216.0,
+            31 => f32::INFINITY,
+            _ => (1.0 + f32::from(man) / 1024.0) * 2f32.powi(i32::from(exp) - 15),
+        };
+        if sign == 1 { -v } else { v }
+    };
+    Some(match format {
+        39 | 41 => (4, f32::from_bits(word(0))),
+        15 | 16 => (8, f32::from_bits(word(0))),
+        53 | 54 => (2, half(u16::from_le_bytes([texel[0], texel[1]]))),
+        33 | 34 => (4, half(u16::from_le_bytes([texel[0], texel[1]]))),
+        _ => return None,
+    })
+}
+
+/// The nearest and farthest (least and greatest) of each part of a picture of
+/// `width * height` texels of `format`.
+fn least_and_most(rows: &[u8], width: usize, height: usize, pitch: usize, format: i32) -> Option<Vec<f32>> {
+    let (w, h) = HZB;
+    let mut out = vec![f32::INFINITY; w * h];
+    out.resize(2 * w * h, f32::NEG_INFINITY);
+    for y in 0..height {
+        for x in 0..width {
+            let size = depth(format, &[0; 8])?.0;
+            let at = y * pitch + x * size;
+            let mut texel = [0u8; 8];
+            texel[..size].copy_from_slice(rows.get(at..at + size)?);
+            let v = depth(format, &texel)?.1;
+            let n = (y * h / height) * w + x * w / width;
+            out[n] = out[n].min(v);
+            out[w * h + n] = out[w * h + n].max(v);
+        }
+    }
+    Some(out)
+}
+
+/// What the images of `went` hold: the first as floats, and a line for each.
+fn images(went: &[Went]) -> (Vec<f32>, String) {
+    let (mut floats, mut text) = (Vec::new(), String::new());
+    for image in went.iter().flat_map(|w| match w {
+        Went::List(_, of) => of.images.as_slice(),
+        Went::Text(_) => &[],
+    }) {
+        let f = image.footprint.Footprint;
+        let len = f.RowPitch as usize * f.Height as usize;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy has run; the mapping spans the footprint's rows.
+        let found = unsafe {
+            if image.back.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+            let found = least_and_most(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, f.Format.0);
+            image.back.Unmap(0, None);
+            found
+        };
+        let Some(found) = found else {
+            let _ = writeln!(text, "pyramid {}x{} format {}: not read", f.Width, f.Height, f.Format.0);
+            continue;
+        };
+        let half = found.len() / 2;
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        let zeros = found[..half].iter().filter(|&&v| v == 0.0).count();
+        let _ = writeln!(
+            text,
+            "pyramid {}x{} format {}: least {} mean {}, most {} mean {}, {zeros} of {half} parts with a zero",
+            f.Width,
+            f.Height,
+            f.Format.0,
+            found[..half].iter().copied().fold(f32::INFINITY, f32::min),
+            mean(&found[..half]),
+            found[half..].iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            mean(&found[half..]),
+        );
+        if floats.is_empty() {
+            floats = found;
+        }
+    }
+    (floats, text)
 }
 
 /// What went to the card, in order.
@@ -765,6 +882,15 @@ fn save(kept: VecDeque<Picture>) -> bool {
         tracing::warn!(error = %e, "frame recording: what ran was not saved");
         failed.fetch_add(1, Relaxed);
     }
+    if kept.iter().any(|p| !p.pyramid.is_empty()) {
+        let none = vec![0.0f32; 2 * HZB.0 * HZB.1];
+        let floats = kept.iter().flat_map(|p| if p.pyramid.is_empty() { &none } else { &p.pyramid });
+        let bytes: Vec<u8> = floats.flat_map(|v| v.to_le_bytes()).collect();
+        if let Err(e) = std::fs::write(folder.join("hzb.bin"), bytes) {
+            tracing::warn!(error = %e, "frame recording: the depth pyramids were not saved");
+            failed.fetch_add(1, Relaxed);
+        }
+    }
     let pictures = Mutex::new(kept.into_iter().enumerate());
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -814,6 +940,7 @@ mod tests {
             rgb: vec![9; bytes],
             parts: Vec::new(),
             lists: String::new(),
+            pyramid: Vec::new(),
         }
     }
 
@@ -931,6 +1058,7 @@ mod tests {
         let of = OfList {
             execs: vec![exec(0, 10, 12), exec(12, 10, 12), exec(4096, 10, 12)],
             texts: vec!["cull".into()],
+            images: Vec::new(),
             dropped: [("no pipeline".to_owned(), 2)].into(),
         };
         let went = [Went::Text("run 1".into()), Went::List("0x10".into(), of), Went::Text("up".into())];
@@ -954,6 +1082,24 @@ mod tests {
         assert_eq!(work(0, &memory[..16]), 6);
         assert_eq!(work(1, &memory[..20]), 6);
         assert_eq!(work(2, &[]), 0);
+    }
+
+    #[test]
+    fn a_pyramid_is_kept_as_its_nearest_and_farthest() {
+        // 256x128 floats, two a part each way: 1, except one of the second part.
+        let (w, h) = (256, 128);
+        let mut floats = vec![1.0f32; w * h];
+        floats[3] = 0.25;
+        floats[2] = 7.0;
+        let rows: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let all = least_and_most(&rows, w, h, w * 4, 41).expect("a format known");
+        assert_eq!(all.len(), 2 * 128 * 64);
+        assert_eq!((all[0], all[1], all[128 * 64], all[128 * 64 + 1]), (1.0, 0.25, 1.0, 7.0));
+        assert_eq!(depth(54, &[0, 0x3c, 0, 0, 0, 0, 0, 0]), Some((2, 1.0)));
+        assert_eq!(depth(54, &[0, 0xc0, 0, 0, 0, 0, 0, 0]), Some((2, -2.0)));
+        assert!(least_and_most(&rows, w, h, w * 4, 28).is_none());
+        // Rows that are not all there are said, not read.
+        assert!(least_and_most(&rows[..100], w, h, w * 4, 41).is_none());
     }
 
     /// How long a 4K frame takes the keeping thread and a saving one.

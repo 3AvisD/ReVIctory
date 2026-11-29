@@ -1477,9 +1477,48 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
+        #[cfg(feature = "diagnostics")]
+        self.note_occlusion(read);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// For the frame recording: what the image the title's occlusion test is
+    /// drawn into by its CPU (128x72 floats) holds as it goes to the card.
+    #[cfg(feature = "diagnostics")]
+    fn note_occlusion(&self, read: usize) {
+        let Some(f) = self.footprints.first() else { return };
+        let at = f.Footprint;
+        if !crate::flashrec::recording() || (at.Width, at.Height) != (128, 72) || !matches!(at.Format.0, 39 | 41) {
+            return;
+        }
+        let (mut least, mut most, mut sum, mut zeros) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0);
+        for y in 0..72usize {
+            // SAFETY: the level's rows in the mapped staging buffer.
+            let row = unsafe { self.data.add(f.Offset as usize + y * at.RowPitch as usize).cast::<f32>() };
+            for x in 0..128 {
+                // SAFETY: as above; a float.
+                let v = unsafe { row.add(x).read_volatile() };
+                (least, most, sum) = (least.min(v), most.max(v), sum + f64::from(v));
+                zeros += usize::from(v == 0.0);
+            }
+        }
+        // As title memory is at this moment, before anything else is done.
+        let mut now = vec![0u8; self.read];
+        let there = crate::host::read_into(self.memory, &mut now);
+        let same = {
+            let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            there && last.hash == Some(digest(&now))
+        };
+        let dirty = self.dirty.load(std::sync::atomic::Ordering::Relaxed);
+        crate::flashrec::goes(|| {
+            format!(
+                "occlusion {:#x} read {read} dirty {dirty} still the same {same}: least {least} most {most} mean {:.3} zeros {zeros}",
+                self.memory as usize,
+                sum / (128.0 * 72.0)
+            )
+        });
     }
 
     /// Returns the bytes of title memory read.

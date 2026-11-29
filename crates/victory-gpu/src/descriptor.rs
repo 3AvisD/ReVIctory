@@ -926,6 +926,31 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// For the frame recording: what the record at `handle` views, in short.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn view_text(handle: u64) -> String {
+    let mut there = [0u8; 32];
+    if handle == 0 || !crate::host::read_into(handle as *const u8, &mut there) {
+        return "not there".into();
+    }
+    match view(handle) {
+        Some(View::Placed(write, r, d)) => format!(
+            "{}placed {:#x} kind {} {}x{} {}/{} format {} view {:x?}",
+            if write { "rw " } else { "" },
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            r[0],
+            r[4],
+            r[6],
+            r[7] & 0xffff,
+            r[7] >> 16,
+            r[8],
+            &d[..6]
+        ),
+        Some(view) => format!("{view:?}").chars().take(90).collect(),
+        None => "none".into(),
+    }
+}
+
 /// The address of that heap.
 #[cfg(windows)]
 fn view_heap_at() -> Option<usize> {
