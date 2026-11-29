@@ -3423,6 +3423,63 @@ pub(crate) fn window_idle_s() -> u64 {
     *S.get_or_init(|| std::env::var("VICTORY_WINDOW_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60))
 }
 
+/// What [`window_idle_s`] lets go is bounded. A window asked for again is
+/// made on the thread that asks (a draw's): a buffer made, 1 to 3 ms, and up
+/// to [`WINDOW`] copied from title memory, about half a millisecond; and
+/// each letting go makes the threads' remembered windows ask the map anew.
+/// So at most this many go at a time, this far apart; and when more than
+/// [`RETAKEN_MOST`] of them were asked for again within ten seconds (the
+/// player went back to where they are used), none goes for a minute. Going
+/// back costs at worst the making of what was let go until then.
+const WINDOWS_A_TURN: usize = 8;
+const WINDOWS_TURN_MS: u64 = 2_000;
+const RETAKEN_MOST: usize = 8;
+
+/// The windows [`window_idle_s`] let go, when each did (ms), and when such
+/// were asked for again lately; until when none goes.
+#[derive(Default)]
+struct Ruled {
+    gone: std::collections::HashMap<(u64, u64), u64>,
+    again: std::collections::VecDeque<u64>,
+    last: u64,
+    paused: u64,
+}
+
+impl Ruled {
+    /// Whether some may go at `now`.
+    fn turn(&mut self, now: u64) -> bool {
+        if now < self.paused || (self.last != 0 && now < self.last + WINDOWS_TURN_MS) {
+            return false;
+        }
+        self.last = now;
+        self.gone.retain(|_, at| now < *at + 300_000);
+        true
+    }
+
+    /// The window of `key` is made at `now`: whether it had been let go so.
+    fn made(&mut self, key: (u64, u64), now: u64) -> bool {
+        if self.gone.remove(&key).is_none() {
+            return false;
+        }
+        self.again.push_back(now);
+        while self.again.front().is_some_and(|&at| at + 10_000 < now) {
+            self.again.pop_front();
+        }
+        if self.again.len() > RETAKEN_MOST {
+            self.paused = now + 60_000;
+            self.again.clear();
+        }
+        true
+    }
+}
+
+static RULED: std::sync::LazyLock<Mutex<Ruled>> = std::sync::LazyLock::new(Default::default);
+
+/// Since the start: windows let go by [`window_idle_s`]; of them asked for
+/// again, the microseconds their making took on the asking threads, the
+/// longest.
+pub(crate) static RULED_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// The idle time of windows (ms) with `bytes` of them, by free memory
 /// `by_ram` and [`window_idle_s`] `set`.
 fn window_idle_ms(by_ram: u64, bytes: u64, set: u64) -> u64 {
@@ -3539,11 +3596,18 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    let idle_ms = {
+    let by_ram = idle_ms;
+    let mut idle_ms = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let bytes = map.iter().filter(|(key, s)| own_key(key, s)).map(|(_, s)| s.len).sum();
         window_idle_ms(idle_ms, bytes, window_idle_s())
     };
+    // (Free memory that asks for more than that goes unbounded, as before.)
+    let ruled = idle_ms < by_ram && keep == u64::MAX;
+    if ruled && !RULED.lock().unwrap_or_else(|e| e.into_inner()).turn(crate::host::now_ms()) {
+        idle_ms = by_ram;
+    }
+    let ruled = ruled && idle_ms < by_ram;
     // First check under a shared read lock whether any window is even
     // eligible to be let go; in steady state none is, so avoiding
     // `LOOSE.write()` prevents stalling concurrent list translation threads.
@@ -3574,6 +3638,9 @@ pub(crate) fn let_go_idle() {
             })
             .collect();
         eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        if ruled {
+            eligible.truncate(WINDOWS_A_TURN);
+        }
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
         } else {
@@ -3610,6 +3677,11 @@ pub(crate) fn let_go_idle() {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
+    }
+    if ruled && !gone.is_empty() {
+        let now = crate::host::now_ms();
+        RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+        RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
     }
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
@@ -6933,6 +7005,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // and residency waits (1-3 ms) never block concurrent list translation
     // threads looking up existing windows. If another thread races to insert
     // the same window first, our unused `Shadow` drops cleanly outside the lock.
+    let again = RULED_COUNTS[0].load(Ordering::Relaxed) > 0
+        && RULED.lock().unwrap_or_else(|e| e.into_inner()).made((start, len), crate::host::now_ms());
+    let began = again.then(std::time::Instant::now);
     let made = {
         let placed = match crate::port::place_for(start, len, true) {
             Some(placed) => Some((placed, false)),
@@ -6985,6 +7060,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             }
         }
     };
+    if let Some(began) = began {
+        let us = began.elapsed().as_micros() as u64;
+        RULED_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        RULED_COUNTS[2].fetch_add(us, Ordering::Relaxed);
+        RULED_COUNTS[3].fetch_max(us, Ordering::Relaxed);
+    }
     let (winner, superseded) = {
         let mut map = match LOOSE.try_write() {
             Ok(map) => map,
@@ -7220,6 +7301,17 @@ mod window_tests {
         assert_eq!(window_idle_ms(2_000, 8_368 << 20, 60), 2_000);
         // Off.
         assert_eq!(window_idle_ms(300_000, 8_368 << 20, 0), 300_000);
+        // A turn at a time; what comes back stops it for a minute.
+        let mut ruled = super::Ruled::default();
+        assert!(ruled.turn(1_000) && !ruled.turn(2_999) && ruled.turn(3_000));
+        ruled.gone.extend((0..20).map(|i| ((i, 1), 3_000)));
+        assert!(!ruled.made((99, 1), 4_000), "never let go");
+        assert!((0..8).all(|i| ruled.made((i, 1), 4_000)));
+        assert!(!ruled.made((0, 1), 4_000), "once");
+        assert!(ruled.turn(5_000), "eight are borne");
+        assert!(ruled.made((8, 1), 14_001) && ruled.turn(15_000), "those of ten seconds ago do not count");
+        assert!((9..17).all(|i| ruled.made((i, 1), 14_002)));
+        assert!(!ruled.turn(74_001) && ruled.turn(74_002));
     }
 
     /// A tail runs from the ask's page to the end of its 4 MiB cell, and an

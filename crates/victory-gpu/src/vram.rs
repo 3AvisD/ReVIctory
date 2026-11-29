@@ -910,13 +910,17 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         );
         let [idle, idle_bytes, free, free_bytes] = crate::shadow::windows_idle(30_000);
         tracing::info!(
-            "windows of title memory unused for 30 s: {} {} MB, of them {} {} MB held by no list and no slot (let go after VICTORY_WINDOW_IDLE_S={} s while the windows come to more than {} MB)",
+            "windows of title memory unused for 30 s: {} {} MB, of them {} {} MB held by no list and no slot (let go after VICTORY_WINDOW_IDLE_S={} s while the windows come to more than {} MB); so let go since the start: {}, of them asked for again {} (their buffers made in {} ms in all, the longest {} us, the copy from title memory not counted)",
             idle,
             mb(idle_bytes),
             free,
             mb(free_bytes),
             crate::shadow::window_idle_s(),
             mb(crate::shadow::WINDOWS_MANY),
+            crate::shadow::RULED_COUNTS[0].load(Relaxed),
+            crate::shadow::RULED_COUNTS[1].load(Relaxed),
+            crate::shadow::RULED_COUNTS[2].load(Relaxed) / 1000,
+            crate::shadow::RULED_COUNTS[3].load(Relaxed),
         );
         let [windows, window_bytes, tails, grid] = crate::shadow::window_trim();
         tracing::info!(

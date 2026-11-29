@@ -649,7 +649,10 @@ copied through (`host/upq.rs`), what submissions send from (`host/send.rs`),
 what views of targets in another format are copied through
 (`texture::alias`), spare batch buffers never taken lately, staging blocks
 past four empty ones. Windows of title memory unused for a minute go while
-they come to more than 4 GB (`VICTORY_WINDOW_IDLE_S`).
+they come to more than 4 GB (`VICTORY_WINDOW_IDLE_S`): one taken again is made
+on the draw's thread that asks (a buffer, 1 to 3 ms, and a copy of up to
+4 MiB), so eight go at a time, every two seconds, and none for a minute once
+more than eight were asked for again within ten seconds.
 
 **What small textures take.** A texture of 64 KiB or less takes 64 KiB
 (`VICTORY_POOL_SMALL` off: two device losses of 2026-11-25 faulted in textures
