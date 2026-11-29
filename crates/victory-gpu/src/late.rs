@@ -484,7 +484,10 @@ mod tests {
         assert_eq!(Missing::None { again: true, gone: Some(3) }.class(), 5, "on its way wins");
         assert_eq!(Missing::None { again: false, gone: None }.class(), 6);
         assert_eq!((Missing::Unnamed.class(), Missing::Other.class()), (7, 8));
-        // (An address no texture has.)
+        // (An address no texture has; nothing is kept with the counts off.)
+        if !on() {
+            return;
+        }
         let_go(0x7001, 2);
         let (ago, had) = let_go_ago(0x7001, 2).unwrap();
         assert!(ago < 5_000 && had);
@@ -584,6 +587,9 @@ mod tests {
     /// told by the views; here, without any: where it was.
     #[test]
     fn a_landing_is_stamped_and_waits_a_second() {
+        if !on() {
+            return;
+        }
         let at = 0x6400_3000_0000usize;
         landed(at + 0x1800, 0x1000);
         assert!(LANDED.get((at as u64 + 0x1000) / K4).is_some() && LANDED.get((at as u64 + 0x2000) / K4).is_some());
