@@ -234,6 +234,7 @@ pub(crate) fn settle() {
         GetCurrentProcess, SetProcessDefaultCpuSets, SetThreadPriority, SetThreadSelectedCpuSets,
     };
     title_settle();
+    lists_settle();
     if stage() == 0 {
         return;
     }
@@ -335,8 +336,8 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
-/// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE`, on;
-/// `0`: on those the title names, as before).
+/// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;
+/// off: on those the title names, as before).
 ///
 /// The title gives each of its threads a set of the console's processors
 /// (`SetThreadGroupAffinity`, two places in it; read from the running title):
@@ -351,7 +352,18 @@ fn ask(what: &str, from: u32) {
 /// the profile of play-20261128-170540 the job workers stood off the processor
 /// in the middle of their own code for 55-61 % of the time they had work (the
 /// threads that nothing pins, the list translators: 29 %), and the submitting
-/// thread was off it for half of the time it was preparing.
+/// thread was off it for 43 % of its.
+///
+/// It made that worse, and is off. What the other complex had room for were the
+/// twelve list translators. With the title free (profile of
+/// play-20261128-185931, another drive) they are off the processor 49 % of the
+/// time they have work, the job workers 67-70 %, the submitting thread 42 %;
+/// the cores in use are as many (11.3 for 11.7). In one run, 10 s each way by
+/// turns (play-20261128-190534): a translated call 3.40 us with neither switch,
+/// 4.16 with this one, 3.28 with `VICTORY_LANE_PRIORITY` alone, 4.47 with both;
+/// the wait for lists not yet translated 0.9, 5.1, 3.5 and 3.1 ms; the frame
+/// 35.5, 38.1, 35.5 and 35.3 ms at 9,200, 9,500, 10,000 and 8,000 draws. The
+/// title's fourteen processors keep its threads away from ours.
 ///
 /// What the title relies on is that its threads run beside each other, which
 /// the system's scheduler gives them; nothing of it asks which processor it is
@@ -359,7 +371,89 @@ fn ask(what: &str, from: u32) {
 /// so its threads move between them on the console too. What it set is what it
 /// is told when it asks.
 fn title_free() -> bool {
-    crate::toggled!("VICTORY_TITLE_FREE")
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TITLE_FREE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TITLE_FREE"))
+}
+
+/// Whether the list translators run at "above normal" (`VICTORY_LIST_PRIORITY=1`;
+/// off: at normal, as before). With the helpers of the submitting thread at
+/// "above normal" (`VICTORY_LANE_PRIORITY`) the wait for lists not yet translated
+/// went from 0.9 to 3.5 ms in the one run that swapped it, in other places of the
+/// city and with an eighth more calls: not known to be its doing, and this is the
+/// switch that says.
+fn list_priority() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_PRIORITY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_PRIORITY"))
+}
+
+/// Whether the list translators prefer the processors the threads a frame
+/// waits for do not ([`fast_of`]: on a processor with two core complexes the
+/// other one) (`VICTORY_LIST_OTHER=1`; off: any processor, as before). With the
+/// title's threads on the console's processors, which are the first complex's,
+/// that is where the translators have the least beside them, and they stay
+/// beside each other.
+fn list_other() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_OTHER") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_OTHER"))
+}
+
+/// The processor sets a list translator is told (none: any).
+fn list_sets(sets: &[(u32, u8, u8)], fast: &[u32], other: bool, stage: u32) -> Vec<u32> {
+    match other {
+        true if !fast.is_empty() => sets.iter().map(|s| s.0).filter(|id| !fast.contains(id)).collect(),
+        _ if stage >= 3 => fast.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// The calling thread translates lists: it is told its processors and its
+/// priority now and as they change ([`list_priority`], [`list_other`]).
+pub(crate) fn translates() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    // SAFETY: our own thread; the handle stays open.
+    let thread = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    if thread.is_null() {
+        return;
+    }
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(thread as usize);
+    lists_settle();
+}
+
+/// The list translators, a handle of each.
+static LISTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// What the list translators are told now.
+fn lists_settle() {
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
+    // (With both off nothing was asked of the system before, nor is now.)
+    static ASKED_FOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !(list_priority() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
+        return;
+    }
+    ASKED_FOR.store(true, std::sync::atomic::Ordering::Relaxed);
+    let sets = cpu_sets();
+    let own = list_sets(&sets, &fast_of(&sets), list_other(), stage());
+    for &thread in LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a handle kept open, and the system's own set ids (none: all).
+        unsafe {
+            SetThreadSelectedCpuSets(thread as _, if own.is_empty() { std::ptr::null() } else { own.as_ptr() }, own.len() as u32);
+            SetThreadPriority(thread as _, i32::from(list_priority()));
+        }
+    }
 }
 
 /// A thread of the title's that it gave a set of processors: its id, a handle
@@ -528,6 +622,21 @@ mod tests {
         assert_eq!((ideal[31], ideal[32]), (31, 0));
         assert_eq!(title_ideal(3, 0), None);
         assert_eq!(title_ideal(1, 0b1010), Some(3));
+    }
+
+    #[test]
+    fn translators_prefer_the_complex_the_frame_does_not_wait_on() {
+        let sets: Vec<(u32, u8, u8)> = (0..32).map(|n| (256 + n, 0, n as u8 / 2)).collect();
+        let fast: Vec<u32> = (256..272).collect();
+        assert_eq!(list_sets(&sets, &fast, true, 2), (272..288).collect::<Vec<u32>>());
+        assert_eq!(list_sets(&sets, &fast, true, 3), (272..288).collect::<Vec<u32>>());
+        assert!(list_sets(&sets, &fast, false, 2).is_empty());
+        assert_eq!(list_sets(&sets, &fast, false, 3), fast);
+        // All alike: none to prefer.
+        assert!(list_sets(&sets, &[], true, 2).is_empty());
+        let run = std::thread::spawn(translates);
+        run.join().unwrap();
+        lists_settle();
     }
 
     #[test]
