@@ -204,6 +204,9 @@ pub(super) fn takes_scatter(pages: impl IntoIterator<Item = usize>) -> bool {
 struct Left {
     /// A thread unmaps it now.
     begun: bool,
+    /// Windows refused to unmap it ([`Unmapped::Stays`]): the old view is
+    /// there, and nothing can touch it. Tried again by whoever maps there.
+    stays: bool,
     /// When it was left, and the page it shows (its section and its place
     /// there), for the line.
     since: std::time::Instant,
@@ -261,24 +264,48 @@ fn leaving() -> std::sync::MutexGuard<'static, Leaving> {
 /// the threads beside the title took the change of mapping for each view
 /// instead: one unmapping at a time, with the readers in place and the title's
 /// calls waiting for it.)
-fn leave_now(at: usize) -> bool {
+///
+/// If Windows will not unmap it ([`Unmapped::Stays`]) it stays noted as a view
+/// that leaves, so nobody takes the page for there, and untouchable, so nobody
+/// reads the old page there; who waited for it goes on without it (no wait
+/// begins for such a one), and who maps there tries again ([`map_now`]).
+fn leave_now(at: usize) -> Left3 {
     match leaving().views.get_mut(&at) {
         Some(left) if !left.begun => left.begun = true,
-        _ => return false,
+        _ => return Left3::Others,
     }
     #[cfg(test)]
     PAUSE_LEAVING.pass(at);
-    let own = unmap_view(at);
-    victory_gpu::title_memory_leaving(at, false);
+    let unmapped = unmap_for_good(at);
     let mut l = leaving();
+    if unmapped == Unmapped::Stays {
+        if let Some(left) = l.views.get_mut(&at) {
+            left.begun = false;
+            left.stays = true;
+        }
+        drop(l);
+        LEFT.notify_all();
+        return Left3::Stays;
+    }
+    // (The page is not there any more: its bit goes before its note.)
+    victory_gpu::title_memory_leaving(at, false);
     l.views.remove(&at);
-    if own {
+    if unmapped == Unmapped::Own {
         l.holes.push(at);
     }
     LEAVES.fetch_sub(1, Ordering::Release);
     drop(l);
     LEFT.notify_all();
-    true
+    Left3::Done
+}
+
+/// What [`leave_now`] did: unmapped the view, found none that was its to
+/// unmap, or could not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left3 {
+    Done,
+    Others,
+    Stays,
 }
 
 /// [`leave_now`] by a thread beside the title.
@@ -286,7 +313,7 @@ fn leave_beside(at: usize) {
     #[cfg(test)]
     PAUSE_BESIDE.pass(at);
     let began = std::time::Instant::now();
-    if leave_now(at) {
+    if leave_now(at) == Left3::Done {
         count(24, began.elapsed().as_micros() as u64);
         count(25, 1);
     }
@@ -326,12 +353,12 @@ fn settle_ahead(wanted: &[(usize, Option<Slice>)]) {
         BESIDE.1.notify_all();
     }
     for &at in &asked {
-        if leave_now(at) {
+        if leave_now(at) == Left3::Done {
             count(16, 1);
         }
     }
     let mut l = leaving();
-    while asked.iter().any(|at| l.views.contains_key(at)) {
+    while asked.iter().any(|at| l.views.get(at).is_some_and(|left| left.begun)) {
         l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -347,25 +374,27 @@ fn shows_page(slice: &Slice) -> (usize, usize) {
 fn settle(physical: &mut Physical, base: usize, len: usize) {
     if LEAVES.load(Ordering::Acquire) != 0 && len != 0 {
         let (first, end) = (base - base % PAGE, base.saturating_add(len));
-        // (By the address for a few pages, by what leaves for many.)
-        let there = |l: &Leaving| {
-            if end - first <= 64 * PAGE {
-                (first..end).step_by(PAGE).find(|at| l.views.contains_key(at))
-            } else {
-                l.views.keys().copied().find(|at| (first..end).contains(at))
-            }
-        };
+        // (By the address for a few pages, by what leaves for many; not those
+        // Windows would not unmap just now.)
+        let mut stay: Vec<usize> = Vec::new();
         loop {
             let mut l = leaving();
-            let Some(at) = there(&l) else { break };
+            let there = if end - first <= 64 * PAGE {
+                (first..end).step_by(PAGE).find(|at| l.views.contains_key(at) && !stay.contains(at))
+            } else {
+                l.views.keys().copied().find(|at| (first..end).contains(at) && !stay.contains(at))
+            };
+            let Some(at) = there else { break };
             if l.views.get(&at).is_some_and(|left| left.begun) {
                 l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
                 drop(l);
                 continue;
             }
             drop(l);
-            if leave_now(at) {
-                count(16, 1);
+            match leave_now(at) {
+                Left3::Done => count(16, 1),
+                Left3::Stays => stay.push(at),
+                Left3::Others => {}
             }
         }
     }
@@ -624,7 +653,7 @@ thread_local! {
 /// With the GPU side's change of mapping held (no reader in place reads there).
 fn leaves(at: usize, slice: &Slice) {
     victory_gpu::title_memory_leaving(at, true);
-    leaving().views.insert(at, Left { begun: false, since: std::time::Instant::now(), shows: shows_page(slice) });
+    leaving().views.insert(at, Left { begun: false, stays: false, since: std::time::Instant::now(), shows: shows_page(slice) });
     LEAVES.fetch_add(1, Ordering::Release);
     LEAVES_NOW.with_borrow_mut(|l| l.push(at));
     count(15, 1);
@@ -875,7 +904,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                 own |= e.own;
                 if e.mapped {
                     victory_gpu::title_memory_soft(at, PAGE, false);
-                    own = unmap_view(at);
+                    own = unmap_or_leave(at, &e.slice);
                     count(6, 1);
                 }
             }
@@ -940,9 +969,83 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
     }
 }
 
+/// What became of a view that was to be unmapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unmapped {
+    /// Its placeholder is the page's own now.
+    Own,
+    /// There is no view at the address (any more).
+    Gone,
+    /// Windows would not: the view is there, and no access to it is allowed.
+    Stays,
+}
+
+/// Unmaps the view at `at`, trying a few times; if it cannot be, it is made
+/// untouchable and that is said: the title would find the old page there
+/// otherwise, and go on with its bytes.
+fn unmap_for_good(at: usize) -> Unmapped {
+    use windows_sys::Win32::System::Memory::{
+        MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualProtect, VirtualQuery,
+    };
+    let mut error = std::io::Error::from_raw_os_error(0);
+    for k in 0..3 {
+        if k > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if unmap_view(at) {
+            return Unmapped::Own;
+        }
+        error = std::io::Error::last_os_error();
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n != 0 && info.Type != MEM_MAPPED {
+            return Unmapped::Gone;
+        }
+    }
+    let mut old = 0;
+    // SAFETY: a view of ours that nothing is to read or write any more.
+    let barred = unsafe { VirtualProtect(at as *const _, PAGE, PAGE_NOACCESS, &mut old) } != 0;
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            at = format_args!("{at:#x}"),
+            %error,
+            barred,
+            "a view the title unmapped could not be unmapped: tried again by who maps there; until then an access there faults"
+        );
+    }
+    Unmapped::Stays
+}
+
+/// [`unmap_for_good`], under the locks of a call of the title's, of the view at
+/// `at` (of `slice`): whether the placeholder is the page's own now. One that
+/// cannot be unmapped is noted as a view that leaves.
+fn unmap_or_leave(at: usize, slice: &Slice) -> bool {
+    let unmapped = unmap_for_good(at);
+    if unmapped == Unmapped::Stays {
+        victory_gpu::title_memory_leaving(at, true);
+        let left = Left { begun: false, stays: true, since: std::time::Instant::now(), shows: shows_page(slice) };
+        if leaving().views.insert(at, left).is_none() {
+            LEAVES.fetch_add(1, Ordering::Release);
+        }
+    }
+    unmapped == Unmapped::Own
+}
+
 /// Unmaps the view a fault mapped at `at`, leaving its placeholder: whether
 /// that is the page's own now.
 fn unmap_view(at: usize) -> bool {
+    #[cfg(test)]
+    if let Some(left) = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&at)
+        && *left > 0
+    {
+        *left -= 1;
+        return false;
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
     };
@@ -986,7 +1089,7 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
                 table.remove(&at).map(|mut e| {
                     if e.mapped {
                         victory_gpu::title_memory_soft(at, PAGE, false);
-                        e.own = unmap_view(at);
+                        e.own = unmap_or_leave(at, &e.slice);
                         count(6, 1);
                     }
                     victory_gpu::title_memory_soft(at, PAGE, false);
@@ -1235,6 +1338,10 @@ fn map_now(page: usize) -> bool {
         drop(table);
         std::thread::yield_now();
     };
+    // A view before it that could not be unmapped: once more.
+    if LEAVES.load(Ordering::Acquire) != 0 && leaving().views.get(&page).is_some_and(|left| left.stays) {
+        leave_now(page);
+    }
     // From the moment the view is there any thread of the title's may write it,
     // with no fault, and the GPU side is told of the view only after: until it
     // is, what was read of the page at its other addresses is not known to be
@@ -1623,6 +1730,9 @@ impl Drop for Held {
 static PAUSE_MAPPING: Pause = Pause::new();
 #[cfg(test)]
 static PAUSE_LEAVING: Pause = Pause::new();
+/// How many unmappings at an address are refused, as by Windows.
+#[cfg(test)]
+static REFUSED: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
 /// Before a thread beside the title takes a view to unmap it.
 #[cfg(test)]
 static PAUSE_BESIDE: Pause = Pause::new();
@@ -2227,6 +2337,75 @@ mod tests {
         assert_eq!(lost, 0, "of {read}");
         assert!(within(|| (0..N).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// A view Windows will not unmap: nobody waits for it for good, nobody finds
+    /// the old page there, and it goes once Windows lets it.
+    #[test]
+    fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
+        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(2);
+        let (cpu, heap) = (reserve(1), reserve(1));
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(&[*page], 0, &(90 + k as u64).to_le_bytes()));
+        }
+        let refuse = |at: usize, n: u32| REFUSED.lock().unwrap().insert(at, n);
+        let protection = |at: usize| {
+            // SAFETY: plain data the query fills in.
+            unsafe {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                VirtualQuery(at as *const c_void, &mut info, size_of_val(&info));
+                info.Protect
+            }
+        };
+        // SAFETY (both): the table shows it, or it is mapped.
+        let touch = |at: usize| unsafe { word(at).read_volatile() };
+        scatter(cpu, &pages[..1]);
+        assert_eq!(touch(cpu), 90);
+        // Once, twice: done in the same go.
+        refuse(cpu, 2);
+        scatter(cpu, &[0]);
+        assert!(within(|| state(cpu) == MEM_RESERVE && !leaving().views.contains_key(&cpu)));
+        // For longer: the call goes on, the old page is not to be had.
+        scatter(cpu, &pages[..1]);
+        assert_eq!(touch(cpu), 90);
+        refuse(cpu, u32::MAX);
+        scatter(cpu, &[0]);
+        assert!(within(|| protection(cpu) == PAGE_NOACCESS));
+        assert!(!victory_gpu::title_memory_there(cpu, 8));
+        let second = pages[1];
+        let title = std::thread::spawn(move || {
+            let _aside = Aside::of(2);
+            scatter(cpu, &[second]);
+        });
+        assert!(within(|| title.is_finished()), "waits for what never goes");
+        title.join().unwrap();
+        assert_eq!(mapped_at(cpu), Some(false));
+        assert!(!map_now(cpu), "over the old view");
+        assert_eq!(protection(cpu), PAGE_NOACCESS);
+        // It can be unmapped again: by who touches the page.
+        refuse(cpu, 0);
+        assert_eq!(touch(cpu), 91);
+        assert!(!leaving().views.contains_key(&cpu));
+        // A page of the table's own, taken back while Windows refuses.
+        assert_eq!(copies(&[(heap as u64, cpu as u64, PAGE as u64)]), Some(true));
+        assert_eq!(touch(heap), 91);
+        refuse(heap, u32::MAX);
+        assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
+        assert_eq!(protection(heap), PAGE_NOACCESS);
+        refuse(heap, 0);
+        assert_eq!(copies(&[(heap as u64, cpu as u64, PAGE as u64)]), Some(true));
+        assert_eq!(touch(heap), 91);
+        assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
+        scatter(cpu, &[0]);
+        settled();
+        REFUSED.lock().unwrap().clear();
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     /// Pages mapped again while their old views are still to go: those are
