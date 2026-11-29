@@ -1473,7 +1473,7 @@ fn holds_other(view: &View) -> bool {
     let at = placed_address(desc);
     SAME_CHANGED[1].fetch_add(1, Relaxed);
     let Some(texture) = crate::resource::texture_at(at, resource) else { return false };
-    if crate::texture::holds_at(texture, at) != crate::texture::HeldThere::Other {
+    if crate::texture::holds_at(texture, at, 0) != crate::texture::HeldThere::Other {
         return false;
     }
     let n = SAME_CHANGED[2].fetch_add(1, Relaxed);
@@ -3952,12 +3952,27 @@ impl HostHeap {
         let there = match (alike, texture, &current) {
             _ if blind => HeldThere::Unknown,
             (true, ..) if !keep_moved_held() => HeldThere::Same,
-            (_, Some(texture), Some(_)) => crate::texture::holds_at(texture, b),
+            (_, Some(texture), Some(_)) => crate::texture::holds_at(texture, b, crate::resource::first_mip(to)),
             _ => HeldThere::Unknown,
         };
         let kept = there == HeldThere::Same;
         #[cfg(feature = "diagnostics")]
-        keep_said(index, || format!("moved: alike {alike} blind {blind} its copy {} there {there:?}", current.is_some()));
+        keep_said(index, || {
+            let held = current.as_ref().and_then(|c| *c.holds.lock().unwrap_or_else(|e| e.into_inner())).map(|h| h.0);
+            let first = crate::resource::first_mip(to);
+            let (shown, whole) =
+                (crate::resource::placed_bytes_from(resource, first), crate::resource::placed_bytes(resource));
+            // Of what the view shows, at each place: how much can be read, and whether it is the same.
+            let (mut x, mut y) = (vec![0u8; shown.unwrap_or(0) as usize], vec![0u8; shown.unwrap_or(0) as usize]);
+            let got = [(a, &mut x), (b, &mut y)].map(|(at, into)| crate::host::read_there(at as *const u8, into));
+            format!(
+                "moved: alike {alike} blind {blind} its copy {} there {there:?} held from {held:?} shown from {first}, {shown:?} of {whole:?} bytes, \
+                 read {got:?} same {} zeros {}",
+                current.is_some(),
+                x == y,
+                y.iter().all(|&v| v == 0)
+            )
+        });
         if alike && !kept {
             let n = ALIKE_REFUSED[usize::from(current.is_none() || there != HeldThere::Other)].fetch_add(1, Relaxed);
             if n < 16 {
@@ -8027,6 +8042,30 @@ mod tests {
         assert!(shows(1), "the same texture, at the new place");
         // Another texture there, and at both places: what the slot shows is
         // neither's.
+        // Moved to a place with the smaller levels alone, with another texture
+        // where its larger ones would be: the same, as far as the view goes.
+        let small = crate::resource::placed_bytes_from(&resource, 2).unwrap() as usize;
+        assert!(small < bytes);
+        fill(b, 1);
+        let parts = {
+            // SAFETY: as above.
+            let there = unsafe { std::slice::from_raw_parts(b as *const u8, bytes) };
+            vec![(small, crate::texture::digest(&there[..small]))]
+        };
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes((b + small) as *mut u8, 9, bytes - small) };
+        write(5, a, 0);
+        assert!(shows(5));
+        write(5, b, 2);
+        assert!(!shows(5), "what its smaller levels hold is not known");
+        *copy.levels.lock().unwrap() = Some((crate::texture::Digest(1), parts.clone()));
+        write(6, a, 0);
+        write(6, b, 2);
+        assert!(!shows(6), "of another filling");
+        *copy.levels.lock().unwrap() = Some((held, parts));
+        write(7, a, 0);
+        write(7, b, 2);
+        assert!(shows(7), "the same texture, as far as it is there");
         fill(b, 2);
         write(2, b, 0);
         assert!(!shows(2), "another texture");

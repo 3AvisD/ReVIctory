@@ -1197,6 +1197,8 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// The same of its later levels alone ([`HeldLevels`]).
+    pub(crate) levels: std::sync::Arc<HeldLevels>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// Made whole from the store (`crate::texstore`): its levels below the
@@ -1224,6 +1226,13 @@ pub(crate) struct HostTexture {
 /// hash of the title memory it was read from.
 #[cfg(windows)]
 pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+
+/// Of what a host copy was filled with last ([`Holds`], told by its digest
+/// here): the digest of as many bytes from the start as the levels from a
+/// later one on take, for each such number of bytes. The smaller levels lie
+/// first, and a texture the title moves may have only those at its new place.
+#[cfg(windows)]
+pub(crate) type HeldLevels = std::sync::Mutex<Option<(crate::texture::Digest, Vec<(usize, crate::texture::Digest)>)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -3547,6 +3556,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -3577,6 +3587,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),

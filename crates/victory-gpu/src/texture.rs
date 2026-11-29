@@ -56,6 +56,10 @@ pub(crate) struct Staging {
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
+    levels: Arc<crate::resource::HeldLevels>,
+    /// Of what was detiled last, the digests of its later levels
+    /// ([`level_digests`]).
+    parts: Mutex<Vec<(usize, Digest)>>,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
@@ -1468,6 +1472,8 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *self.levels.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (hash, parts));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1810,6 +1816,7 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        *self.parts.lock().unwrap_or_else(|e| e.into_inner()) = level_digests(&self.layout, self.first, tiled);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
         // (Read whole, unless the caller says otherwise after this.)
         let began = self.began.load(std::sync::atomic::Ordering::Relaxed);
@@ -2035,6 +2042,22 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     same
 }
 
+/// The digests of as many bytes of `tiled` (a texture's memory, of its levels
+/// from `first` on) as the levels from each later one on take, the fewest
+/// last; none for one that takes as many as the level before it.
+pub(crate) fn level_digests(layout: &victory_formats::texture::Layout, first: u32, tiled: &[u8]) -> Vec<(usize, Digest)> {
+    let mut out: Vec<(usize, Digest)> = Vec::new();
+    let mut last = tiled.len();
+    for level in first + 1..layout.mips.len() as u32 {
+        let n = layout.bytes_from(level) as usize;
+        if n > 0 && n < last {
+            out.push((n, digest(&tiled[..n])));
+            last = n;
+        }
+    }
+    out
+}
+
 /// What title memory at another place holds against a texture's host copy
 /// ([`holds_at`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2059,7 +2082,12 @@ pub(crate) enum HeldThere {
 /// same digest. A texture the title moved: the old place may be unmapped
 /// already (with soft pages its pages were remapped to the new place), and
 /// the copy holds its bytes all the same.
-pub(crate) fn holds_at(resource: This, address: u64) -> HeldThere {
+///
+/// Of the levels a view there shows, `first` the first of them: a title that
+/// streams its textures moves one to a place with memory for its small levels
+/// alone (the larger ones would be another texture's there), and a copy filled
+/// when the larger ones were there was found to hold other bytes.
+pub(crate) fn holds_at(resource: This, address: u64, first: u32) -> HeldThere {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return HeldThere::Unknown;
     };
@@ -2072,12 +2100,30 @@ pub(crate) fn holds_at(resource: This, address: u64) -> HeldThere {
     let Some(layout) = crate::resource::texture_layout(&desc) else {
         return HeldThere::Unknown;
     };
-    let size = layout.planes[0].layout.bytes_from(from) as usize;
+    let layout = &layout.planes[0].layout;
+    let size = layout.bytes_from(from) as usize;
     if size == 0 {
         return HeldThere::Unknown;
     }
+    let shown = layout.bytes_from(crate::resource::read_from(layout, first)) as usize;
+    let (size, held) = if shown < size && held_levels() {
+        let levels = copy.levels.lock().unwrap_or_else(|e| e.into_inner());
+        match levels.as_ref().filter(|(of, _)| *of == held).and_then(|(_, parts)| parts.iter().find(|p| p.0 == shown)) {
+            Some(&(n, held)) => (n, held),
+            None => (size, held),
+        }
+    } else {
+        (size, held)
+    };
     let mut read = vec![0u8; size];
     held_there(crate::host::read_there(address as *const u8, &mut read), &read, held)
+}
+
+/// Whether a texture moved to a place with fewer of its levels is told by
+/// those alone (`VICTORY_HELD_LEVELS`, on; `0`: by all its copy was filled
+/// with, as before; A/B-able).
+fn held_levels() -> bool {
+    crate::toggled!("VICTORY_HELD_LEVELS")
 }
 
 /// [`holds_at`] once `got` bytes of `read` were there.
@@ -2455,6 +2501,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
+        levels: copy.levels.clone(),
+        parts: Mutex::default(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: total,
         shape: desc.shape(),
