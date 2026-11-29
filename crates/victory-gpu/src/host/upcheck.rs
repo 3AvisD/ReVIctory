@@ -1009,6 +1009,10 @@ mod tests {
             let mut expected: Vec<(usize, Vec<u8>, String)> = Vec::new();
             let mut told = String::new();
             for submission in 0..1 + next(5) {
+                // What a shader of this submission wrote, or a copy of it: a
+                // fill of it reads title memory, where that is only once it
+                // has landed.
+                let mut shaders = [vec![false; ALL], vec![false; ALL], vec![false; ALL]];
                 for _ in 0..next(6) {
                     let (b, at) = (next(3), next(OWN / 64) * 64);
                     let value = next(255) as u8 + 1;
@@ -1024,9 +1028,31 @@ mod tests {
                 if next(3) == 0 {
                     slow.record(&list, 4 + next(12));
                 }
+                let mut last: Option<(usize, usize, usize)> = None;
                 for op in 0..1 + next(10) {
                     let word = |next: &mut dyn FnMut(usize) -> usize| OWN + next((ALL - OWN - 256) / 4) * 4;
-                    match next(5) {
+                    match next(7) {
+                        // A fill of the list's own upload memory, of what
+                        // copies (or nothing) put there.
+                        5 | 6 => {
+                            let (b, n) = (next(2), 4 * (1 + next(32)));
+                            // (Half of them of what the last copy put.)
+                            let (b, at) = match last {
+                                Some((d, to, m)) if next(2) == 0 => (d, to + next(m.saturating_sub(n) / 4 + 1) * 4),
+                                _ => (b, word(&mut next)),
+                            };
+                            if shaders[b][at..at + n].contains(&true) {
+                                continue;
+                            }
+                            let place = expected.len() * 256;
+                            let (buffer, from, data) = list.scratch_at(n as u64).unwrap();
+                            list.defer_fill(data, (made[b].0 + at) as *const u8, n);
+                            // SAFETY: an open list; live buffers.
+                            unsafe { list.list.CopyBufferRegion(&out, place as u64, &buffer, from, n as u64) };
+                            let mut want = model[b][at..at + n].to_vec();
+                            want.truncate(n);
+                            expected.push((place, want, format!("s{submission} op{op}: fill of {b}+{at:#x} {n:#x}")));
+                        }
                         0 | 1 => {
                             let (d, s) = (next(2), next(3));
                             let n = 4 * (1 + next(64));
@@ -1038,6 +1064,9 @@ mod tests {
                             assert!(list.place_copy(made[d].0 + to, made[s].0 + from, n), "done in the list");
                             let bytes = model[s][from..from + n].to_vec();
                             model[d][to..to + n].copy_from_slice(&bytes);
+                            let of_shaders = shaders[s][from..from + n].to_vec();
+                            shaders[d][to..to + n].copy_from_slice(&of_shaders);
+                            last = Some((d, to, n));
                             told += &format!("\n  s{submission} op{op}: copy {d}+{to:#x} <- {s}+{from:#x} {n:#x}");
                         }
                         2 => {
@@ -1048,6 +1077,7 @@ mod tests {
                             shadow.gpu_writes(&list, (*start + at) as u64, n as u64);
                             write(host, &list, shadow, at, &vec![value; n]);
                             model[b][at..at + n].fill(value);
+                            shaders[b][at..at + n].fill(true);
                             told += &format!("\n  s{submission} op{op}: shader {b}+{at:#x} {n:#x} = {value:#x}");
                         }
                         _ => {
@@ -1187,6 +1217,55 @@ mod tests {
         if let Some(said) = host.log_messages() {
             eprintln!("{said}");
         }
+    }
+
+    /// A list that copies constants into a buffer flights in the air may
+    /// write and draws with them, over and over: its submission waits for none
+    /// of those flights, and the fill has the copy's bytes. Without
+    /// `VICTORY_PLACED_THROUGH` (the control) every one waits for them.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 VICTORY_PLACED_ORDER=1 and a process of its own"]
+    fn a_fill_behind_a_copy_of_its_list_waits_for_no_flight() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9600, true, LEN);
+        let slow = Slow::new(host);
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        const D: usize = 0x10000;
+        let (mut in_the_air, mut lists) = (0, Vec::new());
+        for round in 0..8u8 {
+            title[0..256].fill(2 * round + 1);
+            title[256..512].fill(2 * round + 2);
+            let ahead = host.new_list().unwrap();
+            slow.record(&ahead, 40);
+            assert!(ahead.place_copy(start + D, start, 256));
+            ahead.close();
+            let sent = host.execute_own(&ahead);
+            let list = host.new_list().unwrap();
+            assert!(list.place_copy(start + D, start + 256, 256));
+            // (Half of them of a part of it, behind a copy to other bytes.)
+            let (at, n) = if round % 2 == 0 { (0, 256) } else { (64, 128) };
+            assert!(list.place_copy(start + D + 256, start, 64));
+            let (buffer, data) = list.upload(host, 256).unwrap();
+            list.defer_fill_buffer(&buffer, data, (start + D + at) as *const u8, n);
+            list.close();
+            host.execute_own(&list);
+            in_the_air += usize::from(super::super::submissions().1 < sent);
+            settle_now(WHY_SYNC);
+            // SAFETY: the list's upload memory, filled.
+            let got = unsafe { std::slice::from_raw_parts(data, n) };
+            assert!(got.iter().all(|&b| b == 2 * round + 2), "round {round}: {got:?}");
+            assert!(title[D..D + 256].iter().all(|&b| b == 2 * round + 2), "round {round}: in title memory");
+            lists.extend([ahead, list]);
+        }
+        let on = std::env::var_os("VICTORY_PLACED_THROUGH").is_none_or(|v| v != "0");
+        eprintln!("submitted with the flight before still in the air: {in_the_air} of 8");
+        assert_eq!(in_the_air, if on { 8 } else { 0 });
     }
 
     /// Declared writes beside the title's own, in the same 64 KiB pieces and

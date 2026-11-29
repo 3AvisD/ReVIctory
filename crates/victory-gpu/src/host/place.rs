@@ -47,8 +47,93 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and fills taken out of a
+/// copy's source ([`Sources`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether a fill of upload memory behind a copy at its place in the same
+/// list, all of whose bytes that copy put, takes them from the copy's source
+/// (`VICTORY_PLACED_THROUGH`, on; `0`: from where the copy puts them, as
+/// before).
+///
+/// A list of the title's copies a block of constants (0xb0 to 0x2160 bytes)
+/// into a buffer and draws with it: the fill of the constants stands behind
+/// the copy, in one list. The copy's destination is declared written by the
+/// card while any flight that copied there is in the air, so the fill could
+/// not be done on the CPU; and it could not be done on the card either, which
+/// does such steps in front of the lists (`card_steps`: "a copy at its place
+/// in a list writes what it reads"; a submission is only cut between lists,
+/// `VICTORY_PLACED_ORDER`). So the submitting thread stood until every flight
+/// had landed: 1.4 times a second, 16 to 32 ms each, 11 s of the 375 of
+/// play-20261128-170540 (the largest of its waits; "a copy at its place in a
+/// list" in the frame lines).
+///
+/// Why they are the same bytes: the copy is done in title memory at its place
+/// among the submission's steps (once no flight may write source or
+/// destination, waited for if a step reads the destination), so a fill behind
+/// it reads there what the copy's source held a moment before. The list's
+/// steps run in order, and [`Sources`] forgets a copy as soon as a later step
+/// of the list writes any of its source or destination in title memory; what
+/// shaders write there in the list reaches title memory when it has landed,
+/// behind both. A source flights may write keeps the fill waiting, or takes it
+/// to the card, as any fill of that memory.
+fn through() -> bool {
+    crate::toggled!("VICTORY_PLACED_THROUGH")
+}
+
+fn meet(a: usize, n: usize, b: usize, m: usize) -> bool {
+    a < b + m && b < a + n
+}
+
+/// A list's copies at their place (destination, source, bytes; the oldest
+/// first) that nothing the list does in title memory since has touched.
+#[derive(Default)]
+pub(super) struct Sources(Vec<(usize, usize, usize)>);
+
+impl Sources {
+    /// The list writes title memory at `[at, at + len)`.
+    pub(super) fn written(&mut self, at: usize, len: usize) {
+        if !self.0.is_empty() {
+            self.0.retain(|&(dst, src, n)| !meet(dst, n, at, len) && !meet(src, n, at, len));
+        }
+    }
+
+    /// The list may write title memory anywhere.
+    pub(super) fn gone(&mut self) {
+        self.0.clear();
+    }
+
+    /// The list copies at its place.
+    fn copied(&mut self, dst: usize, src: usize, len: usize) {
+        self.written(dst, len);
+        // (What its source was copied from, if that was all a copy's: then
+        // that stands for it.)
+        let from = self.from(src, len).unwrap_or(src);
+        if !meet(dst, len, src, len) && !meet(dst, len, from, len) {
+            self.0.push((dst, from, len));
+        }
+    }
+
+    /// Where `[src, src + len)` was copied from, if one copy put all of it.
+    fn from(&self, src: usize, len: usize) -> Option<usize> {
+        let &(dst, from, n) = self.0.iter().rev().find(|&&(dst, _, n)| meet(dst, n, src, len))?;
+        (dst <= src && src + len <= dst + n).then(|| from + (src - dst))
+    }
+
+    /// Where a fill of `[src, src + len)` takes its bytes.
+    pub(super) fn of(&self, src: usize, len: usize) -> usize {
+        if self.0.is_empty() || len == 0 || !through() {
+            return src;
+        }
+        match self.from(src, len) {
+            Some(from) => {
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+                from
+            }
+            None => src,
+        }
+    }
+}
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -303,6 +388,12 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
+        // (Memory only the GPU uses holds nothing for a fill on the CPU.)
+        if crate::watch::gpu_only(src, src + len) {
+            deferred.placed.written(dst, len);
+        } else {
+            deferred.placed.copied(dst, src, len);
+        }
         deferred.title_written();
         self.changed_something();
         true
@@ -341,6 +432,85 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Copies at their place, copies on the CPU and fills in random order
+    /// over a small memory: what a fill takes is what stands where it asks.
+    /// `told`: whether the copies' list is told of what is written.
+    /// How many fills took a copy's source, and how many of them wrong.
+    fn fills_and_copies(told: bool) -> (usize, usize) {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let (mut taken, mut wrong) = (0, 0);
+        for _ in 0..2000 {
+            let mut memory: Vec<u32> = (0..256).map(|i| i as u32).collect();
+            let mut sources = Sources::default();
+            for _ in 0..12 {
+                let n = 1 + next(24);
+                let (a, b) = (next(256 - n), next(256 - n));
+                match next(4) {
+                    0 | 1 if !meet(a, n, b, n) => {
+                        memory.copy_within(b..b + n, a);
+                        sources.copied(a, b, n);
+                    }
+                    2 => {
+                        (a..a + n).for_each(|k| memory[k] = 1000 + next(1000) as u32);
+                        if told {
+                            sources.written(a, n);
+                        }
+                    }
+                    _ => {
+                        if let Some(from) = sources.from(a, n) {
+                            taken += 1;
+                            wrong += usize::from(memory[from..from + n] != memory[a..a + n]);
+                        }
+                    }
+                }
+            }
+        }
+        (taken, wrong)
+    }
+
+    #[test]
+    fn a_fill_out_of_a_copys_source_has_the_copys_bytes() {
+        let (taken, wrong) = fills_and_copies(true);
+        assert!(taken > 300, "{taken}");
+        assert_eq!(wrong, 0);
+        // The control: not told of what is written, it goes wrong.
+        assert!(fills_and_copies(false).1 > 10);
+    }
+
+    #[test]
+    fn only_a_fill_of_one_copys_bytes_goes_through_it() {
+        let mut s = Sources::default();
+        assert_eq!(s.from(0x1000, 0x10), None);
+        s.copied(0x1000, 0x8000, 0x100);
+        assert_eq!(s.from(0x1000, 0x100), Some(0x8000));
+        assert_eq!(s.from(0x1010, 0x20), Some(0x8010));
+        assert_eq!(s.from(0x10f0, 0x20), None, "half of it");
+        assert_eq!(s.from(0x0ff0, 0x20), None);
+        // Two copies side by side: a fill over both is neither's.
+        s.copied(0x1100, 0x9000, 0x100);
+        assert_eq!(s.from(0x10f0, 0x20), None);
+        // A copy of a copy: the first one's source.
+        s.copied(0x2000, 0x1020, 0x10);
+        assert_eq!(s.from(0x2000, 0x10), Some(0x8020));
+        // The source of it written: only what was copied before is known.
+        s.written(0x8020, 4);
+        assert_eq!((s.from(0x1000, 0x10), s.from(0x2000, 0x10)), (None, None));
+        assert_eq!(s.from(0x1100, 0x10), Some(0x9000));
+        s.gone();
+        assert_eq!(s.from(0x1100, 0x10), None);
+        // Onto itself: not kept.
+        s.copied(0x3000, 0x3080, 0x100);
+        assert_eq!(s.from(0x3000, 0x10), None);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
