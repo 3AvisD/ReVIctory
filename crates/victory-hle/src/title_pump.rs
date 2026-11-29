@@ -30,7 +30,16 @@
 //!   on the main thread, when the title makes its job list.
 //! - `VICTORY_TITLE_PUMP_WHY` (diagnostics builds: on with
 //!   `VICTORY_TITLE_PUMP_RETIRE` unless `0`, with `1` in any case): why the
-//!   first list waits, at every pass.
+//!   first list waits, at every pass; how many lists a pass issues and what
+//!   ends it (a call of ours in front of the pump's own retire, where its
+//!   issuing ends whatever ended it); and who holds the ring's lock and in
+//!   which call of ours, looked at a thousand times a second.
+//!
+//! A pass has no bound of its own: it issues the waiting lists in order, each
+//! with a scope of the ring's (so the lock is tried once for each), until none
+//! is left, one is not due, one lowers a texture whose pages a batch not seen
+//! done writes (lists that only raise are not asked about that), or a scope is
+//! refused: the lock not got, or the ring's slots or bytes used up.
 //!
 //! What is called and read (game_scarlett_master.exe 1.0.2.1, image offsets;
 //! the sites and the functions' first bytes are compared before anything is
@@ -142,7 +151,9 @@ fn switches() -> Switches {
 /// What is to be patched in, for the launcher; nothing without a switch.
 pub fn asked() -> victory_loader::stream_pump::Asked {
     let s = switches();
+    DOING.store(s.why, Relaxed);
     victory_loader::stream_pump::Asked {
+        issued: s.why.then_some(issued_point as extern "system" fn()),
         pump: (s.poll || s.wait_us > 0 || s.why).then_some(pump_point as extern "system" fn()),
         maker: s.mid.then_some(maker_point as extern "system" fn()),
     }
@@ -325,6 +336,34 @@ unsafe fn marked_by(title: &Title, ranges: &[(u64, u64)]) -> Option<Why> {
     }
 }
 
+/// The waiting lists in order, as they can be told apart later: where each
+/// lies, its entries' end and the frame it is due at. (A list issued can be
+/// let go, made again and wait again before the next look; its entries then
+/// end elsewhere in their ring.)
+///
+/// # Safety
+/// Under the pump's lock.
+unsafe fn waiting(base: usize) -> Vec<(usize, u32, u32)> {
+    let mut all = Vec::new();
+    // SAFETY: as the caller says; the title's own chain.
+    unsafe {
+        let mut list = u64_at(base + LISTS_WAITING) as usize;
+        while list != 0 && all.len() < LISTS {
+            all.push((list, u32_at(list + LIST_END), u32_at(list + LIST_DUE)));
+            list = u64_at(list) as usize;
+        }
+    }
+    all
+}
+
+/// How many of `before` are gone from the front of `now`.
+fn issued_of(before: &[(usize, u32, u32)], now: &[(usize, u32, u32)]) -> usize {
+    match now.first() {
+        Some(first) => before.iter().position(|l| l == first).unwrap_or(before.len()),
+        None => before.len(),
+    }
+}
+
 /// Why the first waiting list would not be issued now.
 ///
 /// # Safety
@@ -421,6 +460,110 @@ static FIRST: AtomicUsize = AtomicUsize::new(0);
 static STAYED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 const LOCK_HELD: usize = 12;
+/// What ended a pass, beside [`slot`]'s: the scope was refused, and nothing is
+/// in the list's way by the time we look.
+const LOCK_GONE: usize = 13;
+
+/// What passes did, since the line: passes that issued none, one, two or more,
+/// the most; lists made (seen to have come between a pass's end and the next
+/// one's start) and issued; what ended the passes, in [`slot`]'s order.
+static BY_ISSUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
+static LISTS_OUT: AtomicU64 = AtomicU64::new(0);
+static ENDS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// The same for those that issued one list or more.
+static ENDS_AFTER: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// The waiting lists as the pass under way found them, and as the last one
+/// left them (only the pass touches it, under the pump's lock).
+static CHAIN: std::sync::Mutex<[Vec<(usize, u32, u32)>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+
+/// What a thread does in a call of the title's to us, for [`HELD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doing {
+    Scatter = 1,
+    CopyMappings = 2,
+    Enqueue = 3,
+    Submit = 4,
+    Status = 5,
+}
+
+const DOING_NAMES: [&str; 6] =
+    ["its own code", "mapping pages (XMemMapPhysicalPagesScatter)", "copying page mappings", "enqueueing", "submitting", "asking for a status"];
+
+/// Whether calls are noted ([`doing`]).
+static DOING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// By thread (its id's low bits): its id and, from bit 32, what it does.
+static INSIDE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Until this goes, the thread does what it said.
+pub(crate) struct Inside(Option<u32>);
+
+fn place(thread: u32) -> &'static AtomicU64 {
+    &INSIDE[(thread / 4) as usize % INSIDE.len()]
+}
+
+/// Notes what this thread does now, if somebody looks (diagnostics).
+pub(crate) fn doing(what: Doing) -> Inside {
+    if !DOING.load(Relaxed) {
+        return Inside(None);
+    }
+    // SAFETY: a plain query.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    place(thread).store(u64::from(thread) | (what as u64) << 32, Relaxed);
+    Inside(Some(thread))
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0 {
+            place(thread).store(0, Relaxed);
+        }
+    }
+}
+
+/// What `thread` does now.
+fn does(thread: u32) -> usize {
+    let word = place(thread).load(Relaxed);
+    if word as u32 == thread { ((word >> 32) as usize).min(DOING_NAMES.len() - 1) } else { 0 }
+}
+
+/// Looks at the ring's lock since the line, and those that found it held, by
+/// what its owner did; the longest it was held by one thread without a look
+/// that found it free (microseconds), and in what that thread was at most of
+/// those looks.
+static LOOKS: AtomicU64 = AtomicU64::new(0);
+static HELD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LONGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Looks at the lock's word about a thousand times a second.
+fn watch_lock(base: usize) {
+    let mut hold: Option<(u32, Instant, [u32; 6])> = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(1));
+        // SAFETY: a global of the title's, found where the probe compared the
+        // code that names it.
+        let word = unsafe { u64_at(base + RING_LOCK) };
+        let owner = (word >> 32) as u32;
+        LOOKS.fetch_add(1, Relaxed);
+        if owner == u32::MAX || owner == 0 {
+            hold = None;
+            continue;
+        }
+        let what = does(owner);
+        HELD[what].fetch_add(1, Relaxed);
+        let h = match &mut hold {
+            Some(h) if h.0 == owner => h,
+            other => other.insert((owner, Instant::now(), [0; 6])),
+        };
+        h.2[what] += 1;
+        let us = h.1.elapsed().as_micros() as u64;
+        if us > LONGEST[0].load(Relaxed) {
+            let most = (0..6).max_by_key(|&i| h.2[i]).unwrap_or(0);
+            LONGEST[0].store(us, Relaxed);
+            LONGEST[1].store(most as u64, Relaxed);
+        }
+    }
+}
 
 fn slot(why: &Why) -> usize {
     match *why {
@@ -507,6 +650,17 @@ extern "system" fn pump_point() {
     // pump, whose site and callees were compared before it was patched.
     unsafe {
         PASSES.fetch_add(1, Relaxed);
+        if s.why {
+            static WATCH: std::sync::Once = std::sync::Once::new();
+            WATCH.call_once(|| {
+                let _ = std::thread::Builder::new().name("victory-ring-lock".into()).spawn(move || watch_lock(base));
+            });
+            let now = waiting(base);
+            let mut chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+            let left = chain[1].len() - issued_of(&chain[1], &now);
+            LISTS_MADE.fetch_add(now.len().saturating_sub(left) as u64, Relaxed);
+            chain[0] = now;
+        }
         let first = u64_at(base + LISTS_WAITING) as usize;
         let due = first != 0 && u32_at(base + FRAME) >= u32_at(first + LIST_DUE);
         let stays = first != 0 && FIRST.swap(first, Relaxed) == first;
@@ -578,6 +732,40 @@ extern "system" fn pump_point() {
     }
 }
 
+/// What the pump calls where its issuing has ended, its lock held.
+extern "system" fn issued_point() {
+    let Some(base) = crate::runtime::main_image() else { return };
+    // SAFETY: as in `pump_point`.
+    unsafe {
+        let now = waiting(base);
+        let mut chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+        let issued = issued_of(&chain[0], &now);
+        LISTS_OUT.fetch_add(issued as u64, Relaxed);
+        BY_ISSUED[issued.min(2)].fetch_add(1, Relaxed);
+        BY_ISSUED[3].fetch_max(issued as u64, Relaxed);
+        let end = match now.first() {
+            None => 0,
+            Some(first) if u32_at(base + FRAME) < first.2 => 1,
+            Some(_) => {
+                let mut scope: Scope = [0; 4];
+                if try_lock(base, &mut scope) {
+                    let why = why(&Title::new(base));
+                    unlock(base, &mut scope);
+                    if why == Why::Free { LOCK_GONE } else { slot(&why) }
+                } else {
+                    note_owner(u64_at(base + RING_LOCK));
+                    LOCK_HELD
+                }
+            }
+        };
+        ENDS[end].fetch_add(1, Relaxed);
+        if issued > 0 {
+            ENDS_AFTER[end].fetch_add(1, Relaxed);
+        }
+        chain[1] = now;
+    }
+}
+
 /// What the job list maker calls first, on the main thread.
 extern "system" fn maker_point() {
     let Some(base) = crate::runtime::main_image() else { return };
@@ -640,6 +828,36 @@ pub(crate) fn line() -> Option<String> {
         let all: Vec<(u64, &str)> = REASONS[which].iter().map(take).zip(REASON_NAMES).filter(|r| r.0 > 0).collect();
         if all.is_empty() { "-".to_owned() } else { all.iter().map(|(n, name)| format!("{name} {n}")).collect::<Vec<_>>().join(", ") }
     };
+    let ends = |of: &[AtomicU64; 14]| {
+        let names = |i: usize| if i == LOCK_GONE { "the ring's lock, free again when looked at" } else { REASON_NAMES[i] };
+        let all: Vec<String> = of.iter().enumerate().map(|(i, n)| (i, take(n))).filter(|e| e.1 > 0).map(|(i, n)| format!("{} {n}", names(i))).collect();
+        if all.is_empty() { "-".to_owned() } else { all.join(", ") }
+    };
+    let by: [u64; 4] = std::array::from_fn(|i| take(&BY_ISSUED[i]));
+    let looks = take(&LOOKS);
+    let held: Vec<String> = HELD
+        .iter()
+        .map(take)
+        .zip(DOING_NAMES)
+        .filter(|h| h.0 > 0)
+        .map(|(n, name)| format!("{name} {:.1}%", n as f64 * 100.0 / looks.max(1) as f64))
+        .collect();
+    let (hold, hold_in) = (take(&LONGEST[0]), take(&LONGEST[1]));
+    let lists = format!(
+        "; job lists since the last line: {} made, {} issued; passes that issued none {}, one {}, two or more {} (most {}); what ended them: {}; those that had issued some: {}; \
+         the ring's lock held at {looks} looks by a thread in: {}; held {:.1} ms in a row at most (looked at each ms), mostly in {}",
+        take(&LISTS_MADE),
+        take(&LISTS_OUT),
+        by[0],
+        by[1],
+        by[2],
+        by[3],
+        ends(&ENDS),
+        ends(&ENDS_AFTER),
+        if held.is_empty() { "-".to_owned() } else { held.join(", ") },
+        hold as f64 / 1e3,
+        DOING_NAMES[hold_in as usize % DOING_NAMES.len()],
+    );
     Some(format!(
         "{passes} passes; the ring's lock got at the first try {got}, after a wait {waited}, not at all {not} (waits {us} us, longest {longest}), \
          its owners then: {}; batches found done by our poll {} ({} with no list issued); by the main thread's {} ({} tries found the lock held); \
@@ -656,7 +874,7 @@ pub(crate) fn line() -> Option<String> {
         LAST_BUSY[1].load(Relaxed),
         LAST_SLOTS[0].load(Relaxed),
         LAST_SLOTS[1].load(Relaxed),
-    ))
+    ) + &lists)
 }
 
 #[cfg(test)]
@@ -731,11 +949,15 @@ mod tests {
         fake.put(RING_FREE, 16u8);
         fake.put(RING_BATCH_SLOTS, 0x200u32);
         assert_eq!(now(), Why::Nothing);
+        // SAFETY: as above.
+        assert_eq!(unsafe { waiting(base) }, []);
 
         // A list of one entry that lowers a texture from 5 levels to 4.
         let list = fake.room(0x98 / 8);
         fake.put(LISTS_WAITING, list as u64);
         set(list + LIST_DUE, 12u32);
+        // SAFETY: as above.
+        assert_eq!(unsafe { waiting(base) }, [(list, 0, 12)]);
         fake.put(FRAME, 11u32);
         assert_eq!(now(), Why::NotDue);
         fake.put(FRAME, 12u32);
@@ -828,6 +1050,33 @@ mod tests {
         set(pages, 0x42u32 | 2 << 21);
         assert_eq!(now(), Why::BusyUnknown);
         assert_ne!(slot(&busy(true, Holder::Unseen)), slot(&busy(false, Holder::Unseen)));
+    }
+
+    #[test]
+    fn a_pass_is_told_by_the_lists_it_leaves() {
+        let l = |at: usize, end: u32| (at, end, 0);
+        let before = [l(1, 5), l(2, 6), l(3, 7)];
+        assert_eq!(issued_of(&before, &before), 0);
+        assert_eq!(issued_of(&before, &before[2..]), 2);
+        assert_eq!(issued_of(&before, &[]), 3);
+        assert_eq!(issued_of(&before, &[l(3, 7), l(4, 8)]), 2);
+        // Issued, let go, made again and waiting: not the list it was.
+        assert_eq!(issued_of(&before, &[l(1, 9)]), 3);
+        assert_eq!(issued_of(&[], &before), 0);
+    }
+
+    #[test]
+    fn what_a_thread_does_is_told_while_it_does_it() {
+        // SAFETY: a plain query.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        assert!(doing(Doing::Submit).0.is_none(), "nobody looks");
+        DOING.store(true, Relaxed);
+        let inside = doing(Doing::Submit);
+        assert_eq!(DOING_NAMES[does(me)], "submitting");
+        assert_eq!(does(me + 4 * INSIDE.len() as u32), 0, "another thread in the same place");
+        drop(inside);
+        assert_eq!(does(me), 0);
+        DOING.store(false, Relaxed);
     }
 
     #[test]

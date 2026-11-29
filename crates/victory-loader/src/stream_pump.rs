@@ -116,6 +116,18 @@ pub const CALLED: [(usize, &[u8]); 5] = [
     (0x4fd_2940, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0x37, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x0d, 0x80, 0xb1, 0xe4, 0x04]),
 ];
 
+/// Where the pump's issuing ends, whatever ended it (+0x4fd240a): its call of
+/// the retire, and the bytes around it: `mov rax, [waiting] ; test rax, rax ;
+/// setne cl ; test bl, cl ; jne (the next list) ; call retire ; mov r15,
+/// [retiring]`.
+pub const ISSUED_AT: usize = 0x4fd_23f5;
+pub const ISSUED_WINDOW: [u8; 33] = [
+    0x48, 0x8b, 0x05, 0x0c, 0xb4, 0xc6, 0x04, 0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc1, 0x84, 0xcb, 0x0f, 0x85, 0x10, 0xff, 0xff, 0xff,
+    0xe8, 0x11, 0xfb, 0x14, 0xfb, 0x4c, 0x8b, 0x3d, 0x12, 0xb4, 0xc6, 0x04,
+];
+/// The call's offset in them.
+const ISSUED_SITE: usize = 21;
+
 /// The job list maker and its first bytes: `push rsi ; push rbx ; sub rsp,
 /// 38h` (6 bytes, replaced), then `cmp word [...], 0`.
 pub const MAKER_AT: usize = 0x1b_2bc0;
@@ -175,11 +187,23 @@ fn maker_stub(stub: usize, function: usize, callback: usize) -> Option<Vec<u8>> 
     Some(code)
 }
 
-/// What is to be run of ours: `pump` in the pump's site, `maker` at the
-/// entry of the job list maker.
+/// Where the issuing ends: `sub rsp, 28h ; mov rax, callback ; call rax ; add
+/// rsp, 28h ; jmp retire` (the pump's own call of the retire, which returns to
+/// the pump; volatile registers are dead at a call without arguments).
+fn issued_stub(stub: usize, callback: usize, retire: usize) -> Option<Vec<u8>> {
+    let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0xb8];
+    code.extend((callback as u64).to_le_bytes());
+    code.extend([0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0xe9]);
+    code.extend(rel(stub + code.len() + 4, retire)?);
+    Some(code)
+}
+
+/// What is to be run of ours: `pump` in the pump's site, `issued` where its
+/// issuing ends, `maker` at the entry of the job list maker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Asked {
     pub pump: Option<extern "system" fn()>,
+    pub issued: Option<extern "system" fn()>,
     pub maker: Option<extern "system" fn()>,
 }
 
@@ -230,6 +254,45 @@ unsafe fn apply_maker(base: usize, size: usize, at: usize, callback: extern "sys
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
         if let Err(why) = write_code(function, &jump) {
+            return Patched::Failed(why);
+        }
+    }
+    Patched::Done
+}
+
+/// Has the call at `window[site]` (at `at` in the image) go to `callback`
+/// first; `retire` is what it calls.
+///
+/// # Safety
+/// As [`apply`]; `callback` does not unwind.
+#[cfg(windows)]
+unsafe fn apply_issued(base: usize, size: usize, at: usize, window: &[u8], site: usize, retire: usize, callback: extern "system" fn()) -> Patched {
+    use crate::constant_ring::{matches, write_code};
+    let call = window.get(site..site + 5).filter(|c| c[0] == 0xe8);
+    let calls = call.map(|c| (at + site + 5) as i64 + i64::from(i32::from_le_bytes([c[1], c[2], c[3], c[4]])));
+    if calls != Some(retire as i64) {
+        return Patched::Failed("the window's site is not a call of the retire");
+    }
+    // SAFETY: as the caller says.
+    match unsafe { matches(base, size, at, window) } {
+        Err(why) => return Patched::Failed(why),
+        Ok(false) => return Patched::Differs,
+        Ok(true) => {}
+    }
+    let site = base + at + site;
+    let Some(stub) = crate::console_insn::near(site) else {
+        return Patched::Failed("no room for code near the title's");
+    };
+    let (Some(code), Some(to_stub)) = (issued_stub(stub, callback as usize, base + retire), rel(site + 5, stub)) else {
+        return Patched::Failed("out of reach");
+    };
+    let mut call = vec![0xe8];
+    call.extend(to_stub);
+    // SAFETY: our own fresh code memory, which nothing runs yet; then the
+    // site's call (one whole instruction, compared above).
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+        if let Err(why) = write_code(site, &call) {
             return Patched::Failed(why);
         }
     }
@@ -310,7 +373,7 @@ unsafe fn called_there(base: usize, size: usize) -> Result<(), usize> {
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, asked: Asked) {
     let mut asked = asked;
-    if asked.pump.is_some() || asked.maker.is_some() {
+    if asked.pump.is_some() || asked.maker.is_some() || asked.issued.is_some() {
         // SAFETY: as the caller says.
         if let Err(at) = unsafe { called_there(base, size) } {
             let site = format_args!("{at:#x}");
@@ -324,6 +387,14 @@ pub unsafe fn apply_asked(base: usize, size: usize, asked: Asked) {
         match unsafe { apply_maker(base, size, MAKER_AT, maker) } {
             Patched::Done => tracing::info!(%site, "texture streaming: the title's job list maker at title+site polls the batch ring first (VICTORY_TITLE_POLL_MID)"),
             other => tracing::warn!(%site, ?other, "texture streaming: job list maker not patched"),
+        }
+    }
+    if let Some(issued) = asked.issued {
+        let site = format_args!("{:#x}", ISSUED_AT + ISSUED_SITE);
+        // SAFETY: as the caller says.
+        match unsafe { apply_issued(base, size, ISSUED_AT, &ISSUED_WINDOW, ISSUED_SITE, TITLE.retire_at, issued) } {
+            Patched::Done => tracing::info!(%site, "texture streaming: the title's level pump at title+site calls code of ours where its issuing ends (VICTORY_TITLE_PUMP_WHY)"),
+            other => tracing::warn!(%site, ?other, "texture streaming: the end of the level pump's issuing not patched"),
         }
     }
     if let Some(pump) = asked.pump {
@@ -456,6 +527,47 @@ mod tests {
             image[CALLED[3].0 + 2] ^= 1;
             assert_eq!(called_there(image.as_ptr() as usize, image.len()), Err(CALLED[3].0));
             assert_eq!(called_there(image.as_ptr() as usize, 0x1000), Err(CALLED[0].0));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_retires_call_comes_to_ours_first() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn ended() {
+            ENDED.fetch_add(format!("{:?}", 1.5f64).len() as u32 / 3, Relaxed);
+        }
+        // The title's own site calls the title's retire.
+        let w = ISSUED_WINDOW;
+        let s = ISSUED_SITE;
+        let to = (ISSUED_AT + s + 5) as i64 + i64::from(i32::from_le_bytes([w[s + 1], w[s + 2], w[s + 3], w[s + 4]]));
+        assert_eq!((w[s], to), (0xe8, TITLE.retire_at as i64));
+        // At 0x100 `sub rsp, 28h ; call 200h ; add rsp, 28h ; ret`; at 0x200
+        // `inc dword [0x900] ; mov eax, 7 ; ret`.
+        let site: [u8; 14] = [0x48, 0x83, 0xec, 0x28, 0xe8, 0xf7, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        let retire: [u8; 12] = [0xff, 0x05, 0xfa, 0x06, 0, 0, 0xb8, 7, 0, 0, 0, 0xc3];
+        // SAFETY: fresh memory of our own, written and run inside it.
+        unsafe {
+            let image = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!image.is_null());
+            let base = image as usize;
+            std::ptr::copy_nonoverlapping(site.as_ptr(), image.add(0x100), site.len());
+            std::ptr::copy_nonoverlapping(retire.as_ptr(), image.add(0x200), retire.len());
+            let run: extern "system" fn() -> u32 = std::mem::transmute(image.add(0x100));
+            assert!(matches!(apply_issued(base, 0x10000, 0x100, &site, 3, 0x200, ended), Patched::Failed(_)));
+            assert!(matches!(apply_issued(base, 0x10000, 0x100, &site, 4, 0x208, ended), Patched::Failed(_)));
+            let mut other = site;
+            other[13] = 0x90;
+            assert_eq!(apply_issued(base, 0x10000, 0x100, &other, 4, 0x200, ended), Patched::Differs);
+            assert_eq!((run(), ENDED.load(Relaxed)), (7, 0));
+            assert_eq!(apply_issued(base, 0x10000, 0x100, &site, 4, 0x200, ended), Patched::Done);
+            assert_eq!(run(), 7, "and the retire's own answer");
+            assert_eq!(run(), 7);
+            assert_eq!((ENDED.load(Relaxed), image.add(0x900).cast::<u32>().read()), (2, 3));
+            assert_eq!(apply_issued(base, 0x10000, 0x100, &site, 4, 0x200, ended), Patched::Differs);
+            VirtualFree(image.cast(), 0, MEM_RELEASE);
         }
     }
 
