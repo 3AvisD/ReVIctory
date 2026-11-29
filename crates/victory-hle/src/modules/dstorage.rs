@@ -502,6 +502,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    counts::looked(done);
     if done {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written_us;
@@ -517,6 +518,23 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     done
+}
+
+/// Whether entry 0 of the status array at `at` is written, and when
+/// ([`counts::now_us`]; 0 once the title has seen it). `None` if it is not a
+/// status array of ours. For the pump's counts (`title_pump`), which must not
+/// count as the title's own look ([`is_complete`]).
+pub(crate) fn status_state(at: usize) -> Option<(bool, u64)> {
+    // SAFETY: an object the title's batch names as its status array, which it
+    // holds; its first word is its method table, ours or another's.
+    unsafe {
+        if at == 0 || (at as *const usize).read() != std::ptr::from_ref(&STATUS_VTABLE) as usize {
+            return None;
+        }
+        let state = &(*(at as *const Instance<StatusArray>)).state;
+        let done = state.entries.first()?.load(Ordering::Acquire) != E_PENDING;
+        Some((done, state.written_us.first()?.load(Ordering::Relaxed)))
+    }
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -859,6 +877,20 @@ pub(crate) mod counts {
         add(&SEEN, us);
     }
 
+    /// The title's looks ([`super::is_complete`]): all, and those that found
+    /// the entry pending; the longest time without one (us), and the last.
+    static LOOKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(crate) fn looked(done: bool) {
+        LOOKS[0].fetch_add(1, Relaxed);
+        LOOKS[1].fetch_add(u64::from(!done), Relaxed);
+        let now = now_us();
+        let last = LOOKS[3].swap(now, Relaxed);
+        if last != 0 {
+            LOOKS[2].fetch_max(now.saturating_sub(last), Relaxed);
+        }
+    }
+
     /// Entries written while copies asked before them were still to be done
     /// (`xmem`'s `VICTORY_ALIAS_PRECISE`: they did not wait for those), and
     /// the others.
@@ -886,7 +918,11 @@ pub(crate) mod counts {
             "{w} status entries written {w_mean:.1} ms after their enqueue on average (longest {w_max:.0}); \
              {early} of them before copies asked earlier were done, not theirs (VICTORY_ALIAS_PRECISE); \
              {h} of them held for page-mapping copies {h_mean:.1} ms on average (longest {h_max:.0}); \
-             the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0})"
+             the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0}); \
+             it looked {} times, {} of them at one not done, the longest time without a look {:.0} ms",
+            LOOKS[0].swap(0, Relaxed),
+            LOOKS[1].swap(0, Relaxed),
+            LOOKS[2].swap(0, Relaxed) as f64 / 1000.0,
         )
     }
 }
