@@ -1524,7 +1524,7 @@ mod tests {
         before_kernel_write(cpu + 2 * PAGE + 8, 8);
         assert_eq!(state(cpu + 2 * PAGE), MEM_COMMIT);
         // Unmapped, the thread beside held: gone from every note in the call.
-        let _held = PAUSE_LEAVING.hold(cpu, 4);
+        let _held = PAUSE_LEAVING.hold(cpu, 3);
         scatter(cpu, &[0, 0, 0]);
         assert!((0..3).all(|k| mapped_at(cpu + k * PAGE).is_none()));
         assert!(shown_at(&pages[1..2], 0, 8).is_empty() && shown_at(&pages[2..], 0, 8).is_empty());
@@ -1579,7 +1579,7 @@ mod tests {
         scatter(cpu, &pages[..1]);
         // SAFETY: the table shows it.
         assert_eq!(unsafe { word(cpu).read_volatile() }, 70);
-        let _held = PAUSE_LEAVING.hold(cpu, 4);
+        let _held = PAUSE_LEAVING.hold(cpu, 1);
         scatter(cpu, &[0]);
         assert!(PAUSE_LEAVING.reached());
         let second = pages[1];
@@ -1617,7 +1617,7 @@ mod tests {
             scatter(cpu, &pages[..1]);
             // SAFETY: the table shows it.
             unsafe { word(cpu).write_volatile(80) };
-            let held = PAUSE_LEAVING.hold(cpu, 4);
+            let held = PAUSE_LEAVING.hold(cpu, 2);
             scatter(cpu, &[0]);
             assert!(PAUSE_LEAVING.reached());
             held
