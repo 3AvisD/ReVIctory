@@ -377,6 +377,9 @@ pub(crate) struct Recording {
     /// microseconds its threads waited for locks meanwhile ([`WAITED`]).
     work: AtomicU64,
     waited: AtomicU64,
+    /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
+    /// if the same recording is ever submitted twice without reset).
+    prep_claimed: AtomicBool,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -421,6 +424,9 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Callbacks invoked once `closed` becomes true (used by R2 / M4 to detect
+    /// the exact instant all recordings of a submission finish translating).
+    on_done: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Recording {
@@ -438,7 +444,30 @@ impl Recording {
             began: AtomicU64::new(0),
             work: AtomicU64::new(0),
             waited: AtomicU64::new(0),
+            prep_claimed: AtomicBool::new(false),
         }
+    }
+
+    /// Claims exclusive R2 background-planning ownership of this recording's
+    /// backing list (returns `false` if already claimed by an earlier submit).
+    pub(crate) fn claim_prep(&self) -> bool {
+        !self.prep_claimed.swap(true, AcqRel)
+    }
+
+    /// Registers `f` to run once this recording finishes translating (or runs
+    /// `f` immediately on the calling thread if it is already translated).
+    pub(crate) fn on_done(&self, f: impl FnOnce() + Send + 'static) {
+        if self.done.load(Acquire) {
+            f();
+            return;
+        }
+        let mut inner = held(&self.inner);
+        if self.done.load(Acquire) {
+            drop(inner);
+            f();
+            return;
+        }
+        inner.on_done.push(Box::new(f));
     }
 
     /// A thread took it to translate: how long it stood waiting for one
@@ -527,9 +556,13 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let callbacks = std::mem::take(&mut inner.on_done);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
+                for cb in callbacks {
+                    cb();
+                }
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
                 self.finished();
@@ -1313,5 +1346,40 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// R2 / M4: `Recording::on_done` invokes immediately if already done, or
+    /// once translation completes; `claim_prep` succeeds at most once.
+    #[test]
+    fn recording_on_done_and_claim_prep() {
+        let rec = Arc::new(Recording::new(0));
+        assert!(rec.claim_prep());
+        assert!(!rec.claim_prep(), "second claim on the same recording must fail");
+
+        let fired = Arc::new(AtomicU64::new(0));
+        let f1 = fired.clone();
+        rec.on_done(move || {
+            f1.fetch_add(1, Relaxed);
+        });
+        assert_eq!(fired.load(Relaxed), 0);
+
+        // Simulate translation completion.
+        let callbacks = {
+            let mut inner = held(&rec.inner);
+            inner.closed = true;
+            rec.done.store(true, Release);
+            std::mem::take(&mut inner.on_done)
+        };
+        for cb in callbacks {
+            cb();
+        }
+        assert_eq!(fired.load(Relaxed), 1);
+
+        // Registering after completion fires immediately on the caller thread.
+        let f2 = fired.clone();
+        rec.on_done(move || {
+            f2.fetch_add(10, Relaxed);
+        });
+        assert_eq!(fired.load(Relaxed), 11);
     }
 }

@@ -629,7 +629,7 @@ unsafe fn piece_at(
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
-    if beside.is_none() {
+    let _direct_write = if beside.is_none() {
         drop(reading);
         differing.fill(false);
         for_pages(title, parts, |from, n| {
@@ -647,7 +647,10 @@ unsafe fn piece_at(
         let opening = std::time::Instant::now();
         crate::watch::landing(from, to - from);
         spent(stat::NOTES, opening);
-    }
+        Some(crate::watch::our_write_guard(from, to - from))
+    } else {
+        None
+    };
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
