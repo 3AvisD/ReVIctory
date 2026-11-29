@@ -1139,7 +1139,7 @@ extern "system" fn present(
 /// What [`frame_ends`] last found of the switches of `crate::cores` that
 /// `VICTORY_AB` may change.
 #[cfg(all(windows, feature = "diagnostics"))]
-static AB_WAS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+static AB_WAS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
 
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1164,7 +1164,8 @@ fn frame_ends() {
             crate::cores::settle();
         }
     }
-    for (switch, was) in [("VICTORY_TITLE_FREE", &AB_WAS[0]), ("VICTORY_LANE_PRIORITY", &AB_WAS[1])] {
+    let switches = ["VICTORY_TITLE_FREE", "VICTORY_LANE_PRIORITY", "VICTORY_LIST_PRIORITY", "VICTORY_LIST_OTHER"];
+    for (switch, was) in switches.into_iter().zip(&AB_WAS) {
         // (0: not known yet, 1: off, 2: on.)
         if let Some(on) = crate::ab::pick(switch) {
             let now = 1 + u32::from(on);
