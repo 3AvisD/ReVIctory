@@ -3199,6 +3199,29 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
     *ranges = out;
 }
 
+std::thread_local! {
+    /// What this thread submits is a list of ours ([`Host::execute_own`]) that
+    /// needs no records of the title's heaps.
+    static OWN_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a present's copy goes to the card without a round of the heaps'
+/// records of its own (`VICTORY_PRESENT_ALONE`, on; `0`: with one, as before).
+///
+/// A submission waits, before it is sent, until what the title copied into its
+/// descriptor heaps as bytes is made for the card: its lists read it there.
+/// The present's copy is a list of ours and names nothing of the title's heaps:
+/// the picture is copied (or composed, through a heap of ours), and the panel
+/// drawn out of one of ours. Its round was asked for when it was prepared, with
+/// nothing to run beside: the submitting thread stood through all of it,
+/// 11.7 s of the 375 of play-20261128-170540, 1.1 ms a frame, the longest wait of
+/// its frame for nothing. The rounds the title's submissions need are asked for
+/// by them (`crate::port_journal`), and what the next one needs is there when
+/// that is sent.
+fn own_needs_no_records() -> bool {
+    crate::toggled!("VICTORY_PRESENT_ALONE")
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -6020,7 +6043,10 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        OWN_LIST.set(own_needs_no_records());
+        let submitted = self.submit(&[list], &[], true);
+        OWN_LIST.set(false);
+        let Some((submitted, sent)) = submitted else {
             return 0;
         };
         let number = sent.number;
@@ -6367,6 +6393,7 @@ impl Host {
         // the title submitted it, if that is known (`crate::port_journal`).
         let heaps_on = crate::port_journal::on();
         let heaps_synced = match crate::port_journal::needed() {
+            0 if OWN_LIST.get() => crate::descriptor::SyncedHeaps::none(),
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
