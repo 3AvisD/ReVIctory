@@ -254,6 +254,9 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
+                // (What waits for the round has waited long enough.)
+                drop(_over);
+                host::fresh_textures(view_heap_at);
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -921,6 +924,45 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .filter_map(|heap| heap.host.get()?.as_ref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
+}
+
+/// For the frame recording: what the record at `handle` views, in short.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn view_text(handle: u64) -> String {
+    let mut there = [0u8; 32];
+    if handle == 0 || !crate::host::read_into(handle as *const u8, &mut there) {
+        return "not there".into();
+    }
+    match view(handle) {
+        Some(View::Placed(write, r, d)) => format!(
+            "{}placed {:#x} kind {} {}x{} {}/{} format {} view {:x?}",
+            if write { "rw " } else { "" },
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            r[0],
+            r[4],
+            r[6],
+            r[7] & 0xffff,
+            r[7] >> 16,
+            r[8],
+            &d[..6]
+        ),
+        Some(view) => format!("{view:?}").chars().take(90).collect(),
+        None => "none".into(),
+    }
+}
+
+/// The address of that heap.
+#[cfg(windows)]
+fn view_heap_at() -> Option<usize> {
+    let heaps = SHADER_HEAPS.try_read().ok()?;
+    heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .map(|&(_, _, at)| (at, unsafe { &*(at as *const Heap) }))
+        .filter(|(_, heap)| !heap.samplers())
+        .filter_map(|(at, heap)| Some((heap.host.get()?.as_ref()?.count(), at)))
+        .max_by_key(|&(count, _)| count)
+        .map(|(_, at)| at)
 }
 
 /// As [`with_view_heap`], with the title's heap too.
