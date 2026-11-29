@@ -1714,7 +1714,7 @@ impl EarlyAsk {
 }
 
 /// Merges overlapping or adjacent `(first, last)` page ranges in sorted order.
-fn merge_page_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn merge_page_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.retain(|r| r.0 < r.1);
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());

@@ -6492,14 +6492,22 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
-        // Reuse any `ListFront`s already folded at submission+translated time (R2).
-        let mut pre_folded: Vec<Option<ListFront>> = runs
-            .iter()
-            .map(|list| list.prep().and_then(|(p, _)| p.take_front(list)))
-            .collect();
+        // Reuse any `ListFront`s already folded at submission+translated time
+        // (R2) of steps that are still the list's: not of one that was given
+        // refreshes just now.
+        let pre_folded: Vec<Option<ListFront>> = if prep::wanted() && crate::watch::once() {
+            runs.iter().map(|list| list.prep().and_then(|(p, _)| p.take_front(list))).collect()
+        } else {
+            Vec::new()
+        };
+        let folded_early = pre_folded.iter().any(Option::is_some);
         // The lists folded per copy on the threads beside meanwhile
-        // ([`plan_ahead`]), skipped if R2 already folded all of them.
-        let mut plan = (plan_ahead() && !pre_folded.iter().all(Option::is_some)).then(|| Plan::start(runs));
+        // ([`plan_ahead`]): those R2 has no fold of.
+        let mut unfolded: Vec<&HostList> = Vec::new();
+        if folded_early {
+            unfolded.extend(runs.iter().zip(&pre_folded).filter(|(_, front)| front.is_none()).map(|(list, _)| *list));
+        }
+        let mut plan = plan_ahead().then(|| Plan::start(if folded_early { &unfolded } else { runs }));
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -6608,20 +6616,21 @@ impl Host {
         // The lists' folds made beside ([`plan_ahead`] or R2 [`prep`]), our own list's here.
         let mut folded: Option<Vec<ListFront>> = None;
         let mut turn_prep: Option<prep::TurnPrep> = None;
-        let flight_guards: Vec<crate::shadow::FlightGuard>;
+        let mut flight_guards: Vec<crate::shadow::FlightGuard>;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            if pre_folded.iter().any(Option::is_some) {
+            if folded_early {
                 let textures = wide_textures();
-                let ours = usize::from(own.is_some());
-                let mut out = Vec::with_capacity(runs.len());
-                for (n, list) in runs.iter().enumerate() {
-                    let reused = n.checked_sub(ours).and_then(|k| pre_folded.get_mut(k)?.take());
-                    out.push(reused.unwrap_or_else(|| list_front(&list.deferred().copies, textures)));
+                let mut rest = match plan.take() {
+                    Some(mut plan) => plan.take(&unfolded),
+                    None => unfolded.iter().map(|list| list_front(&list.deferred().copies, textures)).collect(),
                 }
+                .into_iter();
+                let mut out = Vec::with_capacity(runs.len());
+                out.extend(own.as_ref().map(|own| list_front(&own.list().deferred().copies, textures)));
+                out.extend(pre_folded.into_iter().map(|front| front.or_else(|| rest.next()).unwrap_or_default()));
                 folded = Some(out);
-                drop(plan.take());
             } else if let Some(plan) = plan.as_mut() {
                 folded = Some(plan.take(runs));
             } else if prep::on() {
@@ -6662,7 +6671,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            if let (Some(fronts), Some(whole_ref)) = (folded.as_deref(), whole.as_deref()) {
+            if let (true, Some(fronts), Some(whole_ref)) = (prep::on(), folded.as_deref(), whole.as_deref()) {
                 let air_now = flying_written_snapshot();
                 turn_prep = prep::TurnPrep::apply_for_turn(runs, fronts, whole_ref, &air_now);
             }
@@ -6691,10 +6700,9 @@ impl Host {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, whole.as_deref(), stale, &ranges);
                 settled += settling.elapsed();
-                // Flights just landed into title memory: re-refresh textures
-                // and fills on the lane rather than reusing pre-landing copies.
+                // Flights just landed into title memory: the fills are made
+                // on the lane rather than reusing pre-landing copies.
                 if let Some(tp) = &mut turn_prep {
-                    tp.valid_textures.clear();
                     tp.valid_fills.clear();
                 }
             }
@@ -6711,15 +6719,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         batch.unlanded = early::Unlanded::begin(&air);
-        // Mark validated early-refreshed textures as already done for this turn
-        // before `refresh_front` schedules texture refreshes.
-        if let Some(tp) = &turn_prep {
-            for &staging_ptr in &tp.valid_textures {
-                if batch.textures.insert(staging_ptr) {
-                    prep::stat_add(prep::S_TEXTURES_SKIPPED, 1);
-                }
-            }
-        }
+
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             let folded = folded.or_else(|| plan.as_mut().map(|plan| plan.take(runs)));
@@ -7536,11 +7536,17 @@ impl HostList {
 
     /// Refreshes are put among the steps, at `at`.
     fn put_refreshes(&self, at: usize, found: &[aside::Refresh]) {
-        let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.iter().map(|(shadow, from, to)| Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)));
+        put_among(&mut self.deferred().copies, at, found);
+    }
+
+    /// [`HostList::take_coming`] ahead of the list's turn ([`prep`]). Not of
+    /// a list that picks views of the heap: what it gets is said at its turn
+    /// ([`HostList::take_given`]), where the pass it began is asked for.
+    fn take_coming_early(&self) {
+        if given_at_the_turn(*self.picks.lock().unwrap_or_else(|e| e.into_inner())) {
+            return;
+        }
+        self.take_coming();
     }
 
     /// The refreshes that were still to come are put among the steps.
@@ -13633,6 +13639,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// Whether a list with these [`HostList::picks`] is given its refreshes at its
+/// turn ([`HostList::take_given`]) and not before.
+fn given_at_the_turn(picks: Option<(usize, usize)>) -> bool {
+    picks.is_some()
+}
+
+/// Refreshes are put among `steps`, at `at`.
+fn put_among(steps: &mut Vec<Step>, at: usize, found: &[aside::Refresh]) {
+    let at = at.min(steps.len());
+    steps.splice(at..at, found.iter().map(|(shadow, from, to)| Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)));
+}
 
 /// Whether the refreshes the heap pass finds for a list are put among its
 /// steps when it is submitted, not when it is closed (`VICTORY_COMING_AT_SUBMIT`).

@@ -12,21 +12,33 @@
 //!
 //! 1. **Plan**: finish `aside` heap-pass refreshes (`take_coming`) and fold
 //!    each list's deferred steps into a `ListFront`. Valid even behind a wait.
+//!    Not the refreshes a list is given **at its turn** (`aside::given`: the
+//!    first list of a frame, in the order of the submissions, that picks views
+//!    from the heap gets the whole pass's): which list that is nobody knows
+//!    before. They change the list's steps, so its fold and its fills made
+//!    here are not used (each is of steps of a [`steps_mark`]): it is folded
+//!    again, and what that fold has that was not asked is asked then.
 //! 2. **Ask**: query the kernel write watch (`watch::ask_early_ranges`) for
 //!    write-watched ranges without touching the lane's `JOURNAL.ahead`. Dirty
 //!    pages are recorded durably in `JOURNAL.notes`.
 //! 3. **Copy**: refresh host copies that no active flight or lane submission
 //!    holds (`Shadow::try_early_lock`, `!writes_pending`, not overlapping
-//!    unlanded flight writes), refresh safe texture staging buffers, and copy
-//!    safe upload-memory fills (`Step::Fill`) into their list's own scratch
-//!    memory.
+//!    unlanded flight writes), and copy safe upload-memory fills
+//!    (`Step::Fill`) into their list's own scratch memory. Textures stay with
+//!    the lane: a staging buffer's "filled anew" is claimed by the next list
+//!    prepared that shows the texture, also one of a submission ahead of this
+//!    one, whose upload would take a buffer half filled (a streamed texture's
+//!    levels come in while lists that do not read those levels are in the
+//!    line) and leave this submission none.
 //!
 //! At the submission's turn on the lane, only order-dependent work remains:
 //! validating against intervening queue wait-floors and our own title-memory
 //! writes (landings, title buffer copies, remaps, `Step::Run`), acquiring
 //! `FlightGuard`s, installing the validated early ask (and asking only any
 //! invalidated or missing ranges), refreshing any flight-held copies, taking
-//! snapshots, uploading card buffers, and sending.
+//! snapshots, uploading card buffers, and sending. With the switch off (and
+//! not named in `VICTORY_AB`) no copy is held for a flight and nothing notes
+//! our own writes ([`wanted`]).
 //!
 //! **R3 Stage 1 extension point**: [`SubmissionPrep`] / [`PrepResult`] is the
 //! shared "ready at submission" object designed so R3 Stage 1's per-submission
@@ -51,8 +63,8 @@ pub(crate) enum Mode {
     /// Step 2: plan + ask at submit+translated and reuse the early ask at the
     /// turn (no early copies).
     Ask,
-    /// Steps 3-4: plan + ask + early copy for copies no flight holds, safe
-    /// texture refreshes, and safe upload fills.
+    /// Steps 3-4: plan + ask + early copy for copies no flight holds and safe
+    /// upload fills.
     Full,
 }
 
@@ -96,13 +108,18 @@ pub(crate) fn early_copy() -> bool {
     mode() == Mode::Full
 }
 
-/// Whether R2 is on or toggled by `VICTORY_AB` in this run.
-fn named() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if crate::ab::bit("VICTORY_SUBMIT_PREP").is_some() {
-        return true;
-    }
-    on()
+/// Whether R2 is on or may come on in this run (`VICTORY_AB` names it): what
+/// it needs known about flights and our own writes is then kept all the time,
+/// as both outlive a change of the switch. The same answer for the whole run.
+pub(crate) fn wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if crate::ab::bit("VICTORY_SUBMIT_PREP").is_some() {
+            return true;
+        }
+        on()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -165,7 +182,7 @@ pub(crate) fn record_m4_gap(gap_us: u64) {
 }
 
 /// R2 counters since the last frame-rate line.
-static R2_STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static R2_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 pub(crate) const S_QUEUED: usize = 0;
 pub(crate) const S_DONE: usize = 1;
 pub(crate) const S_CANCELLED: usize = 2;
@@ -178,12 +195,11 @@ pub(crate) const S_CHECK_DIFFS: usize = 8;
 pub(crate) const S_CHECK_PAGES: usize = 9;
 pub(crate) const S_SHADOWS_COPIED: usize = 10;
 pub(crate) const S_SHADOWS_HELD: usize = 11;
-pub(crate) const S_TEXTURES_SKIPPED: usize = 12;
-pub(crate) const S_FILLS_SKIPPED: usize = 13;
-pub(crate) const S_FRONTS_REUSED: usize = 14;
-pub(crate) const S_LANE_WAIT_NS: usize = 15;
-pub(crate) const S_WORKER_US: usize = 16;
-pub(crate) const S_PLAN_STALE: usize = 17;
+pub(crate) const S_FILLS_SKIPPED: usize = 12;
+pub(crate) const S_FRONTS_REUSED: usize = 13;
+pub(crate) const S_LANE_WAIT_NS: usize = 14;
+pub(crate) const S_WORKER_US: usize = 15;
+pub(crate) const S_PLAN_STALE: usize = 16;
 
 #[inline]
 pub(crate) fn stat_add(which: usize, n: u64) {
@@ -203,7 +219,7 @@ enum Phase {
     Planning,
     /// Worker is no longer touching `r.back()`; running `watch::ask_early_ranges`.
     Asking,
-    /// Worker is running early copies for unheld shadows / safe textures / safe fills.
+    /// Worker is running early copies for unheld shadows / safe fills.
     Copying,
     /// Worker finished all stages it started.
     Done,
@@ -232,7 +248,17 @@ pub(super) struct FoldedList {
     pub(super) part_index: usize,
     pub(super) front: ListFront,
     pub(super) mark: (usize, usize),
-    pub(super) has_title_write: bool,
+}
+
+/// An upload fill of a list copied early: the place of its step among the
+/// list's steps as they were folded (`mark`), and what it read.
+#[derive(Clone, Copy)]
+pub(super) struct EarlyFill {
+    list_id: usize,
+    mark: (usize, usize),
+    step: usize,
+    src: usize,
+    len: usize,
 }
 
 /// Output produced by [`SubmissionPrep`] for the lane to consume at its turn.
@@ -244,12 +270,10 @@ pub(super) struct PrepResult {
     pub(super) early_ask: Option<crate::watch::EarlyAsk>,
     /// Queue wait-floor captured right before `early_ask` began.
     pub(super) wait_floor: u64,
-    /// `watch::our_write_gen()` captured before early textures / early fills.
+    /// `watch::our_write_gen()` captured before the early fills.
     pub(super) copy_write_gen: u64,
-    /// Texture stagings refreshed early: `(staging_ptr, mem_start, mem_end)`.
-    pub(super) early_textures: Vec<(usize, usize, usize)>,
-    /// Upload fills copied early: `(list_id, step_index, src, len)`.
-    pub(super) early_fills: Vec<(usize, usize, usize, usize)>,
+    /// Upload fills copied early.
+    pub(super) early_fills: Vec<EarlyFill>,
     // R3 Stage 1 extension point:
     // Per-submission resolved descriptor tables, persistent view holds, and
     // refresh sets computed at submit+translated time belong right here.
@@ -261,8 +285,6 @@ pub(crate) struct SubmissionPrep {
     pub(crate) seq: u64,
     /// Title queue address this submission belongs to.
     pub(crate) queue: usize,
-    /// Monotonic microseconds when submitted (0 if unknown).
-    submitted_at: u64,
     /// Monotonic microseconds when submitted AND translated (0 until ready).
     ready_at: AtomicU64,
     /// Ensures M4 gap is recorded once at the lane turn.
@@ -291,11 +313,11 @@ impl SubmissionPrep {
         recordings: Option<Arc<[Arc<crate::list::thin::Recording>]>>,
         behind_wait: bool,
     ) -> Arc<Self> {
-        let now = micros_now();
+        // (Nobody would look at them: not kept.)
+        let recordings = recordings.filter(|_| wanted());
         Arc::new(Self {
             seq,
             queue,
-            submitted_at: now,
             ready_at: AtomicU64::new(0),
             turn_recorded: AtomicBool::new(false),
             behind_wait,
@@ -316,11 +338,11 @@ impl SubmissionPrep {
         behind_wait: bool,
     ) -> Arc<Self> {
         let now = micros_now();
-        let ptrs: Vec<usize> = lists.iter().map(|d| std::ptr::from_ref(d.host()) as usize).collect();
+        let ptrs: Vec<usize> =
+            if wanted() { lists.iter().map(|d| std::ptr::from_ref(d.host()) as usize).collect() } else { Vec::new() };
         let prep = Arc::new(Self {
             seq,
             queue,
-            submitted_at: now,
             ready_at: AtomicU64::new(now),
             turn_recorded: AtomicBool::new(false),
             behind_wait,
@@ -379,14 +401,20 @@ impl SubmissionPrep {
         if self.turn_recorded.swap(true, Ordering::AcqRel) {
             return;
         }
-        let ready = self.ready_at.load(Ordering::Acquire);
-        let ready = if ready != 0 { ready } else { self.submitted_at };
-        let gap = micros_now().saturating_sub(ready);
+        // (Not noted ready yet: the lane saw the translation end before the
+        // thread that ended it came to say so. No gap, then; from its
+        // submission on it would be the time of its translation.)
+        let gap = match self.ready_at.load(Ordering::Acquire) {
+            0 => 0,
+            ready => micros_now().saturating_sub(ready),
+        };
         record_m4_gap(gap);
     }
 
-    /// Called by `Job::Lists::unfold` just before calling `detach` / `detach_parts`
-    /// on the recordings' `back()` lists. If the worker is still in `Planning`
+    /// Called for a `Job::Lists` before it is unfolded (`detach` / `detach_parts`
+    /// on the recordings' `back()` lists), and not under the line's lock: what
+    /// Planning stands at (the heap pass's thread) may wait for a thread that
+    /// wants that lock. If the worker is still in `Planning`
     /// (reading `r.back()`), waits only until `Planning` hands off to `Asking`;
     /// if the worker hasn't started yet (`Queued` / `WaitingTranslation`),
     /// cancels it so the lane takes over immediately with zero wait.
@@ -399,6 +427,9 @@ impl SubmissionPrep {
                 self.moved.notify_all();
                 drop(p);
                 *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if wanted() {
+                    stat_add(S_CANCELLED, 1);
+                }
             }
             Phase::Planning => {
                 let began = Instant::now();
@@ -438,8 +469,12 @@ impl SubmissionPrep {
 
     /// Takes a pre-folded `ListFront` for `list` if its `steps_mark` still matches.
     pub(super) fn take_front(&self, list: &HostList) -> Option<ListFront> {
-        let id = list.id();
         let mark = steps_mark(&list.deferred().copies);
+        self.take_front_of(list.id(), mark)
+    }
+
+    /// [`SubmissionPrep::take_front`] of list `id`, whose steps are of `mark` now.
+    fn take_front_of(&self, id: usize, mark: (usize, usize)) -> Option<ListFront> {
         let mut res = self.result.lock().unwrap_or_else(|e| e.into_inner());
         let pos = res.fronts.iter().position(|f| f.list_id == id)?;
         if res.fronts[pos].mark != mark {
@@ -549,6 +584,38 @@ fn worker_loop() {
     }
 }
 
+/// The fills of part 0 that may be copied early (with where each goes): those
+/// ahead of its first step that writes title memory.
+#[derive(Default)]
+struct Fills {
+    found: Vec<(EarlyFill, usize)>,
+    over: bool,
+}
+
+/// What is folded ahead of list `list_id`, whose steps are `steps`; its fills
+/// that may be copied early go into `fills`.
+fn plan_steps(
+    list_id: usize,
+    part_index: usize,
+    steps: &[Step],
+    textures_wide: bool,
+    fills: Option<&mut Fills>,
+) -> FoldedList {
+    let mark = steps_mark(steps);
+    if let Some(fills) = fills.filter(|_| part_index == 0) {
+        for (step, what) in steps.iter().enumerate() {
+            match what {
+                Step::Copy(..) | Step::Placed(..) | Step::Run(..) => fills.over = true,
+                &Step::Fill(dst, src, len, _) if !fills.over => {
+                    fills.found.push((EarlyFill { list_id, mark, step, src, len }, dst));
+                }
+                _ => {}
+            }
+        }
+    }
+    FoldedList { list_id, part_index, front: list_front(steps, textures_wide), mark }
+}
+
 /// Runs the `Planning`, `Asking`, and `Copying` stages for one submission.
 fn run_prep(prep: &SubmissionPrep) {
     let started = Instant::now();
@@ -573,33 +640,12 @@ fn run_prep(prep: &SubmissionPrep) {
     let do_copy = early_copy() && !prep.behind_wait;
 
     let mut fronts: Vec<FoldedList> = Vec::new();
-    // (list_id, step_index, dst, src, len) for safe early fills in part 0.
-    let mut candidate_fills: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
-    let mut part0_saw_title_write = false;
+    let mut fills = do_copy.then(Fills::default);
 
     let mut plan_list = |list: &HostList, part_index: usize| {
-        list.take_coming();
+        list.take_coming_early();
         let deferred = list.deferred();
-        let front = list_front(&deferred.copies, textures_wide);
-        let mark = steps_mark(&deferred.copies);
-        let mut has_title_write = false;
-        let list_id = list.id();
-        if part_index == 0 {
-            for (step_idx, step) in deferred.copies.iter().enumerate() {
-                match step {
-                    Step::Copy(..) | Step::Placed(..) | Step::Run(..) => {
-                        has_title_write = true;
-                        part0_saw_title_write = true;
-                    }
-                    &Step::Fill(dst, src, len, _) if do_copy && !part0_saw_title_write => {
-                        candidate_fills.push((list_id, step_idx, dst, src, len));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        drop(deferred);
-        fronts.push(FoldedList { list_id, part_index, front, mark, has_title_write });
+        fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
     };
 
     match source {
@@ -618,12 +664,10 @@ fn run_prep(prep: &SubmissionPrep) {
         None => {}
     }
 
-    // Extract part-0 ask ranges, copy spans, and texture stagings from `fronts`
-    // before handing `fronts` to `result` (which allows `unfold` to proceed).
+    // Extract part-0 ask ranges and copy spans from `fronts` before handing
+    // `fronts` to `result` (which allows `unfold` to proceed).
     let part0_fronts: Vec<&ListFront> = fronts.iter().filter(|f| f.part_index == 0).map(|f| &f.front).collect();
     let ask_ranges: Vec<(usize, usize)> = if !prep.behind_wait && crate::watch::once() && !part0_fronts.is_empty() {
-        let owned_slice: Vec<ListFront> = Vec::new();
-        let _ = owned_slice;
         // Gather per-copy spans across part 0's `whole` entries.
         let mut by_copy: super::ByCopy<(usize, usize)> = super::ByCopy::default();
         for front in &part0_fronts {
@@ -645,12 +689,9 @@ fn run_prep(prep: &SubmissionPrep) {
         Vec::new()
     };
 
-    // Prepare copy plan (shadow spans + texture stagings) for part 0 while we
-    // still have `&fronts`, before storing `fronts` into `result`.
-    let (copy_spans, copy_textures): (
-        Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
-        Vec<Arc<crate::texture::Staging>>,
-    ) = if do_copy && !part0_fronts.is_empty() {
+    // Prepare the copy plan (shadow spans) for part 0 while we still have
+    // `&fronts`, before storing `fronts` into `result`.
+    let copy_spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = if do_copy && !part0_fronts.is_empty() {
         // Build `ListFront` slice references via a quick join over part 0.
         let part0_owned: Vec<ListFront> = fronts
             .iter()
@@ -665,21 +706,9 @@ fn run_prep(prep: &SubmissionPrep) {
             .collect();
         let mut spans = join_fronts(&part0_owned, &[]);
         super::longest_first(&mut spans);
-        let mut seen_tex = std::collections::HashSet::new();
-        let mut textures = Vec::new();
-        for f in fronts.iter().filter(|f| f.part_index == 0) {
-            if f.has_title_write {
-                break;
-            }
-            for staging in &f.front.textures {
-                if seen_tex.insert(Arc::as_ptr(staging) as usize) {
-                    textures.push(staging.clone());
-                }
-            }
-        }
-        (spans, textures)
+        spans
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
 
     {
@@ -735,7 +764,6 @@ fn run_prep(prep: &SubmissionPrep) {
         let air = super::flying_written_snapshot();
         let mut shadows_copied = 0u64;
         let mut shadows_held = 0u64;
-        let mut early_textures = Vec::new();
         let mut early_fills = Vec::new();
 
         crate::watch::with_local_ahead(&covered, || {
@@ -760,29 +788,16 @@ fn run_prep(prep: &SubmissionPrep) {
                 }
             }
 
-            // 3b. Safe texture staging refreshes.
-            for staging in copy_textures {
+            // 3b. Safe upload-memory fills (`Step::Fill` into this list's own scratch).
+            for (fill, dst) in fills.unwrap_or_default().found {
                 if prep.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let (mem_at, mem_len) = staging.memory();
-                if mem_len == 0 || super::touches(&air, mem_at, mem_at + mem_len) {
+                if fill.len == 0 || super::touches(&air, fill.src, fill.src + fill.len) {
                     continue;
                 }
-                staging.refresh();
-                early_textures.push((Arc::as_ptr(&staging) as usize, mem_at, mem_at + mem_len));
-            }
-
-            // 3c. Safe upload-memory fills (`Step::Fill` into this list's own scratch).
-            for (list_id, step_idx, dst, src, len) in candidate_fills {
-                if prep.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if len == 0 || super::touches(&air, src, src + len) {
-                    continue;
-                }
-                super::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                early_fills.push((list_id, step_idx, src, len));
+                super::copy_mapped(dst as *mut u8, fill.src as *const u8, fill.len, false);
+                early_fills.push(fill);
             }
         });
 
@@ -790,7 +805,6 @@ fn run_prep(prep: &SubmissionPrep) {
         stat_add(S_SHADOWS_HELD, shadows_held);
         let mut res = prep.result.lock().unwrap_or_else(|e| e.into_inner());
         res.copy_write_gen = copy_write_gen;
-        res.early_textures = early_textures;
         res.early_fills = early_fills;
     }
 
@@ -808,17 +822,146 @@ fn run_prep(prep: &SubmissionPrep) {
 
 /// Per-submission validated state on the lane for `Host::submit`.
 pub(crate) struct TurnPrep {
-    /// Early-refreshed texture staging pointers validated for this turn.
-    pub(crate) valid_textures: std::collections::HashSet<usize>,
     /// Early upload fills `(list_id, step_index)` validated for this turn.
     pub(crate) valid_fills: std::collections::HashSet<(usize, usize)>,
 }
 
+/// A list at its turn, as [`Turn::of`] looks at it.
+struct TurnList<'a> {
+    prep: Option<(Arc<SubmissionPrep>, usize)>,
+    id: usize,
+    /// Of its steps, as they are now.
+    mark: (usize, usize),
+    /// Whether a step of it writes title memory.
+    writes_title: bool,
+    /// Its fold, of its steps as they are now.
+    front: &'a ListFront,
+}
+
+/// What of the preparation of a turn's lists still holds.
+#[derive(Default)]
+struct Turn {
+    /// Page ranges asked early, and what asked them still stands.
+    covered: Vec<(usize, usize)>,
+    /// Byte ranges to ask at the turn.
+    missing: Vec<(usize, usize)>,
+    fills: std::collections::HashSet<(usize, usize)>,
+    /// Whether any of the lists was asked about early.
+    any: bool,
+}
+
+impl Turn {
+    /// `whole`: what the lists refresh of each copy, joined ([`super::join_whole`]):
+    /// what is brought up to date in front of the steps, and asked about.
+    /// `air`: what flights in the air may write; `reuse_fills`: whether fills
+    /// copied early are used.
+    fn of(
+        lists: &[TurnList],
+        whole: &[(&Arc<crate::shadow::Shadow>, usize, usize)],
+        air: &[(usize, usize)],
+        reuse_fills: bool,
+    ) -> Turn {
+        const PAGE: usize = crate::watch::PAGE;
+        let mut turn = Turn::default();
+        // The preparations of the lists, each once, and whether what each
+        // asked still stands (its queue went past no wait met in memory).
+        let mut preps: Vec<&Arc<SubmissionPrep>> = Vec::new();
+        for (prep, _) in lists.iter().filter_map(|l| l.prep.as_ref()) {
+            if !preps.iter().any(|p| Arc::ptr_eq(p, prep)) {
+                preps.push(prep);
+            }
+        }
+        let made: Vec<(std::sync::MutexGuard<'_, PrepResult>, bool)> = preps
+            .iter()
+            .map(|prep| {
+                let res = prep.result();
+                let stands = res.wait_floor == queue_floor(prep.queue);
+                if res.early_ask.is_some() && !stands {
+                    stat_add(S_FLOOR_STALE, 1);
+                }
+                (res, stands)
+            })
+            .collect();
+        // Asked early, of the preparation at that place.
+        let asked = |at: usize| made[at].0.early_ask.as_ref().filter(|_| made[at].1);
+        // (Pages asked by `early`, and nothing of ours written there since.)
+        let holds = |early: &crate::watch::EarlyAsk, from: usize, to: usize| {
+            let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+            if !early.holds(first, last) {
+                return false;
+            }
+            let clean = crate::watch::our_direct_writes_clean(first, last, early.our_write_gen);
+            if !clean {
+                stat_add(S_ASK_DIRTY_BUCKET, 1);
+            }
+            clean
+        };
+        // Per copy: whether every list that refreshes it was asked about, what
+        // it refreshes of it, after it was submitted. (An asking for an earlier
+        // submission does not do: the title wrote what the later one reads.)
+        let mut copies: super::ByCopy<bool> = Default::default();
+        let mut fills_of = vec![false; preps.len()];
+        // Whether an earlier list of the turn has a step that writes title memory.
+        let mut saw_title_write = false;
+        for list in lists {
+            let at = list.prep.as_ref().and_then(|(prep, _)| preps.iter().position(|p| Arc::ptr_eq(p, prep)));
+            // (What stands behind a wait in its lists is not asked early.)
+            let front_part = list.prep.as_ref().is_some_and(|(_, part)| *part == 0);
+            let early = at.filter(|_| front_part).and_then(asked);
+            turn.any |= early.is_some();
+            for (shadow, from, to) in list.front.whole.iter().filter(|w| w.0.asked_ahead()) {
+                let good = early.is_some_and(|early| crate::watch::skipped_by_kernel(*from, *to) || holds(early, *from, *to));
+                *copies.entry(Arc::as_ptr(shadow) as usize).or_insert(true) &= good;
+            }
+            if let (Some(at), Some(_), true, false) = (at, early, reuse_fills, saw_title_write)
+                && !std::mem::replace(&mut fills_of[at], true)
+            {
+                let res = &made[at].0;
+                for fill in &res.early_fills {
+                    // (By the list's steps as they were: one that was given
+                    // refreshes since has other fills at those places.)
+                    let same = lists.iter().any(|l| l.id == fill.list_id && l.mark == fill.mark);
+                    if same
+                        && !super::touches(air, fill.src, fill.src + fill.len)
+                        && crate::watch::our_any_writes_clean(fill.src, fill.src + fill.len, res.copy_write_gen)
+                    {
+                        turn.fills.insert((fill.list_id, fill.step));
+                    }
+                }
+            }
+            // Lists behind one that writes title memory do not take fills made
+            // before that write.
+            saw_title_write |= list.writes_title;
+        }
+        for &(shadow, from, to) in whole.iter().filter(|w| w.0.asked_ahead()) {
+            if crate::watch::skipped_by_kernel(from, to) {
+                continue;
+            }
+            // (The span is asked about at once, as `ask_once` would: one
+            // asking has to hold all of it.)
+            let good = copies.get(&(Arc::as_ptr(shadow) as usize)).is_some_and(|good| *good)
+                && (0..preps.len()).filter_map(asked).any(|early| holds(early, from, to));
+            match good {
+                true => turn.covered.push((from / PAGE, to.div_ceil(PAGE))),
+                false => turn.missing.push((from, to)),
+            }
+        }
+
+        // Any range present in `missing` (a later joined part needed it without
+        // its own valid EarlyAsk, or a bucket was dirtied) MUST NOT remain in
+        // `covered` - otherwise `j.ahead` could claim it was covered before
+        // `missing` is asked.
+        turn.covered = subtract_missing(std::mem::take(&mut turn.covered), &turn.missing);
+        turn
+    }
+}
+
 impl TurnPrep {
-    /// Validates `early_ask`, `early_textures`, and `early_fills` across all
-    /// `runs` (each list carrying its `(Arc<SubmissionPrep>, part_index)`),
-    /// installs the validated early ask ranges on the lane, and asks the kernel
-    /// only for ranges that were missing or invalidated.
+    /// Validates `early_ask` and `early_fills` across all `runs` (each list
+    /// carrying its `(Arc<SubmissionPrep>, part_index)`), installs the
+    /// validated early ask ranges on the lane, and asks the kernel only for
+    /// ranges that were missing or invalidated. `folded`: the lists' folds, of
+    /// their steps as they are at the turn.
     ///
     /// Returns `None` if R2 ask reuse is off (in which case the caller runs
     /// `watch::ask_once(&ranges)` as before; check mode still runs its
@@ -837,100 +980,25 @@ impl TurnPrep {
         let reuse_ask = use_ask();
         let reuse_copy = early_copy();
 
-        // Collect unique preps and their per-queue floors.
-        let mut valid_textures = std::collections::HashSet::new();
-        let mut valid_fills = std::collections::HashSet::new();
 
-        // Determine, for each list `i` in `runs`, whether its `EarlyAsk` is
-        // valid (part_index == 0, finished with an EarlyAsk, queue floor unchanged).
-        let mut valid_covered: Vec<(usize, usize)> = Vec::new();
-        let mut missing_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut any_early_ask = false;
-
-        // Track which `(Arc<SubmissionPrep> ptr)` we already validated for textures/fills.
-        let mut seen_preps = std::collections::HashSet::new();
-        // Track whether an earlier list in `runs` had a title-writing step.
-        let mut saw_earlier_title_write = false;
-
-        for (list, front) in runs.iter().zip(folded.iter()) {
-            let prep_info = list.prep();
-            let list_ranges = front.whole.iter().filter(|w| w.0.asked_ahead());
-
-            let Some((prep, part_index)) = prep_info else {
-                for &(_, from, to) in list_ranges {
-                    if !crate::watch::skipped_by_kernel(from, to) {
-                        missing_ranges.push((from, to));
-                    }
+        let lists: Vec<TurnList> = runs
+            .iter()
+            .zip(folded)
+            .map(|(list, front)| {
+                let deferred = list.deferred();
+                TurnList {
+                    prep: list.prep(),
+                    id: list.id(),
+                    mark: steps_mark(&deferred.copies),
+                    writes_title: deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..) | Step::Run(..))),
+                    front,
                 }
-                continue;
-            };
-
-            let res = prep.result();
-            let floor_ok = res.wait_floor == queue_floor(prep.queue);
-            if part_index == 0 && res.early_ask.is_some() && !floor_ok {
-                stat_add(S_FLOOR_STALE, 1);
-            }
-
-            if part_index == 0 && floor_ok
-                && let Some(early) = &res.early_ask
-            {
-                any_early_ask = true;
-                for &(_, from, to) in list_ranges {
-                    if crate::watch::skipped_by_kernel(from, to) {
-                        continue;
-                    }
-                    let (first, last) = (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE));
-                    if early.holds(first, last) {
-                        if crate::watch::our_direct_writes_clean(first, last, early.our_write_gen) {
-                            valid_covered.push((first, last));
-                        } else {
-                            stat_add(S_ASK_DIRTY_BUCKET, 1);
-                            missing_ranges.push((from, to));
-                        }
-                    } else {
-                        missing_ranges.push((from, to));
-                    }
-                }
-                if reuse_copy && !saw_earlier_title_write && seen_preps.insert(Arc::as_ptr(&prep) as usize) {
-                    for &(staging_ptr, mem_at, mem_end) in &res.early_textures {
-                        if !super::touches(air, mem_at, mem_end)
-                            && crate::watch::our_any_writes_clean(mem_at, mem_end, res.copy_write_gen)
-                        {
-                            valid_textures.insert(staging_ptr);
-                        }
-                    }
-                    for &(list_id, step_idx, src, len) in &res.early_fills {
-                        if !super::touches(air, src, src + len)
-                            && crate::watch::our_any_writes_clean(src, src + len, res.copy_write_gen)
-                        {
-                            valid_fills.insert((list_id, step_idx));
-                        }
-                    }
-                }
-            } else {
-                for &(_, from, to) in list_ranges {
-                    if !crate::watch::skipped_by_kernel(from, to) {
-                        missing_ranges.push((from, to));
-                    }
-                }
-            }
-
-            // If this list itself writes title memory, later joined lists cannot
-            // reuse early textures or fills from before this write.
-            if list.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..) | Step::Run(..))) {
-                saw_earlier_title_write = true;
-            }
-        }
-
-        if !any_early_ask {
+            })
+            .collect();
+        let Turn { covered: valid_covered, missing: missing_ranges, fills: valid_fills, any } = Turn::of(&lists, whole, air, reuse_copy);
+        if !any {
             return None;
         }
-
-        // Any range present in `missing_ranges` (because a later joined part
-        // needed it without its own valid EarlyAsk, or because a bucket was
-        // dirtied) MUST NOT remain in `valid_covered` — otherwise `j.ahead`
-        // could claim it was covered before `missing_ranges` is asked.
-        let valid_covered = subtract_missing(valid_covered, &missing_ranges);
 
         if !reuse_ask {
             // `Mode::Check`: verify `valid_covered` against the kernel at the
@@ -941,7 +1009,7 @@ impl TurnPrep {
             stat_add(S_ASK_MISSING, stats.missing_ranges);
             stat_add(S_CHECK_DIFFS, stats.check_diffs);
             stat_add(S_CHECK_PAGES, stats.check_pages);
-            return Some(TurnPrep { valid_textures, valid_fills });
+            return Some(TurnPrep { valid_fills });
         }
 
         let stats = crate::watch::install_early_and_ask(&valid_covered, &missing_ranges, check);
@@ -949,37 +1017,30 @@ impl TurnPrep {
         stat_add(S_ASK_MISSING, stats.missing_ranges);
         stat_add(S_CHECK_DIFFS, stats.check_diffs);
         stat_add(S_CHECK_PAGES, stats.check_pages);
-        Some(TurnPrep { valid_textures, valid_fills })
+        Some(TurnPrep { valid_fills })
     }
 }
 
 /// Removes any page range in `valid_covered` that overlaps any byte range in
 /// `missing_ranges`, returning sorted, merged page ranges.
-fn subtract_missing(mut valid_covered: Vec<(usize, usize)>, missing_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    valid_covered.retain(|r| r.0 < r.1);
-    valid_covered.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(valid_covered.len());
-    for (first, last) in valid_covered {
-        match merged.last_mut() {
-            Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
-            _ => merged.push((first, last)),
-        }
-    }
+/// (Both joined first: a list that was given the heap pass's refreshes has
+/// some 4,300 missing ranges, and each covered one is compared only with those
+/// near it.)
+fn subtract_missing(valid_covered: Vec<(usize, usize)>, missing_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let merged = crate::watch::merge_page_ranges(valid_covered);
     if missing_ranges.is_empty() {
         return merged;
     }
-    let mut miss: Vec<(usize, usize)> = missing_ranges
+    let miss = missing_ranges
         .iter()
         .filter(|r| r.0 < r.1)
         .map(|&(s, e)| (s / crate::watch::PAGE, e.div_ceil(crate::watch::PAGE)))
         .collect();
-    miss.sort_unstable();
+    let miss = crate::watch::merge_page_ranges(miss);
     let mut out = Vec::with_capacity(merged.len());
     for (mut from, to) in merged {
-        for &(mf, ml) in &miss {
-            if ml <= from {
-                continue;
-            }
+        let near = miss.partition_point(|m| m.1 <= from);
+        for &(mf, ml) in &miss[near..] {
             if mf >= to {
                 break;
             }
@@ -1021,14 +1082,14 @@ pub(crate) fn line(frames: f64) {
         );
     }
 
-    let s: [u64; 18] = std::array::from_fn(|i| R2_STATS[i].swap(0, Ordering::Relaxed));
-    if !named() && s[S_QUEUED] == 0 {
+    let s: [u64; 17] = std::array::from_fn(|i| R2_STATS[i].swap(0, Ordering::Relaxed));
+    if !wanted() && s[S_QUEUED] == 0 {
         return;
     }
     tracing::info!(
         "R2 submission prep (VICTORY_SUBMIT_PREP={:?}, check={}) per frame: queued {:.1}, done {:.1}, cancelled {:.1}, behind wait {:.1}, \
          floor stale {:.1}; fronts reused {:.1} (stale {:.1}); ask ranges reused {:.1}, missing {:.1}, dirty bucket {:.1}; \
-         check diffs {:.2} ({:.1} pages); early copies: shadows {:.1} (held {:.1}), textures skipped {:.1}, fills skipped {:.1}; \
+         check diffs {:.2} ({:.1} pages); early copies: shadows {:.1} (held {:.1}), fills skipped {:.1}; \
          lane waited {:.2} ms, workers {:.2} ms",
         mode(),
         check_on(),
@@ -1046,7 +1107,7 @@ pub(crate) fn line(frames: f64) {
         s[S_CHECK_PAGES] as f64 / f,
         s[S_SHADOWS_COPIED] as f64 / f,
         s[S_SHADOWS_HELD] as f64 / f,
-        s[S_TEXTURES_SKIPPED] as f64 / f,
+
         s[S_FILLS_SKIPPED] as f64 / f,
         s[S_LANE_WAIT_NS] as f64 / 1e6 / f,
         s[S_WORKER_US] as f64 / 1e3 / f,
@@ -1068,6 +1129,214 @@ mod tests {
     #[test]
     fn subtract_missing_merges_and_handles_empty() {
         assert_eq!(subtract_missing(vec![(5, 10), (1, 6), (20, 20)], &[]), vec![(1, 10)]);
+    }
+
+    /// Write-watched title memory of a test's own, let go at its end.
+    struct Memory(usize);
+
+    impl Memory {
+        fn new(len: usize) -> Memory {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            const MEM_WRITE_WATCH: u32 = 0x20_0000;
+            // SAFETY: an allocation of the test's own.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            Memory(at as usize)
+        }
+    }
+
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the allocation made above.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A preparation that is done, with what `made` left.
+    fn done(queue: usize, made: PrepResult) -> Arc<SubmissionPrep> {
+        let prep = SubmissionPrep::for_recordings(1, queue, None, false);
+        *prep.phase.lock().unwrap() = Phase::Done;
+        *prep.result.lock().unwrap() = made;
+        prep
+    }
+
+    /// A list is folded, asked about and one of its fills copied early. At its
+    /// turn it is given the heap pass's refreshes (`HostList::take_given`):
+    /// the fold used must have them, they must be asked about, and no fill is
+    /// left out for one that stood at another place of the list.
+    #[test]
+    fn a_list_given_refreshes_at_its_turn_is_folded_again_and_they_are_asked_about() {
+        let _one = crate::watch::one_test_at_a_time();
+        const PAGE: usize = crate::watch::PAGE;
+        let title = Memory::new(64 * PAGE);
+        let (own, scene) = (title.0, title.0 + 32 * PAGE);
+        let mut side = vec![0u8; 8 * PAGE];
+        let shadow = |at: usize, data: *mut u8| crate::shadow::Shadow::unbacked(at as u64, data, 4 * PAGE as u64, false);
+        let drawn = shadow(own, side.as_mut_ptr());
+        // SAFETY: inside `side`.
+        let picked = shadow(scene, unsafe { side.as_mut_ptr().add(4 * PAGE) });
+        let (list, queue) = (0x1234, 0xdead_0010usize);
+        let mut steps = vec![
+            Step::Fill(0x100, own + 60 * PAGE, 16, None),
+            Step::Refresh(drawn.clone(), own, PAGE),
+            Step::Fill(0x200, own + 61 * PAGE, 16, None),
+        ];
+        let mut fills = Fills::default();
+        let folded = plan_steps(list, 0, &steps, false, Some(&mut fills));
+        let early_fills: Vec<EarlyFill> = fills.found.iter().map(|f| f.0).collect();
+        assert_eq!(early_fills.iter().map(|f| f.step).collect::<Vec<_>>(), [0, 2]);
+        let early_ask = crate::watch::ask_early_ranges(&[(own, own + PAGE)], &AtomicBool::new(false));
+        let prep = done(
+            queue,
+            PrepResult {
+                fronts: vec![folded],
+                early_ask: Some(early_ask),
+                wait_floor: queue_floor(queue),
+                copy_write_gen: crate::watch::our_write_gen(),
+                early_fills,
+            },
+        );
+        fn turn<'a>(prep: &Arc<SubmissionPrep>, list: usize, steps: &[Step], front: &'a ListFront) -> TurnList<'a> {
+            TurnList { prep: Some((prep.clone(), 0)), id: list, mark: steps_mark(steps), writes_title: false, front }
+        }
+
+        // The pass's refreshes, in front of all the others.
+        super::super::put_among(&mut steps, 0, &[(picked.clone(), scene as u64, (scene + PAGE) as u64)]);
+        let front = prep.take_front_of(list, steps_mark(&steps)).unwrap_or_else(|| list_front(&steps, false));
+        assert!(
+            front.whole.iter().any(|w| Arc::ptr_eq(&w.0, &picked) && (w.1, w.2) == (scene, scene + PAGE)),
+            "the fold used does not have what the list was given"
+        );
+        let spans = join_fronts(std::slice::from_ref(&front), &[]);
+        assert!(spans.iter().any(|s| Arc::ptr_eq(&s.0, &picked)), "nor the refreshes in front of the steps");
+        let at_turn = Turn::of(&[turn(&prep, list, &steps, &front)], &super::super::join_whole(std::slice::from_ref(&front)), &[], true);
+        assert!(at_turn.missing.contains(&(scene, scene + PAGE)), "what it was given is not asked about: {:?}", at_turn.missing);
+        assert!(!at_turn.covered.iter().any(|r| r.0 * PAGE < scene + PAGE && scene < r.1 * PAGE));
+        assert!(at_turn.any, "what was asked early is still good");
+        // (Place 2 is the refresh now, and the fill that stood there is 3.)
+        assert!(at_turn.fills.is_empty(), "fills of the list as it was: {:?}", at_turn.fills);
+    }
+
+    /// The same with nothing given: all of it is used. (Another thread of the
+    /// process may note a write of ours in the same buckets: some tries.)
+    #[test]
+    fn a_list_given_nothing_is_taken_as_prepared() {
+        let _one = crate::watch::one_test_at_a_time();
+        const PAGE: usize = crate::watch::PAGE;
+        let title = Memory::new(64 * PAGE);
+        let mut side = vec![0u8; 4 * PAGE];
+        let drawn = crate::shadow::Shadow::unbacked(title.0 as u64, side.as_mut_ptr(), 4 * PAGE as u64, false);
+        let (list, queue) = (0x5678, 0xdead_0011usize);
+        let mut steps =
+            vec![Step::Refresh(drawn.clone(), title.0, PAGE), Step::Fill(0x100, title.0 + 60 * PAGE, 16, None)];
+        let good = (0..50).any(|_| {
+            let mut fills = Fills::default();
+            let folded = plan_steps(list, 0, &steps, false, Some(&mut fills));
+            let early_ask = crate::watch::ask_early_ranges(&[(title.0, title.0 + PAGE)], &AtomicBool::new(false));
+            let prep = done(
+                queue,
+                PrepResult {
+                    fronts: vec![folded],
+                    early_ask: Some(early_ask),
+                    wait_floor: queue_floor(queue),
+                    copy_write_gen: crate::watch::our_write_gen(),
+                    early_fills: fills.found.iter().map(|f| f.0).collect(),
+                },
+            );
+            super::super::put_among(&mut steps, 0, &[]);
+            let front = prep.take_front_of(list, steps_mark(&steps)).expect("the fold made ahead");
+            let lists = |air: &[(usize, usize)]| {
+                let list = TurnList {
+                    prep: Some((prep.clone(), 0)),
+                    id: list,
+                    mark: steps_mark(&steps),
+                    writes_title: false,
+                    front: &front,
+                };
+                Turn::of(&[list], &super::super::join_whole(std::slice::from_ref(&front)), air, true)
+            };
+            let turn = lists(&[]);
+            let all = turn.missing.is_empty()
+                && turn.covered == [(title.0 / PAGE, title.0 / PAGE + 1)]
+                && turn.fills.contains(&(list, 1));
+            // A flight in the air may write what the fill read.
+            let under = lists(&[(title.0 + 60 * PAGE, title.0 + 61 * PAGE)]);
+            assert!(under.fills.is_empty());
+            // The queue went past a wait met in memory: nothing holds.
+            raise_queue_floor(queue);
+            let past = lists(&[]);
+            assert!(!past.any && past.covered.is_empty() && past.fills.is_empty());
+            assert_eq!(past.missing, [(title.0, title.0 + PAGE)]);
+            all
+        });
+        assert!(good, "nothing of what was prepared was ever used");
+    }
+
+    /// What the heap pass found for a list that picks views of the heap is
+    /// left for its turn; of any other list it is taken when it is prepared.
+    #[test]
+    fn the_pass_of_a_list_that_picks_is_left_for_its_turn() {
+        assert!(super::super::given_at_the_turn(Some((0x7000, 3))));
+        assert!(!super::super::given_at_the_turn(None));
+    }
+
+    /// A list that writes title memory ahead of another one of its turn: the
+    /// fills copied early for that one read what stood there before, whether
+    /// the first was prepared or is a list of ours.
+    #[test]
+    fn no_early_fill_is_used_behind_a_list_that_writes_title_memory() {
+        let _one = crate::watch::one_test_at_a_time();
+        const PAGE: usize = crate::watch::PAGE;
+        let title = Memory::new(8 * PAGE);
+        let queue = 0xdead_0012usize;
+        let fill = EarlyFill { list_id: 2, mark: (1, 2), step: 0, src: title.0, len: 16 };
+        let prep = done(
+            queue,
+            PrepResult {
+                early_ask: Some(crate::watch::ask_early_ranges(&[], &AtomicBool::new(false))),
+                wait_floor: queue_floor(queue),
+                copy_write_gen: crate::watch::our_write_gen(),
+                early_fills: vec![fill],
+                ..Default::default()
+            },
+        );
+        let front = ListFront::default();
+        let ours = TurnList { prep: None, id: 1, mark: (0, 0), writes_title: true, front: &front };
+        let its = TurnList { prep: Some((prep, 0)), id: 2, mark: (1, 2), writes_title: false, front: &front };
+        assert!(Turn::of(&[ours, its], &[], &[], true).fills.is_empty());
+    }
+
+    /// A copy is filled ahead of a turn or held for a submission, never both:
+    /// a submission waits for the filling, and while one holds it, or shaders
+    /// may be writing it, nothing is filled.
+    #[test]
+    fn a_copy_is_filled_early_only_while_no_submission_holds_it() {
+        let mut room = vec![0u8; 4096];
+        let copy = crate::shadow::Shadow::unbacked(0x10_0000, room.as_mut_ptr(), 4096, true);
+        let filling = copy.try_early_lock().expect("nobody holds it");
+        assert!(copy.try_early_lock().is_none());
+        assert!(copy.try_acquire_flight_now().is_none());
+        let held = Arc::new(AtomicBool::new(false));
+        let waits = std::thread::spawn({
+            let (copy, held) = (copy.clone(), held.clone());
+            move || {
+                let guard = copy.acquire_flight();
+                held.store(true, Ordering::SeqCst);
+                guard
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!held.load(Ordering::SeqCst), "held while it is filled");
+        drop(filling);
+        let first = waits.join().unwrap();
+        let second = copy.try_acquire_flight_now().expect("held by several submissions");
+        assert!(copy.try_early_lock().is_none());
+        drop(first);
+        assert!(copy.try_early_lock().is_none(), "one of two let go");
+        copy.writing(0x10_0000, 16);
+        drop(second);
+        assert!(copy.try_early_lock().is_none(), "shaders may be writing it");
     }
 
     #[test]
