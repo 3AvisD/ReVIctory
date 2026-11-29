@@ -4863,6 +4863,7 @@ impl HostHeap {
     }
 
     /// What slot `index` views.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         use windows::core::Interface;
         let raw = self.kept.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire);

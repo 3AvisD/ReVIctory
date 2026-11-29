@@ -18,7 +18,7 @@
 //! mapped (once mapped by a fault it is ordinary view memory again, guarded
 //! and asked about as such).
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// The page of the runtime's table and of the guards (`crate::watch`).
@@ -626,6 +626,46 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
     #[cfg(feature = "diagnostics")]
     crate::late::mapped(at, len);
     note(&pages, Seen::Done);
+}
+
+/// The pages whose views leave ([`title_memory_leaving`]), and how many.
+static LEAVING: Bits = Bits::new();
+static LEAVES: AtomicUsize = AtomicUsize::new(0);
+
+/// The title unmapped the page at `at`, and the view that is still there is
+/// to be unmapped beside it (`leaves`), or is gone now. Told with the change of
+/// mapping held (`crate::watch::title_memory_remapping`) when it begins, and
+/// once the view is gone, under nothing, when it ends.
+///
+/// What it is for: the promise to readers in place
+/// (`crate::watch::title_memory_reading`). The system goes on saying that the
+/// page is there, so who asks it would read what may go under it; what asks
+/// before reading in place asks this first ([`leaving`]). A reader that asked
+/// before the page began to leave was waited for then.
+pub fn title_memory_leaving(at: usize, leaves: bool) {
+    if LEAVING.get(at / PAGE) == leaves {
+        return;
+    }
+    if leaves {
+        LEAVES.fetch_add(1, Ordering::SeqCst);
+    }
+    LEAVING.set(at / PAGE, leaves);
+    if !leaves {
+        LEAVES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a view of `[start, end)` leaves ([`title_memory_leaving`]). To be
+/// asked before the system is.
+pub(crate) fn leaving(start: usize, end: usize) -> bool {
+    LEAVES.load(Ordering::SeqCst) != 0 && LEAVING.any_in(start / PAGE, end.div_ceil(PAGE))
+}
+
+/// Whether all of `[at, at + len)` is there to be read in place, for as long
+/// as [`crate::title_memory_reading`] is held. (What the table shows alone is
+/// found committed, through the table: read in place, it would fault.)
+pub fn title_memory_there(at: usize, len: usize) -> bool {
+    crate::texture::committed(at as *const u8, len) && !any(at, at.saturating_add(len))
 }
 
 /// A fault had the runtime map `[at, at + len)` (whole pages), a view of

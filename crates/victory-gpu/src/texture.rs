@@ -2095,6 +2095,10 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // (What the title has unmapped and the system still shows is not there.)
+    if crate::soft::leaving(at as usize, (at as usize).saturating_add(len)) {
+        return false;
+    }
     if by_query() {
         return committed_by_query(at, len);
     }
@@ -2287,7 +2291,7 @@ fn mapped_bytes_asked(at: *const u8, len: usize) -> u64 {
         let mut block = start & !(BLOCK - 1);
         while block < end {
             let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
+            if committed(lo as *const u8, 1) {
                 there += (hi - lo) as u64;
             }
             block = block.saturating_add(BLOCK);
