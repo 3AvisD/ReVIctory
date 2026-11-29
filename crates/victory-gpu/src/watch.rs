@@ -1523,9 +1523,17 @@ static DIRECT_WRITE_BUCKET: [std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; OUR_WRITE_BUCKETS];
 /// Per 256 KiB bucket: latest generation of any write of ours, including
 /// `landed_beside` (which notes the journal, so early asks need not re-ask the
-/// kernel, while early fills and texture refreshes must re-read title memory).
+/// kernel, while early fills must re-read title memory).
 static ANY_WRITE_BUCKET: [std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; OUR_WRITE_BUCKETS];
+
+/// Whether our own writes are noted at all: only where something is prepared
+/// ahead that they may make stale. (Landings, our buffer copies and the
+/// title's reads come by some ten thousand times a frame. The same answer for
+/// the whole run: what a guard begins it ends.)
+fn our_writes_noted() -> bool {
+    cfg!(test) || crate::host::prep::wanted()
+}
 
 fn bump_write_buckets(table: &[std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS], first: usize, last: usize, epoch: u64) {
     if first >= last {
@@ -1580,7 +1588,7 @@ pub(crate) struct OurWriteGuard {
 
 impl Drop for OurWriteGuard {
     fn drop(&mut self) {
-        if self.len == 0 {
+        if self.len == 0 || !our_writes_noted() {
             return;
         }
         note_our_write(self.at, self.len);
@@ -1590,7 +1598,7 @@ impl Drop for OurWriteGuard {
 
 /// Begins a direct write of ours into title memory `[at, at + len)`.
 pub(crate) fn our_write_guard(at: usize, len: usize) -> OurWriteGuard {
-    if len != 0 {
+    if len != 0 && our_writes_noted() {
         OUR_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     OurWriteGuard { at, len }
@@ -1598,7 +1606,7 @@ pub(crate) fn our_write_guard(at: usize, len: usize) -> OurWriteGuard {
 
 /// Notes that our own code directly wrote or remapped `[at, at + len)`.
 pub(crate) fn note_our_write(at: usize, len: usize) {
-    if len == 0 {
+    if len == 0 || !our_writes_noted() {
         return;
     }
     let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
@@ -1616,10 +1624,10 @@ pub(crate) fn note_our_write(at: usize, len: usize) {
 
 /// Notes that `landed_beside` wrote `spans` (and their aliases) via another
 /// view: `JOURNAL.notes` already has those pages, so only `ANY_WRITE_BUCKET`
-/// is bumped (invalidating early fills and early texture refreshes without
-/// forcing a kernel `GetWriteWatch` re-ask).
+/// is bumped (invalidating early fills without forcing a kernel
+/// `GetWriteWatch` re-ask).
 fn note_beside_write(spans: &[(usize, usize)], aliases: &[(usize, Vec<usize>)]) {
-    if spans.is_empty() {
+    if spans.is_empty() || !our_writes_noted() {
         return;
     }
     let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
@@ -1638,9 +1646,30 @@ fn note_beside_write(spans: &[(usize, usize)], aliases: &[(usize, Vec<usize>)]) 
     }
 }
 
+/// The card wrote title memory `[at, at + len)`, which it has in place, with
+/// nothing for the write watch to know: fills made ahead from it are made
+/// again.
+pub(crate) fn note_other_bytes(at: usize, len: usize) {
+    if len != 0 && our_writes_noted() {
+        note_beside_write(&[(at, len)], &elsewhere(at, len));
+    }
+}
+
+/// The runtime's table shows other pages at `[at, at + len)`, or none: fills
+/// made ahead from there are made again. (No lock is taken: the runtime holds
+/// its table's.)
+pub(crate) fn note_other_pages(at: usize, len: usize) {
+    if len != 0 {
+        note_beside_write(&[(at, len)], &[]);
+    }
+}
+
 /// Notes a write of ours whose destination range is unknown (e.g. `Step::Run`):
-/// invalidates every earlier early ask, fill, and texture refresh.
+/// invalidates every earlier early ask and fill.
 pub(crate) fn note_global_our_write() {
+    if !our_writes_noted() {
+        return;
+    }
     let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     OUR_WRITE_GLOBAL.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
 }
@@ -4880,7 +4909,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         // bit nor claim, and is only to spare it the second.)
         KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner()).push((first, last));
         KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        OUR_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if our_writes_noted() {
+            OUR_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         #[cfg(test)]
         in_flight(Step::WriteNoted);
     }
@@ -4930,7 +4961,9 @@ impl Drop for KernelWrite {
             kernel.swap_remove(i);
             KERNEL_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
-        OUR_WRITES_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if our_writes_noted() {
+            OUR_WRITES_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 

@@ -615,6 +615,8 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
         quiet_lost(&range());
         quiet_lost(&shown_with(at, len));
     }
+    // (Another page, or none, is there now: no write of anybody's says so.)
+    crate::watch::note_other_pages(at, len);
     if !soft {
         unstamp(at, len);
         return;

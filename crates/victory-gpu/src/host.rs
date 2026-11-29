@@ -3301,10 +3301,15 @@ pub(super) fn flying_written_snapshot() -> Vec<(usize, usize)> {
 /// Acquires active-flight holds (`Shadow::acquire_flight`) on every distinct
 /// `Shadow` refreshed or written by `runs` so R2 early-prep workers cannot
 /// mutate those copies while this submission prepares or runs on the card.
+/// None without such workers ([`prep::wanted`]): some 20,000 steps and 4,500
+/// copies a frame are looked through for it, on the submitting thread.
 fn acquire_flight_guards(
     runs: &[&HostList],
     whole: Option<&[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)]>,
 ) -> Vec<crate::shadow::FlightGuard> {
+    if !prep::wanted() {
+        return Vec::new();
+    }
     let mut seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
     let mut guards = Vec::new();
     if let Some(whole) = whole {
@@ -4574,6 +4579,11 @@ fn declare_once() -> bool {
 fn in_place_landed<'a>(back: impl Iterator<Item = &'a Declared>) {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for (shadow, declared) in back {
+        // (The fills made ahead read title memory itself, whether another
+        // copy of it has to be told or not.)
+        if shadow.in_place() && prep::wanted() {
+            declared.iter().for_each(|&(from, to)| crate::watch::note_other_bytes(from, to - from));
+        }
         if shadow.in_place_tells() {
             ranges.extend(declared.iter().copied());
         }
@@ -6801,6 +6811,11 @@ impl Host {
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
+        // (No step of the lists names these copies: from here on nothing is
+        // copied into them ahead of a turn, as into those that are named.)
+        if prep::wanted() {
+            flight_guards.extend(picked.written.iter().chain(&picked.looked).map(|(shadow, ..)| shadow.acquire_flight()));
+        }
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }

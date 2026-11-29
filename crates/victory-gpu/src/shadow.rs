@@ -723,8 +723,13 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
         // If an R2 early-prep worker is currently copying into this card shadow
         // (and this submission itself did not acquire a FlightGuard on it, so it
         // does not use it), leave it touched for the next submission.
-        let Some(guard) = shadow.try_acquire_flight_now() else {
-            return true;
+        let guard = if crate::host::prep::wanted() {
+            let Some(guard) = shadow.try_acquire_flight_now() else {
+                return true;
+            };
+            Some(guard)
+        } else {
+            None
         };
         let ranges = shadow
             .card
@@ -743,7 +748,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));
-            guards.push(guard);
+            guards.extend(guard);
         }
         true
     });
