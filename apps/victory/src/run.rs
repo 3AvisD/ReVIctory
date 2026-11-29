@@ -307,12 +307,15 @@ pub fn run(
         unsafe { victory_loader::constant_ring::apply_asked(image.base(), size) };
     }
     // The title's texture level pump retires what is done before it issues
-    // more (VICTORY_TITLE_PUMP_RETIRE; off without it).
+    // more (VICTORY_TITLE_PUMP_RETIRE; off without it), or calls code of ours
+    // first (VICTORY_TITLE_PUMP_POLL, VICTORY_TITLE_PUMP_WAIT_US,
+    // VICTORY_TITLE_POLL_MID; off without them).
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        let asked = victory_hle::title_pump_asked();
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::stream_pump::apply_asked(image.base(), size) };
+        unsafe { victory_loader::stream_pump::apply_asked(image.base(), size, asked) };
     }
     // The title's submission thread puts its cache-flush list in the call of
     // the lists around it (VICTORY_TITLE_SUBMIT_MERGE; off without it).
