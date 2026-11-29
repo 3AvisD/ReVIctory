@@ -1429,6 +1429,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Scatter);
     lift_thread();
     let began = std::time::Instant::now();
     let done = map_scattered(addresses, n, pages);
@@ -2180,6 +2181,7 @@ pub(crate) fn held_while_idle() {
 /// thread gets to it. Ranges mapped from one another, or not on whole pages,
 /// are mapped in the call, after what was asked before.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> bool {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::CopyMappings);
     if legacy::on() {
         return legacy::map_aliases_later(ranges);
     }
