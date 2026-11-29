@@ -947,10 +947,11 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     guard_elsewhere(start, end);
     let now = crate::watch::next_asking();
     let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
-    let written = stamps
-        .range(start / PAGE..end.div_ceil(PAGE))
-        .map(|(&page, &w)| (page, w))
-        .collect();
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut written = Vec::new();
+    for (&page, &w) in stamps.range(first..last) {
+        crate::watch::put_note(&mut written, (page, w), first, last);
+    }
     Some((now, written))
 }
 
