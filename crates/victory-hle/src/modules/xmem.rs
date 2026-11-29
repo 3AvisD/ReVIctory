@@ -1087,6 +1087,11 @@ fn tell_written(shown: Vec<(usize, usize)>) {
     }
 }
 
+/// [`soft::coming_into`], for DirectStorage's page lists.
+pub(crate) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
+    soft::coming_into(pages, offset, len)
+}
+
 /// [`soft::behind`], for a destination of DirectStorage's.
 pub(crate) fn pages_behind(at: usize, len: usize) -> Option<soft::Behind> {
     if legacy::on() { None } else { soft::behind(at, len) }

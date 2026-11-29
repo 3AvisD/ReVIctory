@@ -147,8 +147,10 @@ thread_local! {
 /// the page lock, 22 for the change of mapping, 23 for old views to go, 24
 /// microseconds in the unmappings beside the title, 25 how many those were,
 /// 26 views that left and were unmapped in one call (a page over another), 27
-/// pages DirectStorage wrote straight into ([`writes_pages`]).
-static COUNTS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+/// pages DirectStorage wrote straight into ([`writes_pages`]); of
+/// [`victory_gpu::soft_told`]: 28 nanoseconds in telling once more, 29 waiting
+/// for mappings ([`told_mapped`]), 30 marking the pages bytes come into.
+static COUNTS: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
 /// The longest of one call since the line, as 21, 22 and 23 of [`COUNTS`].
 static LONGEST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -596,8 +598,7 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
         }
     }
     for (at, n) in shown {
-        told_mapped(at, n);
-        victory_gpu::title_memory_soft_shown(at, n * PAGE);
+        told(at, n);
     }
     (unmap, map)
 }
@@ -935,8 +936,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
         }
     }
     for (at, n) in shown {
-        told_mapped(at, n);
-        victory_gpu::title_memory_soft_shown(at, n * PAGE);
+        told(at, n);
     }
 }
 
@@ -1124,7 +1124,7 @@ impl Behind {
     pub(crate) fn write<E>(&self, fill: impl FnOnce(&mut [u8]) -> Result<usize, E>) -> Option<Result<(), E>> {
         let runs = super::runs_of(self.slices.iter());
         let slices: Vec<Option<Slice>> = self.slices.iter().cloned().map(Some).collect();
-        let _coming = victory_gpu::title_memory_coming(&super::shown_of(&slices, self.within, self.len));
+        let _coming = coming(&slices, self.within, self.len);
         let filled = match super::window_of(&runs, self.within, self.len) {
             Some(mut window) => fill(window.bytes()).map(drop),
             None => {
@@ -1144,6 +1144,43 @@ impl Behind {
         count(27, self.slices.len() as u64);
         Some(filled)
     }
+}
+
+/// The addresses `slices` show at (from `within` on, `len` bytes) marked as
+/// memory bytes come into ([`victory_gpu::title_memory_coming`]), for as long
+/// as what is returned lives; nothing without [`victory_gpu::soft_told`].
+fn coming(slices: &[Option<Slice>], within: usize, len: usize) -> Option<victory_gpu::Coming> {
+    if !victory_gpu::soft_told() {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let coming = victory_gpu::title_memory_coming(&super::shown_of(slices, within, len));
+    count(30, began.elapsed().as_nanos() as u64);
+    Some(coming)
+}
+
+/// [`coming`], of a page list's bytes.
+pub(super) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
+    if !victory_gpu::soft_told() {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let coming = victory_gpu::title_memory_coming(&super::shown_at(pages, offset, len));
+    count(30, began.elapsed().as_nanos() as u64);
+    Some(coming)
+}
+
+/// All of `[at, at + n * PAGE)` has been told ([`victory_gpu::soft_told`]).
+fn told(at: usize, n: usize) {
+    if !victory_gpu::soft_told() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    told_mapped(at, n);
+    count(29, began.elapsed().as_nanos() as u64);
+    let began = std::time::Instant::now();
+    victory_gpu::title_memory_soft_shown(at, n * PAGE);
+    count(28, began.elapsed().as_nanos() as u64);
 }
 
 /// Threads in [`map_now`] that have marked their entry.
@@ -1201,8 +1238,7 @@ fn map_now(page: usize) -> bool {
     // with no fault, and the GPU side is told of the view only after: until it
     // is, what was read of the page at its other addresses is not known to be
     // what is there.
-    let shown: Vec<(usize, usize)> = super::shown_of(&[Some(slice.clone())], 0, PAGE);
-    let coming = victory_gpu::title_memory_coming(&shown);
+    let coming = coming(&[Some(slice.clone())], 0, PAGE);
     // A cut and a map, retried once: another thread may be cutting the same
     // placeholder.
     CHANGING.set(true);
@@ -1449,7 +1485,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     if level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let n: [u64; 28] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let n: [u64; 31] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let [read, written, passed, told_elsewhere, through_other, gpu_only] = victory_gpu::soft_counts();
     let (pages, mapped) = {
         let table = table();
@@ -1491,7 +1527,8 @@ pub(super) fn line(secs: f64) -> Option<String> {
              {:.1} of them mapped beside it; {:.1} views left to be unmapped beside it, {:.1} of them unmapped in its call after all; {:.1} maps where the old view was still to go; \
              at most {} unmappings and {} mappings to do beside it; {:.1} of those maps of the page the old view shows, the views left {:.1} ms before on average; {:.1} pages over another; \
              per second the calls waited {:.2} ms for the page lock (one at most {:.2}), {:.2} ms for the change of mapping (at most {:.2}), {:.2} ms for old views to go before either (at most {:.2}); \
-             an unmapping beside them takes {:.0} us; pages DirectStorage wrote straight into, not mapped (VICTORY_SOFT_WRITE_PAGES) {:.1}; pages touched and mapped per second by thread (VICTORY_SOFT_AHEAD={}): {}",
+             an unmapping beside them takes {:.0} us; pages DirectStorage wrote straight into, not mapped (VICTORY_SOFT_WRITE_PAGES) {:.1}; what is told once more (VICTORY_SOFT_TOLD={}): {:.2} ms a second in the telling, {:.2} waiting for mappings, {:.2} marking the pages bytes come into; \
+             pages touched and mapped per second by thread (VICTORY_SOFT_AHEAD={}): {}",
             aside(),
             per(calls),
             per(scattered),
@@ -1515,6 +1552,10 @@ pub(super) fn line(secs: f64) -> Option<String> {
             LONGEST[2].swap(0, Ordering::Relaxed) as f64 / 1e6,
             n[24] as f64 / n[25].max(1) as f64,
             per(n[27]),
+            u8::from(victory_gpu::soft_told()),
+            n[28] as f64 / 1e6 / secs,
+            n[29] as f64 / 1e6 / secs,
+            n[30] as f64 / 1e6 / secs,
             ahead(),
             by_thread(secs),
         )

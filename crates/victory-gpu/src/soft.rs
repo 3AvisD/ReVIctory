@@ -668,6 +668,17 @@ pub fn title_memory_there(at: usize, len: usize) -> bool {
     crate::texture::committed(at as *const u8, len) && !any(at, at.saturating_add(len))
 }
 
+/// Whether the table's changes are told so that nothing read of a page before
+/// all was told counts as what is there (`VICTORY_SOFT_TOLD`, on; `0`: told as
+/// before, with the three holes `what_is_not_told_changed_is_what_was_read` of
+/// the runtime's tests finds; A/B-able): once more when the GPU side knows
+/// where else a page is seen ([`title_memory_soft_shown`]), behind who maps the
+/// page elsewhere just then (the runtime's `told_mapped`), and with the pages
+/// bytes are coming into marked ([`title_memory_coming`]).
+pub fn soft_told() -> bool {
+    crate::toggled!("VICTORY_SOFT_TOLD")
+}
+
 /// The pages bytes are coming into ([`title_memory_coming`]), each with how
 /// many writes are under way, and their bits.
 static COMING: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());

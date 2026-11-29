@@ -2177,7 +2177,7 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    let _coming = victory_gpu::title_memory_coming(&super::xmem::shown_at(pages, offset, len));
+    let _coming = super::xmem::coming_into(pages, offset, len);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
