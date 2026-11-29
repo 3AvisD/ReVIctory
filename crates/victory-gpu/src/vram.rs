@@ -469,54 +469,6 @@ pub(crate) struct Candidate {
     pub(crate) backing: Backing,
 }
 
-/// Whether a copy the title still has the bytes of goes the sooner the fuller
-/// the card is (`VICTORY_VRAM_KEEP_BY_ROOM=1`; off without it: over the line
-/// all unused for 2.5 s go, as before): [`held_ms`].
-///
-/// Over the line everything nothing holds went, whatever the room left. In
-/// play-20261128-194129 the card stood at 89 % of its budget with textures
-/// 4.4 GB of the 10.6 it held: the line at 85 could not be reached, so each
-/// look let go of all there was (7,354 copies in five looks, 607 MB), and of
-/// 22,754 slot writes of the last five seconds that found no copy 5,057 were
-/// of textures let go within the minute before, 1,946 within ten seconds. The
-/// gap up to where new textures stop, 944 MB there, stood empty.
-pub(crate) fn keep_by_room() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_VRAM_KEEP_BY_ROOM") {
-        return on;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_VRAM_KEEP_BY_ROOM"))
-}
-
-/// How long (ms) a copy whose bytes the title still has must have been unused
-/// to go over the line, with `used` of `budget` in use (what is kept for other
-/// uses counted), the line at `line` percent and new textures stopping at
-/// `room`: from a minute at the line to what the plan asks of any (`idle_ms`)
-/// at seven eighths of the way to where they stop. What is in use rises into
-/// the gap until as much has been unused that long as comes to be unused.
-pub(crate) fn held_ms(budget: u64, used: u64, line: u64, room: u64, idle_ms: u64) -> u64 {
-    let (from, to) = (budget / 100 * line, budget / 100 * room);
-    let gap = to.saturating_sub(from);
-    if gap == 0 {
-        return idle_ms;
-    }
-    // In sixteenths of the gap.
-    let over = (u128::from(used.saturating_sub(from)) * 16 / u128::from(gap)).min(16);
-    let ms = match over {
-        0..4 => 60_000,
-        4..8 => 30_000,
-        8..11 => 15_000,
-        11..14 => 7_000,
-        _ => idle_ms,
-    };
-    ms.max(idle_ms)
-}
-
-/// Copies over the line that stayed as the card had room ([`keep_by_room`]),
-/// since the start: looks at them, and the bytes of the last look's.
-pub(crate) static KEPT_BY_ROOM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
 /// How long a copy has been unused, in steps: over a minute first, then over
 /// fifteen seconds, over five, and the rest.
 fn age_step(idle: u64) -> u8 {
@@ -941,12 +893,6 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         if let Some(line) = crate::ledger::line() {
             tracing::info!("{line}");
         }
-        tracing::info!(
-            "copies the title still has the bytes of that stayed over the line as the card had room (VICTORY_VRAM_KEEP_BY_ROOM={}): {} at the last look of each, since the start {} times",
-            u8::from(keep_by_room()),
-            format_args!("{} MB", mb(KEPT_BY_ROOM[1].load(Relaxed))),
-            KEPT_BY_ROOM[0].load(Relaxed)
-        );
         let [waits, us, longest] = crate::resource::TEXTURES_WAITED.each_ref().map(|n| n.load(Relaxed));
         tracing::info!(
             "the table of title textures (the sweep's looks hold it, a texture made or released takes it), since the start: waited for {waits} times, {} ms in all, the longest {longest} us",
@@ -992,25 +938,6 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
-
-    #[test]
-    fn what_the_title_holds_goes_the_sooner_the_fuller_the_card() {
-        // 10,000 MB: the line at 8,500, new textures up to 9,300; a
-        // sixteenth of the gap is 50.
-        let at = |used: u64| held_ms(10_000 * MB, used * MB, 85, 93, 2_500);
-        assert_eq!([at(0), at(8_500), at(8_699), at(8_700)], [60_000, 60_000, 60_000, 30_000]);
-        assert_eq!([at(8_899), at(8_901), at(9_049), at(9_051)], [30_000, 15_000, 15_000, 7_000]);
-        assert_eq!([at(9_199), at(9_201), at(9_300), at(12_000)], [7_000, 2_500, 2_500, 2_500]);
-        // Never sooner than the plan says, and as before without a gap.
-        assert_eq!(held_ms(10_000 * MB, 9_100 * MB, 85, 93, 8_000), 8_000);
-        assert_eq!(held_ms(10_000 * MB, 9_100 * MB, 90, 90, 2_500), 2_500);
-        assert_eq!(held_ms(0, 0, 85, 93, 2_500), 2_500);
-        let mut last = u64::MAX;
-        for used in (8_000..10_000).step_by(10) {
-            assert!(at(used) <= last);
-            last = at(used);
-        }
-    }
 
     #[test]
     fn levels_are_given_up_when_two_looks_a_second_apart_agree() {
