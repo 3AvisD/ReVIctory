@@ -202,6 +202,9 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
+    # The end of each submission on a thread of its own (play-20261128-214826 against the A/B turns of
+    # 213945 in the same place, standing: 32.1 against 30.8 fps uncapped, the submitting thread 28.0 against 30.0 ms).
+    $settings.VICTORY_SEND_STAGE = '1'
     # The title's cache-flush list in the call of the lists around it (play-20261128-041402 against
     # 041610: 29.0 against 27.8 fps median, the submit thread 29-30 against 32-33 ms a frame).
     $settings.VICTORY_TITLE_SUBMIT_MERGE = '1'

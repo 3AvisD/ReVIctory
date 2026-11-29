@@ -61,6 +61,8 @@ set VICTORY_PRECISE_BARRIERS=1
 set VICTORY_TITLE_CBV_ALIGN=256
 set VICTORY_TITLE_RING_PAGES=64
 set VICTORY_TITLE_PUMP_RETIRE=1
+rem The end of each submission on a thread of its own.
+set VICTORY_SEND_STAGE=1
 set VICTORY_TITLE_SUBMIT_MERGE=1
 rem (VICTORY_INDIRECT_BATCH_WIDE, VICTORY_CLAMP_SCAN and VICTORY_JOIN_SEND: only with the
 rem software page table, "victory-play.cmd softpages", which sets them.)
