@@ -174,6 +174,28 @@ pub(crate) static REFLECT_GLASS: LiveF32 = LiveF32::new("VICTORY_REFLECT_GLASS",
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
 pub(crate) static REFLECT_WATER: LiveF32 = LiveF32::new("VICTORY_REFLECT_WATER", water_reflect_at_start);
+/// Post-`CS_RayMiss` reflection bound (`crate::ambient`, `VICTORY_REFLECT_RAYMISS`,
+/// on by default at 1; `0` or `off`: off; bounds missed rays at half-res before
+/// spatial/temporal denoising using the ray's own packed direction).
+pub(crate) static REFLECT_RAYMISS: LiveF32 = LiveF32::new("VICTORY_REFLECT_RAYMISS", raymiss_reflect_at_start);
+/// Secondary views' ambient stand-in (`crate::ambient`, `VICTORY_AMBIENT_SECONDARY`,
+/// on by default at 1; `0` or `off`: off; pause menu, wardrobe, and mirrors via
+/// `CS_ApplyProbeIrradiance`).
+pub(crate) static AMBIENT_SECONDARY: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SECONDARY", secondary_at_start);
+/// Off-screen local light gathering (`crate::ambient`, `VICTORY_AMBIENT_LIGHTS`,
+/// on by default at 1; `0` or `off`: off; injects nearby behind-camera lamps and
+/// signs from the title's uploaded light list into the ambient estimate).
+pub(crate) static AMBIENT_LIGHTS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_LIGHTS", lights_at_start);
+/// Depth-buffer ray march for laser sights (`crate::ambient`, `VICTORY_LASER_DEPTH`,
+/// on by default; `0` or `off`: off).
+pub(crate) static LASER_DEPTH: LiveBool = LiveBool::new("VICTORY_LASER_DEPTH", || {
+    std::env::var("VICTORY_LASER_DEPTH").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
+/// Depth-buffer collision stand-in for GPU particles (`crate::ambient`,
+/// `VICTORY_PARTICLE_DEPTH`, on by default; `0` or `off`: off).
+pub(crate) static PARTICLE_DEPTH: LiveBool = LiveBool::new("VICTORY_PARTICLE_DEPTH", || {
+    std::env::var("VICTORY_PARTICLE_DEPTH").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
 pub(crate) static REFLECT_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_MOST", || {
     env_f32("VICTORY_REFLECT_STANDIN_MOST").filter(|v| *v >= 0.0).unwrap_or(2.0)
 });
@@ -222,6 +244,36 @@ fn water_reflect_at_start() -> f32 {
 
 #[cfg(not(windows))]
 fn water_reflect_at_start() -> f32 {
+    0.0
+}
+
+#[cfg(windows)]
+fn raymiss_reflect_at_start() -> f32 {
+    crate::ambient::raymiss_reflect_at_start()
+}
+
+#[cfg(not(windows))]
+fn raymiss_reflect_at_start() -> f32 {
+    0.0
+}
+
+#[cfg(windows)]
+fn secondary_at_start() -> f32 {
+    crate::ambient::secondary_at_start()
+}
+
+#[cfg(not(windows))]
+fn secondary_at_start() -> f32 {
+    0.0
+}
+
+#[cfg(windows)]
+fn lights_at_start() -> f32 {
+    crate::ambient::lights_at_start()
+}
+
+#[cfg(not(windows))]
+fn lights_at_start() -> f32 {
     0.0
 }
 
@@ -366,7 +418,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 25] = [
+    static ENTRIES: [Entry; 30] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -449,6 +501,41 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Water reflections",
             description: "Bounds sky reflections in covered water (under bridges, piers, indoor pools) using the same estimate and sky-lit test as opaque reflections. 0 keeps the title's.",
             kind: number(&REFLECT_WATER, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Pre-denoise ray misses",
+            description: "Bounds missed reflection rays right after CS_RayMiss (1280x720) before spatial and temporal denoising using each ray's own packed direction. Better normals on curved glass and water. 0 disables.",
+            kind: number(&REFLECT_RAYMISS, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Off-screen local lights",
+            description: "Adds nearby behind-camera lamps and signs from the title's uploaded light list into the ambient estimate so rooms stay warm when lamps leave the screen. 0 disables.",
+            kind: number(&AMBIENT_LIGHTS, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Secondary views",
+            description: "Fills black probe misses and bounds indoor sky spikes in views where screen probes do not run (pause menu, wardrobe, mirrors). 0 leaves the title's.",
+            kind: number(&AMBIENT_SECONDARY, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Laser depth collisions",
+            description: "Marches weapon laser sights against cached scene depth so beams stop at walls and obstacles instead of passing through geometry.",
+            kind: Kind::Bool(&LASER_DEPTH),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Particle depth collisions",
+            description: "Bounces ray-traced GPU particles (sparks, debris) off cached scene depth instead of passing through floors and walls.",
+            kind: Kind::Bool(&PARTICLE_DEPTH),
             apply: None,
         },
         Entry {

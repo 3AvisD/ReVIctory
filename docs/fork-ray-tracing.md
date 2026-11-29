@@ -269,6 +269,11 @@ shade corners (`VICTORY_AMBIENT_SHADE`, F8 turns them off).
 | `VICTORY_REFLECT_STANDIN=<share>` | on, the estimate times `<share>` (unset, 0: the title's reflections) |
 | `VICTORY_REFLECT_GLASS=<share>` | bounds indoor glass reflections (`CS_TemporalResolve1_Alpha`, default/on: 1, `0` or `off`: off; shares limit, floor and sky-lit test) |
 | `VICTORY_REFLECT_WATER=<share>` | bounds covered water reflections (`CS_TemporalResolve*Water*`, default/on: 1, `0` or `off`: off; shares limit, floor and sky-lit test) |
+| `VICTORY_REFLECT_RAYMISS=<share>` | bounds missed reflection rays right after `CS_RayMiss` (1280x720, before denoising) using each ray's own packed direction (default/on: 1, `0` or `off`: off) |
+| `VICTORY_AMBIENT_LIGHTS=<share>` | gathers nearby off-screen local lights from `CS_ShadowTileBalanceRTCost` into the ambient estimate so behind-camera lamps/signs still contribute (default/on: 1, `0` or `off`: off) |
+| `VICTORY_AMBIENT_SECONDARY=<share>` | fills black probe misses and bounds indoor sky spikes in secondary views (`CS_ApplyProbeIrradiance`: pause menu, wardrobe, mirrors; default/on: 1, `0` or `off`: off) |
+| `VICTORY_LASER_DEPTH` | on: marches weapon laser sights (`CS_LaserLightShadowRaytracing`) against cached 640x360 scene depth so lasers stop at walls (`0` or `off`: off) |
+| `VICTORY_PARTICLE_DEPTH` | on: bounces ray-traced GPU particles (`CS_CollisionRaytraced`) off cached 640x360 scene depth (`0` or `off`: off) |
 | `VICTORY_REFLECT_STANDIN_MOST=<multiple>` | the most a pixel reflects, times the estimate for its direction (2) |
 | `VICTORY_REFLECT_STANDIN_LEAST=<multiple>` | darker than that times the estimate is raised to it (0: never) |
 | `VICTORY_REFLECT_SKYLIT` | on: a view counts as out of doors only where the title's own light is a fair part of its sky probe's; `0` or `off`: by sky in the view or the title's light against the screen's alone, as before |
