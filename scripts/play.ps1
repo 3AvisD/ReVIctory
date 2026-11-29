@@ -119,6 +119,8 @@
 #               N translating threads (default: every core). Run "victory shaders" first after a
 #               translator change, so the processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
+# -Console      series-x (the default) or series-s: the console model the title sees. It picks its
+#               resolution and memory budgets by it.
 # -Victory      another victory.exe to run with these same settings (an older build, to compare)
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -131,6 +133,7 @@ param(
     [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
     [switch]$FrameGen,
     [switch]$Borderless,
+    [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
     [switch]$NoFast,
@@ -268,7 +271,8 @@ try {
         & $victory warm --used @jobsArg
     } else {
         $Exe = (Resolve-Path $Exe).Path
-        & $victory run $Exe --execute
+        $consoleArg = @(if ($Console) { '--console', $Console })
+        & $victory run $Exe --execute @consoleArg
         # How the process ended, in the log too: an abort or failed allocation (0xC0000409), a stack
         # overflow (0xC00000FD), an access violation (0xC0000005), Ctrl+C or the console closed
         # (0xC000013A), the device lost (0x887A0005), ended from outside, e.g. Task Manager (1).
