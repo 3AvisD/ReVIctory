@@ -345,6 +345,11 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 
 #[cfg(windows)]
 impl SyncedHeaps {
+    /// Nothing to wait for (lists that read no title heap).
+    pub(crate) fn none() -> SyncedHeaps {
+        SyncedHeaps(None)
+    }
+
     /// The round it waits for when dropped; `None` if it was done at once.
     pub(crate) fn round(&self) -> Option<u64> {
         self.0
