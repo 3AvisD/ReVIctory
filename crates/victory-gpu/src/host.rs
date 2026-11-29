@@ -8015,7 +8015,17 @@ impl HostList {
     /// ([`place::Sources`]).
     fn push_fill(&self, dst: *mut u8, src: *const u8, len: usize, to: Option<card_steps::FillTo>) {
         let mut deferred = self.deferred();
-        let src = deferred.placed.of(src as usize, len);
+        let mut src = src as usize;
+        if let Some((from, through)) = deferred.placed.of(src, len) {
+            src = from;
+            let copy = deferred.copies.iter_mut().rev().find_map(|step| match step {
+                Step::Placed(p) if p.dst == through => Some(p),
+                _ => None,
+            });
+            if let Some(copy) = copy {
+                copy.through = true;
+            }
+        }
         deferred.copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
@@ -8565,6 +8575,10 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if !free {
+                        batch.not_taken.left(p);
+                    }
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -8572,6 +8586,7 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                        batch.not_taken.refreshed(shadow, *address, *len);
                     }
                     batch.add(shadow, *address, *len);
                     continue;
@@ -9016,6 +9031,9 @@ struct Batch {
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
+    /// Those that title memory did not take.
+    #[cfg(feature = "diagnostics")]
+    not_taken: place::NotTaken,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the

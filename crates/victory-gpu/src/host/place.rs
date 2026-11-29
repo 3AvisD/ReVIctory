@@ -77,6 +77,11 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync:
 /// shaders write there in the list reaches title memory when it has landed,
 /// behind both. A source flights may write keeps the fill waiting, or takes it
 /// to the card, as any fill of that memory.
+///
+/// The wait that is gone had a second effect: with nothing in the air title
+/// memory takes the copy at once, and a draw behind it that reads those bytes
+/// through another host copy found them ([`others_wait`]). So for the copies
+/// fills go through, such a draw waits as the fill did ([`Placed::through`]).
 fn through() -> bool {
     crate::toggled!("VICTORY_PLACED_THROUGH")
 }
@@ -114,24 +119,27 @@ impl Sources {
         }
     }
 
-    /// Where `[src, src + len)` was copied from, if one copy put all of it.
-    fn from(&self, src: usize, len: usize) -> Option<usize> {
+    /// Where `[src, src + len)` was copied from, if one copy put all of it,
+    /// and that copy's destination.
+    fn put(&self, src: usize, len: usize) -> Option<(usize, usize)> {
         let &(dst, from, n) = self.0.iter().rev().find(|&&(dst, _, n)| meet(dst, n, src, len))?;
-        (dst <= src && src + len <= dst + n).then(|| from + (src - dst))
+        (dst <= src && src + len <= dst + n).then(|| (from + (src - dst), dst))
     }
 
-    /// Where a fill of `[src, src + len)` takes its bytes.
-    pub(super) fn of(&self, src: usize, len: usize) -> usize {
+    /// Where `[src, src + len)` was copied from, if one copy put all of it.
+    fn from(&self, src: usize, len: usize) -> Option<usize> {
+        self.put(src, len).map(|(from, _)| from)
+    }
+
+    /// Where a fill of `[src, src + len)` takes its bytes instead of there,
+    /// and the destination of the copy it goes through.
+    pub(super) fn of(&self, src: usize, len: usize) -> Option<(usize, usize)> {
         if self.0.is_empty() || len == 0 || !through() {
-            return src;
+            return None;
         }
-        match self.from(src, len) {
-            Some(from) => {
-                STATS[4].fetch_add(1, Ordering::Relaxed);
-                from
-            }
-            None => src,
-        }
+        let put = self.put(src, len)?;
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        Some(put)
     }
 }
 
@@ -144,6 +152,9 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    /// A fill of the list behind it took its bytes from the source
+    /// ([`Sources::of`]).
+    pub(super) through: bool,
 }
 
 impl Placed {
@@ -194,6 +205,64 @@ pub(super) enum Waits {
     Yes,
 }
 
+/// Whether a refresh of another host copy of a copy's destination, behind the
+/// copy, waits for the flights that keep it out of title memory, as a read on
+/// the CPU does (`VICTORY_PLACED_OTHERS=1`; off: it does not, as before).
+///
+/// A copy at its place goes into one host copy of its destination (the
+/// innermost buffer's). While flights in the air may write its source or
+/// destination, which they do as long as one that copied there before has not
+/// landed, title memory takes it only when it lands. A draw behind it that
+/// reads the same bytes through another host copy (of another buffer over the
+/// same memory, or of a view's own bytes, `crate::shadow::exact`) has that copy
+/// brought up to date from title memory, where they are not yet: it reads what
+/// stood there before the copy, for as long as the flights are in the air. With
+/// none in the air (nothing declared) it reads what the copy put. Whether the
+/// title does that is counted ([`OTHERS`], diagnostics builds).
+fn others_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_OTHERS"))
+}
+
+/// Diagnostics, since the start: refreshes behind a copy at its place that
+/// title memory did not take ([`others_wait`]), of another host copy over
+/// bytes the copy put.
+#[cfg(feature = "diagnostics")]
+static OTHERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The copies at their place of a submission that title memory has not taken:
+/// destination, bytes, host copy.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(super) struct NotTaken(Vec<(usize, usize, usize)>);
+
+#[cfg(feature = "diagnostics")]
+impl NotTaken {
+    /// Title memory did not take `p`.
+    pub(super) fn left(&mut self, p: &Placed) {
+        self.0.push((p.dst, p.len, std::sync::Arc::as_ptr(&p.shadow) as usize));
+    }
+
+    /// `[at, at + len)` of `shadow` is brought up to date behind them.
+    pub(super) fn refreshed(&self, shadow: &std::sync::Arc<Shadow>, at: usize, len: usize) {
+        let own = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(&(dst, n, _)) = self.0.iter().find(|&&(dst, n, s)| s != own && meet(dst, n, at, len)) else {
+            return;
+        };
+        let count = OTHERS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 || count.is_power_of_two() {
+            let (start, bytes) = shadow.span();
+            tracing::warn!(
+                so_far = count,
+                copy = format_args!("{dst:#x}+{n:#x}"),
+                read = format_args!("{at:#x}+{len:#x}"),
+                of = format_args!("{start:#x}+{bytes:#x}"),
+                "a copy at its place in a list is read behind it through another host copy while flights keep it out of title memory: what stood there before is read (VICTORY_PLACED_OTHERS=1 waits)"
+            );
+        }
+    }
+}
+
 /// Whether a step of `runs` reads on the CPU what one of their copies at its
 /// place, ahead of it, waits for its readers ([`Waits::ForReaders`]) with. (A
 /// reader ahead of the copy wants what was there before it, and the steps are
@@ -203,6 +272,11 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    // The copies so far whose readers wait, each with its host copy, where
+    // a refresh of another one is a reader too ([`others_wait`], and those a
+    // fill went through).
+    let mut put: Vec<(usize, usize, usize)> = Vec::new();
+    let others = others_wait();
     let waits = |p: &Placed| matches!(p.waits(written), Waits::ForReaders);
     if all {
         for list in runs {
@@ -218,12 +292,20 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
             let (read, kind) = match step {
                 Step::Placed(p) => {
                     let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
-                    if !all && waits(p) {
+                    let kept = waits(p);
+                    if !all && kept {
                         join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
+                    }
+                    if (others || p.through) && kept {
+                        put.push((p.dst, p.len, std::sync::Arc::as_ptr(&p.shadow) as usize));
                     }
                     (read, 0)
                 }
                 _ if ranges.is_empty() => (false, 0),
+                Step::Refresh(shadow, at, len) if !put.is_empty() => {
+                    let own = std::sync::Arc::as_ptr(shadow) as usize;
+                    (put.iter().any(|&(dst, n, s)| s != own && meet(dst, n, *at, *len)), 4)
+                }
                 &Step::Copy(_, src, len) => (touches(&ranges, src, src + len), 1),
                 &Step::Fill(_, src, len, _) => (touches(&ranges, src, src + len), 2),
                 Step::Texture(staging) => {
@@ -387,6 +469,7 @@ impl HostList {
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            through: false,
         }));
         // (Memory only the GPU uses holds nothing for a fill on the CPU.)
         if crate::watch::gpu_only(src, src + len) {

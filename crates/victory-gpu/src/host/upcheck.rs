@@ -1268,6 +1268,77 @@ mod tests {
         assert_eq!(in_the_air, if on { 8 } else { 0 });
     }
 
+    /// A copy at its place, read behind it in its list through another host
+    /// copy of the same bytes (a view's own, `crate::shadow::exact`), with a
+    /// flight in the air that copied there before: what the copy put with
+    /// `VICTORY_PLACED_OTHERS=1`, what stood there before it without. (With a
+    /// fill of those bytes between, which waits for the flight or goes through
+    /// the copy, what the copy put in either case.)
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_copy_read_behind_it_through_another_host_copy() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9700, true, LEN);
+        let slow = Slow::new(host);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        const D: usize = 0x10000;
+        let own = crate::shadow::exact((start + D + 4) as u64, 64).expect("a copy of the view's own bytes");
+        let (mut old, mut new, mut lists) = (0, 0, Vec::new());
+        for round in 0..8u8 {
+            title[0..256].fill(2 * round + 1);
+            title[256..512].fill(2 * round + 2);
+            let ahead = host.new_list().unwrap();
+            // (Every other time with nothing in the air.)
+            if round % 2 == 0 {
+                slow.record(&ahead, 40);
+            }
+            assert!(ahead.place_copy(start + D, start, 256));
+            ahead.close();
+            host.execute_own(&ahead);
+            if round % 2 == 1 {
+                settle_now(WHY_SYNC);
+            }
+            let list = host.new_list().unwrap();
+            assert!(list.place_copy(start + D, start + 256, 256));
+            let filled = round % 4 == 2;
+            if filled {
+                let (buffer, data) = list.upload(host, 256).unwrap();
+                list.defer_fill_buffer(&buffer, data, (start + D) as *const u8, 256);
+            }
+            own.refresh(&list, (start + D + 4) as u64, 64);
+            // SAFETY: an open list; live buffers.
+            unsafe { list.list.CopyBufferRegion(&out, u64::from(round) * 64, &own.buffer, 0, 64) };
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            // SAFETY: the mapping; the copies into it have run.
+            let got = unsafe { std::slice::from_raw_parts(out_data.add(usize::from(round) * 64), 64) };
+            let value = got[0];
+            assert!(got.iter().all(|&b| b == value));
+            if round % 2 == 1 {
+                assert_eq!(value, 2 * round + 2, "nothing in the air: what the copy put");
+            } else if filled {
+                assert_eq!(value, 2 * round + 2, "behind a fill of it: what the copy put");
+                new += 1;
+            } else if value == 2 * round + 2 {
+                new += 1;
+            } else {
+                old += 1;
+            }
+            lists.extend([ahead, list]);
+        }
+        eprintln!("read through the other host copy: what the copy put {new}, what stood there before {old}");
+        let wait = std::env::var_os("VICTORY_PLACED_OTHERS").is_some_and(|v| v == "1");
+        assert_eq!((new, old), if wait { (4, 0) } else { (2, 2) });
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte
