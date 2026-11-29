@@ -130,6 +130,36 @@ pub fn set_upscaler(line: String) {
     *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
 }
 
+/// The FSR version the menu chose while playing (3 or 4; 0: none chosen).
+static FSR_VERSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn choose_fsr_version(version: &str) {
+    let version = if version == "4" { 4 } else { 3 };
+    FSR_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The FSR version the menu chose while playing: 3 or 4.
+pub fn fsr_version_chosen() -> Option<u8> {
+    match FSR_VERSION.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        version => Some(version),
+    }
+}
+
+/// Told the frame interval in milliseconds whenever the menu changes it
+/// (0: no wait), so the title's own limiter and step follow.
+static ON_INTERVAL: std::sync::OnceLock<Box<dyn Fn(f64) + Send + Sync>> = std::sync::OnceLock::new();
+
+pub fn on_frame_interval(f: impl Fn(f64) + Send + Sync + 'static) {
+    let _ = ON_INTERVAL.set(Box::new(f));
+}
+
+pub(crate) fn frame_interval(ms: f64) {
+    if let Some(f) = ON_INTERVAL.get() {
+        f(ms);
+    }
+}
+
 /// What [`set_upscaler`] named last.
 pub(crate) fn upscaler() -> Option<String> {
     UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()

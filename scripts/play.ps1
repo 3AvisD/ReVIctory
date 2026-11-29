@@ -181,6 +181,12 @@ $settings = @{
     # -More @{VICTORY_FRAME_INTERVAL_MS='0'} uncaps it, '16.667' for 60 (also live in the menu).
     VICTORY_FRAME_INTERVAL_MS = '33.333'
 }
+# The cap the menu was set to last (F1; -More @{VICTORY_FRAME_INTERVAL_MS=...} wins over it).
+$saved = Join-Path $env:LOCALAPPDATA 'revictory\overlay.txt'
+if (Test-Path $saved) {
+    $cap = Select-String -Path $saved -Pattern '^\s*frame_interval_ms\s*=\s*([0-9.]+)\s*$' | Select-Object -Last 1
+    if ($cap) { $settings.VICTORY_FRAME_INTERVAL_MS = $cap.Matches[0].Groups[1].Value }
+}
 if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'

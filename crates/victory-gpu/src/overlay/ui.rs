@@ -1747,7 +1747,7 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
             if ver_highlighted {
                 inspector = InspectorInfo {
                     title: "FSR Version".to_owned(),
-                    body: "Selects whether the next launch uses FSR 3.1 or attempts FSR 4 automatically when supported by the GPU and driver.".to_owned(),
+                    body: "FSR 3.1, or FSR 4 where the graphics card has it. Changes at once in a run with the PC upscaler; a short hitch while it is made.".to_owned(),
                     meta: vec![
                         ("Selected".to_owned(), FSR_VERSIONS[ver_idx].1.to_owned(), TEXT),
                         ("Variable".to_owned(), "VICTORY_FSR_VERSION".to_owned(), DIM),
@@ -1862,9 +1862,12 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
         },
     );
 
-    if picked != (profile, version) {
+    if picked != (profile, version.clone()) {
         super::save("fsr_profile", &picked.0);
         super::save("fsr_version", &picked.1);
+        if picked.1 != version {
+            super::choose_fsr_version(&picked.1);
+        }
         tracing::info!("menu: FSR for the next start = {} (version {})", picked.0, picked.1);
         state.fsr_next = Some(picked);
     }

@@ -126,6 +126,12 @@ pub(crate) fn interval_changed() {
     let interval = ours().unwrap_or(title);
     tracing::info!(?interval, ?title, "frame interval (the overlay's menu)");
     restart(interval);
+    // (The title's own rate is 30.)
+    let ms = ours().map_or(1000.0 / 30.0, |d| d.as_secs_f64() * 1000.0);
+    crate::overlay::frame_interval(ms);
+    if crate::live::FRAME_INTERVAL_SET.get() {
+        crate::overlay::save("frame_interval_ms", &format!("{:.3}", crate::live::FRAME_INTERVAL_MS.get()));
+    }
 }
 
 /// The interval the clock ticks at now, and the title's (`None`: not set yet).

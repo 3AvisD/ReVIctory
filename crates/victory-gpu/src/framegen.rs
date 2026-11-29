@@ -383,10 +383,15 @@ pub fn no_upscaler() {
 /// Loads the frame generation DLL from `dir` (the upscaler's folder) if
 /// frame generation is asked for. Without it, says what to copy there.
 pub fn use_dir(dir: &Path) {
-    if !asked() || API.get().is_some() {
+    // (Asked for or not: the swap chain is FFX's from the start of a run with
+    // the upscaler, so the menu turns generation on while playing.)
+    if API.get().is_some() {
         return;
     }
     let path = dir.join(DLL);
+    if !path.is_file() && !asked() {
+        return;
+    }
     if !path.is_file() {
         tracing::warn!(
             folder = %dir.display(),
@@ -631,6 +636,17 @@ static RESET: AtomicBool = AtomicBool::new(false);
 /// the last present.
 static PREPARED_FOR: AtomicU64 = AtomicU64::new(0);
 static PREPARES: AtomicU64 = AtomicU64::new(0);
+/// The number of the last pass recorded.
+static PREPARE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The list with prepare pass `id` is being submitted. Lists are translated
+/// ahead of the presents before them: numbered by the present it was recorded
+/// at, a pass was put with another frame's picture (motion of one frame over
+/// the pixels of another), or two had one number.
+pub(crate) fn submitted_prepare(id: u64) {
+    PREPARED_FOR.store(id, Relaxed);
+    PREPARES.fetch_add(1, Relaxed);
+}
 /// The prepare pass is sent with the camera vectors (the DLL refused the
 /// first form).
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
@@ -776,8 +792,10 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     let Some(generator) = state.current.as_mut() else {
         return false;
     };
-    // The title present this frame will be shown by.
-    let frame = crate::queue::title_presents() + 1;
+    // (A number of the passes' own, one after the other as FFX wants them,
+    // under the state's lock. Which present a pass is for is known when its
+    // list is submitted: [`submitted_prepare`].)
+    let frame = PREPARE_ID.load(Relaxed) + 1;
     let v1 = ffi::Prepare {
         header: ffi::Header::new(ffi::PREPARE),
         frame,
@@ -824,8 +842,8 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     if inputs.reset {
         RESET.store(true, Relaxed);
     }
-    PREPARED_FOR.store(frame, Relaxed);
-    PREPARES.fetch_add(1, Relaxed);
+    PREPARE_ID.store(frame, Relaxed);
+    list.prepared(frame);
     once!(info, frame, render = ?inputs.render_size, display = ?screen.size, "FidelityFX frame generation: first prepare pass recorded");
     true
 }
@@ -1300,10 +1318,12 @@ impl Swap {
         let on = generates(
             switched_on,
             state.current.is_some(),
-            PREPARED_FOR.load(Relaxed),
+            if prepares > 0 { frame } else { u64::MAX },
             prepares,
             frame,
         );
+        // The number of the pass that was submitted for this present.
+        let id = PREPARED_FOR.load(Relaxed);
         if on && !state.was_on {
             // History from before the pause is stale.
             RESET.store(true, Relaxed);
@@ -1319,7 +1339,7 @@ impl Swap {
             width: rect.2 as i32,
             height: rect.3 as i32,
         };
-        let mut c = configuration(display.swap_chain, context, on, frame, rect);
+        let mut c = configuration(display.swap_chain, context, on, id, rect);
         if on {
             c.hudless = hudless;
             self.with_hudless += u32::from(!hudless.resource.is_null());
@@ -1517,8 +1537,9 @@ impl Swap {
 pub(crate) fn hudless_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked() && hudless_switch(std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref());
-        if asked() {
+        let possible = asked() || API.get().is_some();
+        let on = possible && hudless_switch(std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref());
+        if possible {
             tracing::info!(on, "FidelityFX frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS)");
         }
         on

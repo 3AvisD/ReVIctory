@@ -293,6 +293,16 @@ pub fn run(
                     SITES.len(),
                     title_interval_us(rate, false)
                 );
+                // The menu's cap while playing.
+                if asked.is_none() {
+                    let base = image.base();
+                    victory_hle::modules::fidelityfx::on_frame_interval(move |ms| {
+                        let Some(rate) = title_rate(ms, None) else { return };
+                        // SAFETY: the image stays mapped for the run.
+                        let done = unsafe { victory_loader::frame_rate::set_rate(base, size, rate, &SITES) };
+                        tracing::info!(ms, rate, done, "the title's frame rate follows the menu's cap");
+                    });
+                }
             }
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }

@@ -165,6 +165,8 @@ struct Host {
     provider_id: u64,
     /// The provider's version as the SDK names it (`4.1.2`, `3.1.5`).
     provider_name: String,
+    /// Every upscaler the SDK offers this adapter.
+    offered: Vec<(u64, String)>,
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -191,6 +193,106 @@ struct Context {
     // The FFX API requires pointers in the creation descriptor to remain
     // live through destroy, including our replacement backend.
     creation: CreateChain,
+    /// The upscaler of the other version the menu chose while playing, in
+    /// place of the one the title's context is.
+    other: Mutex<Option<Other>>,
+}
+
+/// An upscaler made for a version chosen while playing. Made of descriptions
+/// of its own, kept until it is destroyed.
+struct Other {
+    id: u64,
+    name: String,
+    handle: *mut c_void,
+    _creation: CreateChain,
+    /// It is used (else the title's own context is again).
+    used: bool,
+    /// Upscalings since it was used last.
+    idle: u32,
+}
+
+// SAFETY: an opaque SDK handle, used under its mutex only.
+unsafe impl Send for Other {}
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        let Some(host) = HOST.get() else { return };
+        victory_gpu::external::finish_submitted();
+        // SAFETY: the context this created; what used it has run.
+        victory_gpu::external::measured_card("FidelityFX upscaler contexts", || unsafe {
+            (host.destroy)(&mut self.handle, null())
+        });
+    }
+}
+
+/// Upscalings an unused [`Other`] is kept for: lists that name it may still
+/// be on their way to the card.
+const OTHER_KEPT: u32 = 240;
+
+/// A creation chain for the host, of the description `of` and the provider
+/// `id`.
+fn chain(of: &CreateUpscale, host: &Host, id: u64) -> CreateChain {
+    let mut description = Box::new(*of);
+    let mut backend = Box::new(Backend {
+        header: Header { kind: HOST_BACKEND, next: null_mut() },
+        device: host.device.as_raw(),
+    });
+    let mut version = Box::new(OverrideVersion { header: Header { kind: OVERRIDE_VERSION, next: null_mut() }, id });
+    backend.header.next = &raw mut version.header;
+    description.header.next = &raw mut backend.header;
+    CreateChain { description, _backend: backend, _version: version }
+}
+
+/// The provider the menu wants now, if it is not the title's context's.
+fn wanted_other(host: &Host) -> Option<(u64, String)> {
+    let version = match victory_gpu::overlay::fsr_version_chosen()? {
+        4 => FsrVersion::Fsr4,
+        _ => FsrVersion::Fsr3_1,
+    };
+    choose(host.offered.clone(), version).ok().filter(|(id, _)| *id != host.provider_id)
+}
+
+impl Context {
+    /// The upscaler to dispatch to now in place of the title's own, and
+    /// whether that changed (its history is begun anew). A version that the
+    /// host refuses is not asked for again.
+    fn other_now(&self, host: &Host) -> (Option<(*mut c_void, String)>, bool) {
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut other = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let wanted = wanted_other(host).filter(|(id, _)| REFUSED.load(Relaxed) != *id);
+        let Some((id, name)) = wanted else {
+            let Some(o) = other.as_mut() else { return (None, false) };
+            let changed = std::mem::replace(&mut o.used, false);
+            if changed {
+                tracing::info!(version = host.provider_name, "FidelityFX: the upscaler the menu chose");
+                o.idle = 0;
+            }
+            o.idle += 1;
+            if o.idle > OTHER_KEPT {
+                *other = None;
+            }
+            return (None, changed);
+        };
+        if let Some(o) = other.as_mut().filter(|o| o.id == id) {
+            let changed = !std::mem::replace(&mut o.used, true);
+            return (Some((o.handle, o.name.clone())), changed);
+        }
+        let mut creation = chain(&self.creation.description, host, id);
+        let mut handle = null_mut();
+        // SAFETY: a PC chain of descriptions kept with the context.
+        let code = victory_gpu::external::measured_card("FidelityFX upscaler contexts", || unsafe {
+            (host.create)(&mut handle, &mut creation.description.header, null())
+        });
+        if code != OK || handle.is_null() {
+            tracing::warn!(code, version = name, "FidelityFX: the upscaler the menu chose could not be made; the one before stays");
+            REFUSED.store(id, Relaxed);
+            return (None, false);
+        }
+        tracing::info!(version = name, "FidelityFX: the upscaler the menu chose");
+        *other = Some(Other { id, name: name.clone(), handle, _creation: creation, used: true, idle: 0 });
+        (Some((handle, name)), true)
+    }
 }
 
 struct CreateChain {
@@ -302,6 +404,11 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Told the frame interval in milliseconds whenever the menu changes it.
+pub fn on_frame_interval(f: impl Fn(f64) + Send + Sync + 'static) {
+    victory_gpu::overlay::on_frame_interval(f);
+}
+
 /// The run has no PC upscaler: frame generation, if asked for, is not used
 /// (said so).
 pub fn without_upscaler() {
@@ -351,7 +458,8 @@ fn load(dir: &Path, wanted: FsrVersion) -> Result<(Host, String), String> {
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let (provider_id, version) = select_version(query, &device, wanted)?;
+    let offered = offered_versions(query, &device)?;
+    let (provider_id, version) = choose(offered.clone(), wanted)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -364,6 +472,7 @@ fn load(dir: &Path, wanted: FsrVersion) -> Result<(Host, String), String> {
             device,
             provider_id,
             provider_name: version.clone(),
+            offered,
         }
     };
     Ok((host, version))
@@ -386,11 +495,7 @@ fn is_fsr_4_1_2(name: &str) -> bool {
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
-fn select_version(
-    query_fn: Call,
-    device: &ID3D12Device,
-    wanted: FsrVersion,
-) -> Result<(u64, String), String> {
+fn offered_versions(query_fn: Call, device: &ID3D12Device) -> Result<Vec<(u64, String)>, String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -435,7 +540,7 @@ fn select_version(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
         "FidelityFX: upscaler versions the SDK offers this adapter"
     );
-    choose(offered, wanted)
+    Ok(offered)
 }
 
 /// The patch number of an FSR 3.1 provider's name (`3.1.5` → 5); `None` for
@@ -609,6 +714,7 @@ extern "C" fn ffxCreateContext(
                 _backend: backend,
                 _version: requested,
             },
+            other: Mutex::new(None),
         }),
     );
     OK
@@ -639,6 +745,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     let code = victory_gpu::external::measured_card("FidelityFX upscaler contexts", || unsafe { (host.destroy)(context, memory) });
     if code == OK {
         *live = false;
+        *ctx.other.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent Create may already have reused the released SDK address.
         if contexts
@@ -754,9 +861,25 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             "FidelityFX rejected dispatch dimensions outside the context's allocations");
         return PARAMETER;
     };
+    let (mut other, changed) = ctx.other_now(host);
+    if changed {
+        // (A C bool: its first byte, the reset of the history.)
+        dispatch.settings[4] |= 1;
+    }
     let list = dispatch.list.cast::<Object>().cast_const();
     victory_gpu::external::record(list, |list| {
-        record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)
+        let code = match other.as_mut() {
+            Some((handle, _)) => record_dispatch(list, host, handle, &ctx, &mut dispatch, output_size),
+            None => record_dispatch(list, host, context, &ctx, &mut dispatch, output_size),
+        };
+        if changed && code == OK {
+            let name = other.as_ref().map_or(host.provider_name.as_str(), |(_, name)| name.as_str());
+            victory_gpu::overlay::set_upscaler(format!(
+                "AMD FSR {name} (PC FidelityFX) · {}×{} → {}×{}",
+                dispatch.render_size[0], dispatch.render_size[1], output_size[0], output_size[1]
+            ));
+        }
+        code
     })
     .unwrap_or_else(|| {
         once!(

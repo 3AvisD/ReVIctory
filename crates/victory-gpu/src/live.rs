@@ -389,7 +389,7 @@ pub(crate) fn entries() -> &'static [Entry] {
         Entry {
             group: "Frame pacing",
             label: "Frame rate cap",
-            description: "Our frame clock ticks at the interval below in place of the title's. Without VICTORY_FRAME_INTERVAL_MS at launch the title's own limiter stays at its rate, so only slowing down works.",
+            description: "Our frame clock and the game's own limiter go at the interval below, at once, and it is kept for later runs. Without VICTORY_FRAME_INTERVAL_MS at launch the game's own limiter stays at its rate, so only slowing down works.",
             kind: Kind::Bool(&FRAME_INTERVAL_SET),
             apply: Some(frame_interval_changed),
         },

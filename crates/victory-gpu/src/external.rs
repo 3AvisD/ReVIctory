@@ -51,6 +51,11 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// Frame generation's prepare pass `id` was recorded on the list.
+    pub(crate) fn prepared(&self, id: u64) {
+        self.0.prepared(id);
+    }
 }
 
 /// The producer recorded its output on the host's command list.

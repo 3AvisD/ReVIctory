@@ -1668,6 +1668,8 @@ pub(crate) struct HostList {
     /// It copies the picture before the title's UI composite
     /// (`crate::framegen`).
     hudless: std::sync::atomic::AtomicBool,
+    /// Frame generation's prepare pass on it (0: none).
+    prepared: std::sync::atomic::AtomicU64,
     /// R2 submission-time preparation attached when this list is submitted
     /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
     /// and M4 timing through `Detached`, `split`, and `Joined`.
@@ -4936,6 +4938,7 @@ impl Host {
             Ok(HostList {
                 title_state_lost: std::sync::atomic::AtomicBool::new(false),
                 hudless: std::sync::atomic::AtomicBool::new(false),
+                prepared: std::sync::atomic::AtomicU64::new(0),
                 prep: Mutex::new(None),
                 allocator,
                 list: rec::Rec::new(list),
@@ -6482,8 +6485,14 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        for _ in runs.iter().filter(|list| list.hudless.load(Ordering::Acquire)) {
-            crate::framegen::submitted_hudless();
+        for list in runs {
+            if list.hudless.load(Ordering::Acquire) {
+                crate::framegen::submitted_hudless();
+            }
+            match list.prepared.load(Ordering::Acquire) {
+                0 => {}
+                id => crate::framegen::submitted_prepare(id),
+            }
         }
         // R2 / M4: note this submission's turn on the lane, and stop/join any
         // background submission-time prep before reading or detaching its data.
@@ -7526,6 +7535,11 @@ impl HostList {
         self.hudless.store(true, Ordering::Release);
     }
 
+    /// Frame generation's prepare pass `id` is on the list.
+    pub(crate) fn prepared(&self, id: u64) {
+        self.prepared.store(id, Ordering::Release);
+    }
+
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
         self.list.as_raw() as usize
@@ -7602,6 +7616,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         self.hudless.store(false, Ordering::Release);
+        self.prepared.store(0, Ordering::Release);
         if let Some((prep, _)) = self.prep.lock().unwrap_or_else(|e| e.into_inner()).take() {
             prep.finish_for_turn();
         }
