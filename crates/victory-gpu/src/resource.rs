@@ -3131,6 +3131,8 @@ pub(crate) fn let_go_idle() {
     // `crate::vram::plan`; over it in `crate::vram::drain_order`.)
     // (`VICTORY_POOL_EVACUATE=1`: under the line, sparse blocks emptied of
     // what nothing holds, `crate::vram::evacuation`.)
+    // Whether textures held back asked for room.
+    let mut urgent = false;
     let (idle_ms, most, drain, empties_only) = match memory {
         Some([budget, used, ..]) if keep && crate::vram::on() => {
             let pool = crate::pool::usage();
@@ -3150,6 +3152,7 @@ pub(crate) fn let_go_idle() {
             // of room asked for, `crate::vram::urgent`.)
             let wanted = crate::vram::take_wanted();
             if wanted > 0 {
+                urgent = true;
                 crate::vram::URGENT[0].fetch_add(1, Relaxed);
                 crate::vram::URGENT[1].fetch_add(wanted, Relaxed);
                 plan = crate::vram::urgent(plan, wanted);
@@ -3250,6 +3253,25 @@ pub(crate) fn let_go_idle() {
         });
         for (i, backing) in backed {
             idle[i].backing = backing;
+        }
+        // (What the title let go of goes whatever the room; what a texture
+        // held back asked for, and emptying blocks, as ever.)
+        if drain && !empties_only && !urgent && crate::vram::keep_by_room() {
+            let old = memory.map_or(0, |[budget, used, ..]| {
+                let kept = crate::shadow::card_room_kept() + targets_room_kept();
+                let (line, room) = (crate::vram::target_percent(), crate::vram::room_percent());
+                crate::vram::held_ms(budget, used.saturating_add(kept), line, room, idle_ms)
+            }) / 100;
+            let mut stay = 0u64;
+            idle.retain(|c| {
+                let goes = c.backing != crate::vram::Backing::Held || c.idle >= old;
+                if !goes {
+                    crate::vram::KEPT_BY_ROOM[0].fetch_add(1, Relaxed);
+                    stay += c.bytes;
+                }
+                goes
+            });
+            crate::vram::KEPT_BY_ROOM[1].store(stay, Relaxed);
         }
         if drain {
             let live = crate::pool::live_by_block();
