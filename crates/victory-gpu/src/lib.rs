@@ -37,6 +37,8 @@ mod faultbook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod flash;
 #[cfg(windows)]
+mod bake;
+#[cfg(windows)]
 mod cores;
 pub mod descriptor;
 pub mod device;

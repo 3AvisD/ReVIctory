@@ -447,7 +447,7 @@ mod tests {
             (seed >> 11) as usize % n
         };
         let (mut taken, mut wrong) = (0, 0);
-        for _ in 0..2000 {
+        for _ in 0..20000 {
             let mut memory: Vec<u32> = (0..256).map(|i| i as u32).collect();
             let mut sources = Sources::default();
             for _ in 0..12 {
