@@ -424,10 +424,13 @@ fn settle(physical: &mut Physical, base: usize, len: usize) {
 }
 
 /// Tests that ask the system what is at an address: until nothing is left to
-/// be unmapped beside the title.
+/// be unmapped beside the title. (Not for ever: a test that fails with a view
+/// left is not to hang the others.)
 #[cfg(test)]
 pub(super) fn settled() {
+    let began = std::time::Instant::now();
     while LEAVES.load(Ordering::Acquire) != 0 {
+        assert!(began.elapsed().as_secs() < 30, "views are left that nothing unmaps");
         std::thread::yield_now();
     }
 }
@@ -1876,6 +1879,17 @@ mod tests {
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What a test asked to fail does so no longer once the test is over, a
+    /// failed one too.
+    struct Works;
+
+    impl Drop for Works {
+        fn drop(&mut self) {
+            PANIC_AT.store(0, Ordering::SeqCst);
+            REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
     fn allocate(n: usize) -> Vec<usize> {
         let (mut pages, mut given) = (vec![0; n], n);
         assert_eq!(
@@ -2567,6 +2581,7 @@ mod tests {
         }
         let _alone = alone();
         let _aside = Aside::of(1);
+        let _works = Works;
         let pages = allocate(2);
         let cpu = reserve(2);
         for (k, page) in pages.iter().enumerate() {
@@ -2632,6 +2647,7 @@ mod tests {
         }
         let _alone = alone();
         let _aside = Aside::of(2);
+        let _works = Works;
         let pages = allocate(2);
         let (cpu, heap) = (reserve(1), reserve(1));
         for (k, page) in pages.iter().enumerate() {
@@ -2687,7 +2703,6 @@ mod tests {
         assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
         scatter(cpu, &[0]);
         settled();
-        REFUSED.lock().unwrap().clear();
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
