@@ -1639,6 +1639,9 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// The heap (its address) whose views its shaders pick, and the place
+    /// among its steps where the first of them comes ([`aside::given`]).
+    picks: Mutex<Option<(usize, usize)>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -4871,6 +4874,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: alive,
                 #[cfg(feature = "diagnostics")]
@@ -6392,6 +6396,7 @@ impl Host {
         // What the heap pass found for these lists, among their steps before
         // anything looks at them ([`coming_at_submit`]).
         for list in runs {
+            list.take_given();
             list.take_coming();
         }
         #[cfg(feature = "diagnostics")]
@@ -7353,11 +7358,39 @@ impl HostList {
     /// (A list's close leaves them to its submission: [`coming_at_submit`].)
     /// `work` finds, on a thread of ours, refreshes that belong at this
     /// place among the list's steps; they are there when the list is closed.
-    pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
+    pub(crate) fn refreshes_coming(&self, heap: usize, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
         let at = self.deferred().copies.len();
-        let coming = aside::begin(work);
+        let coming = aside::sweep(heap, work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// A shader of the list picks views of the heap at `heap`, from this
+    /// place among its steps on.
+    pub(crate) fn picks_from(&self, heap: usize) {
+        let at = self.deferred().copies.len();
+        self.picks.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert((heap, at));
+    }
+
+    /// Where the list picks views of a heap: the refreshes it is given as it
+    /// is submitted ([`aside::given`]) are put among its steps, and the pass
+    /// it began is nothing apart.
+    fn take_given(&self) {
+        let Some((heap, at)) = self.picks.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let own = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let given = aside::given(heap, own.as_ref().map(|own| &own.1));
+        self.put_refreshes(at, &given);
+    }
+
+    /// Refreshes are put among the steps, at `at`.
+    fn put_refreshes(&self, at: usize, found: &[aside::Refresh]) {
+        let mut deferred = self.deferred();
+        let at = at.min(deferred.copies.len());
+        deferred
+            .copies
+            .splice(at..at, found.iter().map(|(shadow, from, to)| Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)));
     }
 
     /// The refreshes that were still to come are put among the steps.
@@ -7366,11 +7399,7 @@ impl HostList {
             return;
         };
         let found = coming.wait();
-        let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        self.put_refreshes(at, &found);
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -7390,6 +7419,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11267,6 +11297,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        aside::shown();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

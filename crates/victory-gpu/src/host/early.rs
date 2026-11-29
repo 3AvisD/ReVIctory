@@ -549,6 +549,7 @@ fn say(kind: usize, w: &Write, read: (usize, usize), reader: (u64, u64), by: &st
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
+    aside::log(frames);
     let cut = crate::draw::CUT_TABLES.swap(0, Ordering::Relaxed);
     if cut > 0 || stage() > 1 {
         tracing::info!(
