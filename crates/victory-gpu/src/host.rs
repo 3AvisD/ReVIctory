@@ -11540,6 +11540,27 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            // The frame recording (F11): what is presented, without the overlay.
+            #[cfg(feature = "diagnostics")]
+            let recorded = {
+                let of = windows::core::Interface::as_raw(texture) as usize;
+                if composed {
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let taken = crate::flashrec::take(&self.device, list, &back, of);
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    taken
+                } else {
+                    crate::flashrec::take(&self.device, list, texture, of)
+                }
+            };
             let panel_slot = slot.map_or(0, |i| i + 1);
             let buffer_size = (buffer_width, buffer_height);
             // FSR frame generation: this present's configuration (the
@@ -11608,6 +11629,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(taken) = recorded {
+                crate::flashrec::sent(taken, flown, frame);
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;

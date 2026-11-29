@@ -1,0 +1,637 @@
+//! Diagnostics: a recording of what the title presents, every frame of it, for
+//! looking at what only one frame shows. F11 starts it, F11 again ends it.
+//! Meanwhile each presented frame is read back (before the overlay is drawn on
+//! it), made at most `VICTORY_REC_WIDE` (1920) pixels wide and kept in memory:
+//! the last `VICTORY_REC_GB` (4) of them, fewer if the PC's memory runs short.
+//! Nothing is compressed or written until the recording ends, so it disturbs
+//! the frame times little. Then they go to a folder of its own in
+//! `VICTORY_REC_FOLDER` (`%LOCALAPPDATA%\revictory\captures`): a PNG each, in
+//! order, those that look unlike the frames around them with `-flash` in the
+//! name, and `frames.csv`. `VICTORY_REC=0`: no key.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, mpsc};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// Frames on their way back at most; one more is missed.
+const WAITING_AT_MOST: u64 = 8;
+/// Parts the picture is compared in.
+const ACROSS: usize = 48;
+const DOWN: usize = 27;
+/// A part looks otherwise: by so much in a colour's mean; and the frames
+/// around it agree: by at most this share of it.
+const OTHERWISE: f32 = 14.0;
+const AGREE: f32 = 0.34;
+/// Frames a flash lasts at most.
+const LASTS: usize = 3;
+
+fn number(name: &str, otherwise: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(otherwise)
+}
+
+/// Nothing (0), recording, or saving.
+static STATE: AtomicUsize = AtomicUsize::new(0);
+const RECORDING: usize = 1;
+const SAVING: usize = 2;
+
+static WAITING: AtomicU64 = AtomicU64::new(0);
+static MISSED: AtomicU64 = AtomicU64::new(0);
+/// Frames kept (while recording: and how long they span, in ms), or saved and
+/// to save.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+static SPAN: AtomicU64 = AtomicU64::new(0);
+static SAVED: AtomicUsize = AtomicUsize::new(0);
+/// When the last recording was saved (`now_ms`), and whether all of it was.
+static DONE: AtomicU64 = AtomicU64::new(0);
+static WHOLE: AtomicBool = AtomicBool::new(false);
+
+/// A frame on its way back.
+pub(crate) struct Taken {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// The title's texture it is of, for telling its buffers apart.
+    texture: usize,
+}
+
+/// Read-back buffers not in use.
+static FREE: Mutex<Vec<Taken>> = Mutex::new(Vec::new());
+
+struct Job {
+    taken: Taken,
+    /// The submission that copies it (0: it has run).
+    flown: u64,
+    frame: u64,
+    ms: u64,
+    utc_ms: u64,
+    causes: [u64; 4],
+    phase: u32,
+}
+
+enum Told {
+    Frame(Box<Job>),
+    End,
+}
+
+/// What the mark on the screen says; `None`: no mark.
+pub(crate) fn mark() -> Option<String> {
+    match STATE.load(Relaxed) {
+        RECORDING => Some(format!("REC  (F11 stops)  {} s", SPAN.load(Relaxed) / 1000)),
+        SAVING => Some(format!("SAVING  {} %", SAVED.load(Relaxed) * 100 / KEPT.load(Relaxed).max(1))),
+        _ => {
+            let done = DONE.load(Relaxed);
+            let shown = done != 0 && crate::host::now_ms() < done + 4000;
+            shown.then(|| if WHOLE.load(Relaxed) { "SAVED" } else { "NOT SAVED (see the log)" }.to_owned())
+        }
+    }
+}
+
+/// Whether a key was pressed since the last look: `now` as `GetAsyncKeyState`
+/// says it, `was` whether it was down then. (A tap between two looks counts;
+/// its repeats while it is held do not.)
+fn pressed(now: i16, was: bool) -> bool {
+    !was && (now < 0 || now & 1 != 0)
+}
+
+/// Looks at the key, once a frame on the presenting thread.
+fn look() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F11};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static WAS: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a plain query.
+    let now = unsafe { GetAsyncKeyState(i32::from(VK_F11)) };
+    let was = WAS.swap(now < 0, Relaxed);
+    if !pressed(now, was) {
+        return;
+    }
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    if process != std::process::id() || crate::overlay::captured() {
+        return;
+    }
+    match STATE.load(Relaxed) {
+        0 => {
+            MISSED.store(0, Relaxed);
+            KEPT.store(0, Relaxed);
+            SPAN.store(0, Relaxed);
+            STATE.store(RECORDING, Relaxed);
+            tracing::info!(frame = crate::frame::current(), "frame recording: begun (F11)");
+        }
+        RECORDING => {
+            tracing::info!(frame = crate::frame::current(), "frame recording: ended (F11), saving");
+            SAVED.store(0, Relaxed);
+            STATE.store(SAVING, Relaxed);
+            if !tell(Told::End) {
+                STATE.store(0, Relaxed);
+            }
+        }
+        _ => tracing::info!("frame recording: the last one is still being saved"),
+    }
+}
+
+fn tell(what: Told) -> bool {
+    static THREAD: OnceLock<Option<mpsc::Sender<Told>>> = OnceLock::new();
+    THREAD
+        .get_or_init(|| {
+            let (to, from) = mpsc::channel();
+            std::thread::Builder::new().name("frame rec".into()).spawn(move || keep(&from)).ok().map(|_| to)
+        })
+        .as_ref()
+        .is_some_and(|to| to.send(what).is_ok())
+}
+
+/// How the bytes of a pixel are read.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pixel {
+    Rgba,
+    Bgra,
+    Rgb10,
+}
+
+fn pixel(format: i32) -> Option<Pixel> {
+    Some(match format {
+        27..=32 => Pixel::Rgba,
+        87 | 90 | 91 => Pixel::Bgra,
+        23..=25 => Pixel::Rgb10,
+        _ => return None,
+    })
+}
+
+/// Looks at the key, and while recording records the read-back of `texture`
+/// (in the copy-source state), which shows the title's texture `of`.
+pub(crate) fn take(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    of: usize,
+) -> Option<Taken> {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_REC").is_some_and(|v| v == "0")) {
+        return None;
+    }
+    look();
+    if STATE.load(Relaxed) != RECORDING {
+        return None;
+    }
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    if pixel(desc.Format.0).is_none() || WAITING.load(Relaxed) >= WAITING_AT_MOST {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if pixel(desc.Format.0).is_none() {
+            ONCE.call_once(|| tracing::warn!(format = desc.Format.0, "frame recording: not of this format"));
+        }
+        MISSED.fetch_add(1, Relaxed);
+        return None;
+    }
+    let free = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        // (Another size or format than the buffers were made for.)
+        free.retain(|t| {
+            let f = &t.footprint.Footprint;
+            (u64::from(f.Width), f.Height) == (desc.Width, desc.Height) && pixel(f.Format.0) == pixel(desc.Format.0)
+        });
+        free.pop()
+    };
+    let Some(mut taken) = free else {
+        let (buffer, footprint) = crate::capture::read_back(device, list, texture)?;
+        return Some(Taken { buffer, footprint, texture: of });
+    };
+    taken.texture = of;
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(&taken.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: taken.footprint },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: an open list, live resources.
+    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    Some(taken)
+}
+
+/// The list with `taken` went to the card as submission `flown` (0: it has
+/// run). `frame`: the frame it shows.
+pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
+    WAITING.fetch_add(1, Relaxed);
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let job = Box::new(Job {
+        taken,
+        flown,
+        frame,
+        ms: crate::host::now_ms(),
+        utc_ms: utc.as_millis() as u64,
+        causes: crate::descriptor::host::pop_causes(),
+        phase: crate::ab::bits(),
+    });
+    if !tell(Told::Frame(job)) {
+        WAITING.fetch_sub(1, Relaxed);
+    }
+}
+
+struct Picture {
+    frame: u64,
+    ms: u64,
+    utc_ms: u64,
+    causes: [u64; 4],
+    phase: u32,
+    texture: usize,
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+    parts: Vec<[f32; 3]>,
+}
+
+/// How many pixels a side go into one.
+fn step(width: usize, at_most: usize) -> usize {
+    width.div_ceil(at_most.max(1)).max(1)
+}
+
+/// `width * height` pixels, each `step * step` of them their mean, as RGB.
+fn shrink(rows: &[u8], width: usize, height: usize, pitch: usize, step: usize, pixel: Pixel) -> (usize, usize, Vec<u8>) {
+    let (w, h) = (width / step, height / step);
+    let mut out = Vec::with_capacity(w * h * 3);
+    let mut sums = vec![[0u32; 3]; w];
+    let n = (step * step) as u32;
+    for y in 0..h {
+        sums.fill([0; 3]);
+        for row in 0..step {
+            let line = &rows[(y * step + row) * pitch..][..w * step * 4];
+            for (sum, pixels) in sums.iter_mut().zip(line.chunks_exact(step * 4)) {
+                for p in pixels.chunks_exact(4) {
+                    let c = match pixel {
+                        Pixel::Rgba => [p[0], p[1], p[2]],
+                        Pixel::Bgra => [p[2], p[1], p[0]],
+                        Pixel::Rgb10 => {
+                            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                            [(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8]
+                        }
+                    };
+                    for (s, v) in sum.iter_mut().zip(c) {
+                        *s += u32::from(v);
+                    }
+                }
+            }
+        }
+        for s in &sums {
+            out.extend(s.map(|s| (s / n) as u8));
+        }
+    }
+    (w, h, out)
+}
+
+/// The mean colour of each part of a picture, of every other pixel each way.
+fn parts(rgb: &[u8], width: usize, height: usize) -> Vec<[f32; 3]> {
+    let mut sums = vec![([0u32; 3], 0u32); ACROSS * DOWN];
+    for y in (0..height).step_by(2) {
+        let row = y * DOWN / height * ACROSS;
+        let line = &rgb[y * width * 3..][..width * 3];
+        for x in (0..width).step_by(2) {
+            let (sum, n) = &mut sums[row + x * ACROSS / width];
+            for (s, v) in sum.iter_mut().zip(&line[x * 3..x * 3 + 3]) {
+                *s += u32::from(*v);
+            }
+            *n += 1;
+        }
+    }
+    sums.iter().map(|(s, n)| s.map(|s| s as f32 / (*n).max(1) as f32)).collect()
+}
+
+fn unlike(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max)
+}
+
+/// Per picture: how many of its parts look otherwise than in the frame before
+/// and in the one after the flash (of one to [`LASTS`] frames), which agree.
+fn flashes(all: &[&[[f32; 3]]]) -> Vec<usize> {
+    let mut found = vec![0; all.len()];
+    for lasts in 1..=LASTS {
+        for first in 1..all.len().saturating_sub(lasts) {
+            let (before, after) = (all[first - 1], all[first + lasts]);
+            let n = (0..before.len())
+                .filter(|&k| {
+                    let least = (first..first + lasts)
+                        .map(|f| unlike(&all[f][k], &before[k]).min(unlike(&all[f][k], &after[k])))
+                        .fold(f32::MAX, f32::min);
+                    least > OTHERWISE && unlike(&before[k], &after[k]) < least * AGREE
+                })
+                .count();
+            for f in &mut found[first..first + lasts] {
+                *f = n.max(*f);
+            }
+        }
+    }
+    found
+}
+
+/// Whether the PC is short of memory.
+fn short() -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a plain structure, filled in by the call.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: as above.
+    unsafe { GlobalMemoryStatusEx(&mut status) != 0 && status.ullAvailPhys < 4 << 30 }
+}
+
+/// Takes the oldest pictures out until `room` bytes hold the rest; while the
+/// PC is short of memory one more than comes in each time.
+fn make_room(kept: &mut VecDeque<Picture>, room: usize, short: bool) {
+    let mut bytes: usize = kept.iter().map(|p| p.rgb.len()).sum();
+    let mut go = if short { 2usize } else { 0 };
+    while kept.len() > 1 && (bytes > room || go > 0) {
+        bytes -= kept.pop_front().map_or(0, |p| p.rgb.len());
+        go = go.saturating_sub(1);
+    }
+}
+
+fn read(job: Job, at_most: usize) -> Option<Picture> {
+    while crate::host::submissions().1 < job.flown {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let f = job.taken.footprint.Footprint;
+    let (width, height, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy has run; the mapping spans the footprint's rows (the
+    // last one without its padding).
+    let (w, h, rgb) = unsafe {
+        job.taken.buffer.Map(0, None, Some(&mut data)).ok()?;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (height - 1) + width * 4);
+        let out = pixel(f.Format.0).map(|p| shrink(rows, width, height, pitch, step(width, at_most), p));
+        job.taken.buffer.Unmap(0, None);
+        out?
+    };
+    let parts = parts(&rgb, w, h);
+    let texture = job.taken.texture;
+    FREE.lock().unwrap_or_else(|e| e.into_inner()).push(job.taken);
+    Some(Picture {
+        frame: job.frame,
+        ms: job.ms,
+        utc_ms: job.utc_ms,
+        causes: job.causes,
+        phase: job.phase,
+        texture,
+        width: w,
+        height: h,
+        rgb,
+        parts,
+    })
+}
+
+fn keep(from: &mpsc::Receiver<Told>) {
+    let at_most = number("VICTORY_REC_WIDE", 1920);
+    let room = number("VICTORY_REC_GB", 4) << 30;
+    let mut kept: VecDeque<Picture> = VecDeque::new();
+    while let Ok(told) = from.recv() {
+        match told {
+            Told::Frame(job) => {
+                let picture = read(*job, at_most);
+                WAITING.fetch_sub(1, Relaxed);
+                let Some(picture) = picture else {
+                    MISSED.fetch_add(1, Relaxed);
+                    continue;
+                };
+                kept.push_back(picture);
+                make_room(&mut kept, room, short());
+                KEPT.store(kept.len(), Relaxed);
+                SPAN.store(kept.back().zip(kept.front()).map_or(0, |(b, a)| b.ms - a.ms), Relaxed);
+            }
+            Told::End => {
+                FREE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                WHOLE.store(save(std::mem::take(&mut kept)), Relaxed);
+                DONE.store(crate::host::now_ms(), Relaxed);
+                STATE.store(0, Relaxed);
+            }
+        }
+    }
+}
+
+/// A time of day (UTC), as the log's lines have it.
+fn clock(utc_ms: u64) -> String {
+    let s = utc_ms / 1000;
+    format!("{:02}:{:02}:{:02}.{:03}", s / 3600 % 24, s / 60 % 60, s % 60, utc_ms % 1000)
+}
+
+fn file_name(n: usize, p: &Picture, flash: usize) -> String {
+    format!("{n:04}-f{}{}.png", p.frame, if flash > 0 { "-flash" } else { "" })
+}
+
+/// The list of the frames: a line each.
+fn listed(kept: &VecDeque<Picture>, found: &[usize]) -> String {
+    let mut csv = String::from(
+        "file,frame,utc,ms since the start,ms since the one before,frames missed before it,parts that flash,\
+         buffer,slots made null,slots kept,slots given neutral,slots made null as another's,A/B\n",
+    );
+    let mut before: Option<&Picture> = None;
+    for (n, (p, &flash)) in kept.iter().zip(found).enumerate() {
+        let causes = before.map_or([0; 4], |b| std::array::from_fn(|i| p.causes[i].saturating_sub(b.causes[i])));
+        let _ = writeln!(
+            csv,
+            "{},{},{},{},{},{},{flash},{:#x},{},{},{},{},{}",
+            file_name(n, p, flash),
+            p.frame,
+            clock(p.utc_ms),
+            p.ms,
+            before.map_or(0, |b| p.ms.saturating_sub(b.ms)),
+            before.map_or(0, |b| p.frame.saturating_sub(b.frame + 1)),
+            p.texture,
+            causes[0],
+            causes[1],
+            causes[2],
+            causes[3],
+            crate::ab::label(p.phase).replace(',', " ")
+        );
+        before = Some(p);
+    }
+    csv
+}
+
+fn folder(utc_ms: u64) -> Option<PathBuf> {
+    let base = std::env::var_os("VICTORY_REC_FOLDER").map(PathBuf::from).or_else(|| {
+        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("captures"))
+    })?;
+    // (Seconds since 1970: the folders' names sort by age.)
+    let folder = base.join(format!("rec-{}-{}", utc_ms / 1000, clock(utc_ms)[..8].replace(':', "")));
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder)
+}
+
+/// Saves what was kept, on threads that stand back for the title's. Whether
+/// all of it was saved.
+fn save(kept: VecDeque<Picture>) -> bool {
+    let Some(first) = kept.front() else {
+        tracing::warn!(missed = MISSED.load(Relaxed), "frame recording: nothing was kept");
+        return false;
+    };
+    let Some(folder) = folder(first.utc_ms) else {
+        tracing::warn!("frame recording: no folder to save it in (VICTORY_REC_FOLDER)");
+        return false;
+    };
+    let frames = (first.frame, kept.back().map_or(first.frame, |p| p.frame));
+    let found = flashes(&kept.iter().map(|p| p.parts.as_slice()).collect::<Vec<_>>());
+    let total = kept.len();
+    KEPT.store(total, Relaxed);
+    let failed = AtomicUsize::new(0);
+    if let Err(e) = std::fs::write(folder.join("frames.csv"), listed(&kept, &found)) {
+        tracing::warn!(error = %e, "frame recording: the list of frames was not saved");
+        failed.fetch_add(1, Relaxed);
+    }
+    let pictures = Mutex::new(kept.into_iter().zip(found.iter().copied()).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+                loop {
+                    let next = pictures.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((n, (p, flash))) = next else { return };
+                    let png = crate::capture::png(p.width as u32, p.height as u32, &p.rgb);
+                    if let Err(e) = std::fs::write(folder.join(file_name(n, &p, flash)), png)
+                        && failed.fetch_add(1, Relaxed) == 0
+                    {
+                        tracing::warn!(error = %e, "frame recording: a picture was not saved");
+                    }
+                    SAVED.fetch_add(1, Relaxed);
+                }
+            });
+        }
+    });
+    tracing::info!(
+        ?frames,
+        kept = total,
+        missed = MISSED.load(Relaxed),
+        flashes = found.iter().filter(|&&n| n > 0).count(),
+        not_saved = failed.load(Relaxed),
+        folder = %folder.display(),
+        "frame recording: saved"
+    );
+    failed.load(Relaxed) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(frame: u64, bytes: usize) -> Picture {
+        Picture {
+            frame,
+            ms: frame * 33,
+            utc_ms: frame * 33,
+            causes: [frame; 4],
+            phase: 0,
+            texture: 16,
+            width: bytes / 3,
+            height: 1,
+            rgb: vec![9; bytes],
+            parts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_press_counts_once_and_a_tap_between_looks_too() {
+        assert!(pressed(i16::MIN, false));
+        assert!(pressed(i16::MIN | 1, false));
+        assert!(pressed(1, false));
+        // Held, its repeats, let go.
+        assert!(!pressed(i16::MIN | 1, true));
+        assert!(!pressed(1, true));
+        assert!(!pressed(0, false));
+    }
+
+    #[test]
+    fn pictures_are_made_smaller_by_whole_steps() {
+        assert_eq!([step(3840, 1920), step(1920, 1920), step(5120, 1920), step(1280, 1920)], [2, 1, 3, 1]);
+        // Four by two pixels, rows of 24 bytes; the last without its padding.
+        let mut rows = vec![0u8; 24 + 16];
+        for (n, at) in [0, 4, 24, 28].into_iter().enumerate() {
+            rows[at..at + 4].copy_from_slice(&[n as u8 * 40, 8, 100, 255]);
+        }
+        assert_eq!(shrink(&rows, 4, 2, 24, 2, Pixel::Rgba), (2, 1, vec![60, 8, 100, 0, 0, 0]));
+        assert_eq!(shrink(&rows, 4, 2, 24, 2, Pixel::Bgra), (2, 1, vec![100, 8, 60, 0, 0, 0]));
+        let ten = (1023u32 | 512 << 10 | 4 << 20).to_le_bytes();
+        assert_eq!(shrink(&ten, 1, 1, 4, 1, Pixel::Rgb10), (1, 1, vec![255, 128, 1]));
+        assert_eq!([28, 87, 24, 10].map(pixel), [Some(Pixel::Rgba), Some(Pixel::Bgra), Some(Pixel::Rgb10), None]);
+    }
+
+    #[test]
+    fn flashes_of_one_to_three_frames_are_found_and_lasting_changes_are_not() {
+        let plain = vec![[100.0; 3]; ACROSS * DOWN];
+        let mut lit = plain.clone();
+        lit[7] = [200.0, 100.0, 100.0];
+        let find = |which: &[bool]| {
+            flashes(&which.iter().map(|&l| if l { lit.as_slice() } else { plain.as_slice() }).collect::<Vec<_>>())
+        };
+        assert_eq!(find(&[false, false, true, false, false]), [0, 0, 1, 0, 0]);
+        assert_eq!(find(&[false, true, true, true, false]), [0, 1, 1, 1, 0]);
+        // A cut, one too long, and recordings too short to say.
+        assert_eq!(find(&[false, false, true, true, true]), [0; 5]);
+        assert_eq!(find(&[false, true, true, true, true, false]), [0; 6]);
+        assert_eq!(find(&[true]), [0]);
+        assert!(find(&[]).is_empty());
+        // The whole picture moving on steadily is none.
+        let moving: Vec<Vec<[f32; 3]>> = (0..6).map(|n| vec![[n as f32 * 20.0; 3]; ACROSS * DOWN]).collect();
+        assert_eq!(flashes(&moving.iter().map(Vec::as_slice).collect::<Vec<_>>()), [0; 6]);
+    }
+
+    #[test]
+    fn every_part_of_a_picture_gets_its_own_mean() {
+        let (w, h) = (192, 108);
+        let mut rgb = vec![10u8; w * h * 3];
+        for y in 4..8 {
+            rgb[(y * w + 8) * 3..(y * w + 12) * 3].fill(250);
+        }
+        let all = parts(&rgb, w, h);
+        assert_eq!(all.len(), ACROSS * DOWN);
+        for (n, p) in all.iter().enumerate() {
+            assert_eq!(p[0], if n == ACROSS + 2 { 250.0 } else { 10.0 }, "part {n}");
+        }
+    }
+
+    #[test]
+    fn the_oldest_go_when_there_is_no_room() {
+        let mut kept: VecDeque<Picture> = (0..10).map(|n| picture(n, 30)).collect();
+        make_room(&mut kept, 150, false);
+        assert_eq!((kept.len(), kept[0].frame), (5, 5));
+        make_room(&mut kept, 150, true);
+        assert_eq!((kept.len(), kept[0].frame), (3, 7));
+        make_room(&mut kept, 1, true);
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn the_list_of_a_recording_names_every_frame() {
+        assert_eq!(clock(86_400_000 + 3_723_004), "01:02:03.004");
+        let kept: VecDeque<Picture> = [5, 6, 9].into_iter().map(|n| picture(n, 30)).collect();
+        let csv = listed(&kept, &[0, 3, 0]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[2].starts_with("0001-f6-flash.png,6,00:00:00.198,198,33,0,3,0x10,1,1,1,1,"), "{}", lines[2]);
+        // Two frames are missing between 6 and 9.
+        assert!(lines[3].starts_with("0002-f9.png,9,00:00:00.297,297,99,2,0,"), "{}", lines[3]);
+        let columns = |l: &str| l.split(',').count();
+        assert!(lines.iter().all(|l| columns(l) == columns(lines[0])));
+    }
+
+    /// How long a 4K frame takes the keeping thread and a saving one.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_frame_takes() {
+        let rows: Vec<u8> = (0..3840usize * 2160).flat_map(|n| ((n * n / 977) as u32).to_le_bytes()).collect();
+        let began = std::time::Instant::now();
+        let (w, h, rgb) = shrink(&rows, 3840, 2160, 3840 * 4, 2, Pixel::Rgba);
+        let shrunk = began.elapsed();
+        let _ = parts(&rgb, w, h);
+        let compared = began.elapsed();
+        let png = crate::capture::png(w as u32, h as u32, &rgb);
+        println!("shrunk {shrunk:?}, compared {:?}, png {:?} of {} bytes", compared - shrunk, began.elapsed() - compared, png.len());
+    }
+}

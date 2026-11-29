@@ -966,6 +966,18 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
         });
 }
 
+/// The frame recording's mark in the upper right corner (diagnostics builds).
+pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
+    egui::Area::new(egui::Id::new("victory recording"))
+        .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new().fill(HUD_BG).corner_radius(6.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.label(RichText::new(text).size(18.0).strong().color(Color32::from_rgb(255, 70, 70)));
+            });
+        });
+}
+
 /// Top KPI stat tile on the Performance tab.
 fn kpi_tile(ui: &mut egui::Ui, width: f32, value: String, unit: &str, label: &str, accent: Color32) {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {

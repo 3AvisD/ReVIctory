@@ -38,6 +38,8 @@ mod copystat;
 mod faultbook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod flash;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod flashrec;
 #[cfg(windows)]
 mod bake;
 #[cfg(windows)]

@@ -394,6 +394,16 @@ pub(super) struct Panel {
     startup: Option<StartupState>,
     /// Frame generation's rates, from the presenter (`crate::framegen`).
     generation: Option<ui::Generation>,
+    /// The frame recording's mark drawn (`crate::flashrec`).
+    mark: Option<String>,
+}
+
+/// What the frame recording's mark says now (diagnostics builds).
+fn rec_mark() -> Option<String> {
+    #[cfg(feature = "diagnostics")]
+    return crate::flashrec::mark();
+    #[cfg(not(feature = "diagnostics"))]
+    None
 }
 
 impl Panel {
@@ -412,7 +422,8 @@ impl Panel {
         if self.startup.as_ref().is_some_and(|s| !s.shown()) {
             self.startup = None;
         }
-        let shown = overlay::menu_open() || overlay::hud_shown() || self.startup.is_some();
+        let shown =
+            overlay::menu_open() || overlay::hud_shown() || self.startup.is_some() || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
         }
@@ -443,6 +454,7 @@ impl Panel {
             actions: Vec::new(),
             startup: overlay::startup_card().then(|| StartupState::new(now)),
             generation: None,
+            mark: None,
         }
     }
 
@@ -459,7 +471,7 @@ impl Panel {
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() {
+        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
             self.frames = 0;
             return;
         }
@@ -648,6 +660,7 @@ impl Panel {
         let stats = &self.stats;
         let state = &mut self.menu;
         let actions = &mut self.actions;
+        let mark = self.mark.as_deref();
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
@@ -659,6 +672,9 @@ impl Panel {
             }
             if hud {
                 ui::hud(ctx, stats);
+            }
+            if let Some(text) = mark {
+                ui::rec_mark(ctx, text);
             }
             if menu && !ui::menu(ctx, stats, state, ambient_on, actions) {
                 closed = true;
@@ -745,7 +761,10 @@ impl Panel {
             .startup
             .as_ref()
             .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
-        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for {
+        let mark = rec_mark();
+        let marked = self.mark != mark;
+        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+            self.mark = mark;
             let card = self.startup.as_mut().map(|s| {
                 s.last_run = Some(Instant::now());
                 s.now()
