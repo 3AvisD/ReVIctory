@@ -654,10 +654,12 @@ fn standin_pictures() -> bool {
 /// block-compressed ones. Not
 /// - 16- and 32-bit float and 16-bit normalized formats of one or two
 ///   channels, and 32-bit ones of more: heights, distances, depths,
-///   look-up tables. The occlusion image the title's depth pyramid begins
-///   with (`CS_InitDepthPyramidWithCpuOcclusion3x3`, 128x72 R32_FLOAT) is
-///   one: read as 0.5 it would hide what stands behind that depth, read as
-///   zeros (the far plane) it hides nothing;
+///   look-up tables. Numbers: 0.5 is a value among them like any other. The
+///   occlusion image the title's depth pyramid begins with
+///   (`CS_InitDepthPyramidWithCpuOcclusion3x3`, 128x72 R32_FLOAT) is one. The
+///   depths measured in it are linear, about 1 to 2,300: there neither 0.5
+///   nor the null view's 0 is the far plane, both are nearer than anything
+///   in it. Zeros are what it read before, and stay;
 /// - depth formats as they are read;
 /// - signed formats: 0 is their middle (a flat normal), which is what the
 ///   null view gives.
@@ -873,6 +875,37 @@ fn integer_format(format: u32) -> bool {
 /// on showing their old texture of the same kind while the card had no room
 /// (`VICTORY_KEEP_SHOWN_FULL`).
 pub(crate) static NEUTRAL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What gave a slot the gray stand-in: the counts of [`NEUTRAL_BY`].
+#[derive(Clone, Copy)]
+enum Gave {
+    /// Written with a view that waits ([`HostHeap::mirror`]).
+    Written,
+    /// Its new view waits for its upload ([`HostHeap::show_later`]).
+    Upload,
+    /// For lists sent before its texture was made ([`show_new_later`]).
+    Lists,
+    /// What it showed went: its memory, or another view took its place
+    /// ([`HostHeap::unmake`]; null until [`wait_standin`]).
+    Gone,
+    /// For want of room, or as the copy it kept changed.
+    Kept,
+}
+
+/// Since the start, by [`Gave`]: slots given the gray stand-in, and of them
+/// those that had shown a texture until then. (Until 2026-11-28 a slot that
+/// had shown a buffer's view counted among those too: a table's slot the
+/// title wrote a texture's view into.)
+static NEUTRAL_BY: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+
+/// Slots whose upload had run but whose memory was not mapped at that moment:
+/// in the queue again ([`HostHeap::texture_slots_flip`]).
+static FLIP_AWAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `shown`, what a slot was made from, is a view of a texture.
+fn texture_shown(shown: u64) -> bool {
+    shown != 0 && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|view| is_texture_view(&view))
+}
 
 /// The slots given a gray stand-in, by heap and slot: when (ms), and whether
 /// the slot had shown a texture until then. Gone through by
@@ -1091,6 +1124,34 @@ pub(crate) fn neutral_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let (now, had, longest) = super::with_view_heap(HostHeap::neutral_census).unwrap_or_default();
     let [given, after, nulls, kept_full] = NEUTRAL.each_ref().map(|n| n.load(Relaxed));
+    let by = NEUTRAL_BY.each_ref().map(|n| n.each_ref().map(|n| n.load(Relaxed)));
+    tracing::info!(
+        "the gray stand-in, by what gave it (of them after having shown a texture): {} ({}) as the slot was written with a view that \
+         waits, {} ({}) until its upload had run, {} ({}) until the lists before it had, {} ({}) as what it showed went, {} ({}) for \
+         want of room or as a kept copy changed",
+        by[0][0],
+        by[0][1],
+        by[1][0],
+        by[1][1],
+        by[2][0],
+        by[2][1],
+        by[3][0],
+        by[3][1],
+        by[4][0],
+        by[4][1],
+    );
+    #[cfg(feature = "diagnostics")]
+    if let Some([other, unmapped, partly, queued, flip, tabled, stuck]) =
+        super::with_view_heap_of(|title, host| host.neutral_waits(|index| title.handle(index)))
+    {
+        tracing::info!(
+            "the slots that show the gray stand-in now: {unmapped} of textures whose memory is not mapped, {partly} mapped in part, \
+             {queued} mapped and in the queue, {flip} uploaded and shown after a submission, {tabled} a table's (their draw makes them), \
+             {stuck} mapped and waiting for nothing; {other} hold another record by now; {} put back in the queue as their memory was \
+             away when their upload had run",
+            FLIP_AWAY.load(Relaxed)
+        );
+    }
     format!(
         "slots showing a gray stand-in now: {now} ({had} of them after having shown a texture), the longest for {longest} ms; \
          since the start: {given} given one ({after} after having shown a texture), {nulls} given a null view instead \
@@ -3586,7 +3647,7 @@ impl HostHeap {
             UNKEEPING.with(|u| u.set(false));
             self.put(index);
             self.clear_twin(index);
-            self.neutral_given(index, kept.is_some(), true);
+            self.neutral_given(index, kept.is_some(), true, Gave::Kept);
             self.keep(index, kept);
             stale
         };
@@ -3809,7 +3870,7 @@ impl HostHeap {
             let kept = neutral_for(&view, self.at(index));
             self.put(index);
             self.clear_twin(index);
-            self.neutral_given(index, kept.is_some(), true);
+            self.neutral_given(index, kept.is_some(), true, Gave::Kept);
             self.keep(index, kept);
             stale
         };
@@ -3866,7 +3927,7 @@ impl HostHeap {
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.neutral_given(index, kept.is_some(), shown != 0);
+                self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Upload);
                 self.keep(index, kept);
             }
             stale
@@ -3961,7 +4022,10 @@ impl HostHeap {
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
             };
-            // Its memory went meanwhile: the texture pass finds that.
+            // Its memory went meanwhile: the texture pass finds that. (The
+            // pass took the slot from its queue when it uploaded it: put
+            // back, or a slot whose memory was away only for that moment,
+            // and came back before the pass looked, would wait for nothing.)
             if f.late.is_some()
                 && let View::Placed(_, resource, desc) = &view
             {
@@ -3969,6 +4033,8 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    FLIP_AWAY.fetch_add(1, Relaxed);
+                    self.queue_texture(f.index, true, true, crate::frame::current());
                     continue;
                 }
             }
@@ -4015,11 +4081,13 @@ impl HostHeap {
     /// Slot `index` was given a gray stand-in (`given`; else a null view),
     /// having shown a texture until then (`had`): counted, and noted for
     /// [`HostHeap::neutral_census`].
-    fn neutral_given(&self, index: u32, given: bool, had: bool) {
+    fn neutral_given(&self, index: u32, given: bool, had: bool, by: Gave) {
         use std::sync::atomic::Ordering::Relaxed;
         if !given {
             return;
         }
+        NEUTRAL_BY[by as usize][0].fetch_add(1, Relaxed);
+        NEUTRAL_BY[by as usize][1].fetch_add(u64::from(had), Relaxed);
         NEUTRAL[0].fetch_add(1, Relaxed);
         NEUTRAL[1].fetch_add(u64::from(had), Relaxed);
         let mut shown = NEUTRAL_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -4029,6 +4097,54 @@ impl HostHeap {
             // (Given again while it waits: since the first time.)
             shown.entry(key).and_modify(|e| e.1 |= had).or_insert((since, had));
         }
+    }
+
+    /// Diagnostics: the slots that show a gray stand-in now (at most 4,096
+    /// of them looked at), by what they wait for: the title's record there is
+    /// no texture's view any more, or names no memory; its memory is not
+    /// mapped; mapped in part; mapped, and the slot is in the queue of
+    /// textures picked by index; mapped, and it is in no queue and no flip is
+    /// on its way (a table's slot waits for its draw; another would stay
+    /// gray). `handle`: where the title's record of a slot lies.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn neutral_waits(&self, handle: impl Fn(u32) -> Option<u64>) -> [u64; 7] {
+        let own = std::ptr::from_ref(self) as usize;
+        let slots: Vec<u32> = {
+            let shown = NEUTRAL_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            shown.keys().filter(|&&(heap, _)| heap == own).map(|&(_, index)| index).take(4096).collect()
+        };
+        let flips: std::collections::HashSet<u32> = {
+            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            flips.iter().filter(|f| f.heap == own).map(|f| f.index).collect()
+        };
+        let mut c = [0u64; 7];
+        for index in slots {
+            if self.made.get(index) != Some(0) {
+                continue;
+            }
+            let at = match handle(index).and_then(super::view) {
+                Some(View::Placed(false, resource, desc)) if resource[0] != 1 && placed_address(&desc) != 0 => {
+                    let len = crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc)).unwrap_or(1);
+                    let mapped = crate::texture::mapped_bytes(placed_address(&desc) as *const u8, len as usize);
+                    if mapped == 0 {
+                        1
+                    } else if mapped < len {
+                        2
+                    } else if self.textures.of(index).slots.contains_key(&index) {
+                        3
+                    } else if flips.contains(&index) {
+                        4
+                    } else if self.tabled_lately(index, crate::frame::current()) {
+                        5
+                    } else {
+                        6
+                    }
+                }
+                _ => 0,
+            };
+            c[at] += 1;
+        }
+        c
     }
 
     /// The slots of this heap that show a gray stand-in now: how many, of
@@ -4135,7 +4251,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.neutral_given(index, stand.is_some(), true);
+        self.neutral_given(index, stand.is_some(), true, Gave::Gone);
         self.keep(index, stand);
     }
 
@@ -5114,7 +5230,7 @@ impl HostHeap {
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
-                    self.neutral_given(index, kept.is_some(), shown != 0);
+                    self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Lists);
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
@@ -5172,7 +5288,7 @@ impl HostHeap {
             self.twin_made(index, made && twinned(&view));
             if !made {
                 if standin {
-                    self.neutral_given(index, stand.is_some(), shown != 0);
+                    self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
                 }
                 self.keep(index, stand);
             }
@@ -7450,6 +7566,125 @@ mod tests {
         assert!(shows(2));
         crate::soft::title_memory_soft(at, len, false);
         assert!(!shows(2), "not the table's: nothing tells of its changes");
+    }
+
+    /// A copy made again without the levels the title let go of
+    /// (`crate::resource::shrink_held`): the slot that shows it, and one whose
+    /// view no queue knows of, go on showing the old one (never the gray
+    /// stand-in, never nothing), and the slot of the queue is looked at again.
+    #[test]
+    fn a_slot_shows_its_copy_until_the_smaller_one_is_there() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _one = crate::watch::one_test_at_a_time();
+        if host().is_none() || !show_known() || !wait_standin() || !crate::resource::held_only() {
+            return;
+        }
+        // 512x512 BC7, ten levels, the largest last in memory.
+        let resource = [3u32, 0, 0, 0, 512, 0, 512, 0xa_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = (crate::resource::placed_bytes(&resource).unwrap() as usize).next_multiple_of(64 << 10);
+        let rest = crate::resource::placed_bytes_from(&resource, 2).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        crate::soft::title_memory_soft(at, len, true);
+        let texture = crate::resource::texture_at(at as u64, &resource).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(copy.base, 0);
+        let began = std::time::Instant::now();
+        while crate::pool::begun_before(&copy.texture).is_some() && began.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        *copy.holds.lock().unwrap() = Some((0, crate::texture::Digest(7)));
+        copy.filled_by(crate::watch::next_asking(), 0);
+        let raw = copy.texture.as_raw();
+        let heap = HostHeap::new(false, 16).unwrap();
+        let mut slots = [[0u32; 8]; 8];
+        let mut write = |index: u32, first: u32| {
+            let handle = slots[index as usize].as_mut_ptr() as u64;
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (98, 4, 5768, first, 10 - first);
+            (desc[10], desc[11]) = (at as u32, (at as u64 >> 32) as u32);
+            crate::descriptor::record(handle, View::Placed(false, resource, desc));
+            heap.mirror(index, handle, false);
+            record_key(handle)
+        };
+        // Slot 1 views the levels from 2 on; slot 2 all of them, and is in
+        // no queue and among no spans (a table's, say).
+        let keys = [write(1, 2), write(2, 0)];
+        let shows = || [1, 2].map(|i| heap.made.get(i) == Some(keys[i as usize - 1]) && heap.kept_in(i).is_some_and(|k| k.as_raw() == raw));
+        assert_eq!(shows(), [true, true]);
+        heap.placed.lock().unwrap().forget(2);
+        heap.textures.of(2).remove(2);
+        let queued = |heap: &HostHeap| heap.textures.of(1).slots.contains_key(&1);
+        for (index, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+            heap.texture_slot_done(index, write, None);
+        }
+        // The title gives the memory of the larger levels back.
+        // SAFETY: whole pages of the memory above.
+        unsafe { VirtualFree((at + rest.next_multiple_of(4096)) as *mut _, len - rest.next_multiple_of(4096), MEM_DECOMMIT) };
+        let mapped = crate::texture::mapped_bytes(at as *const u8, crate::resource::placed_bytes(&resource).unwrap() as usize);
+        assert!(mapped >= rest as u64 && mapped < len as u64, "{mapped} of {len}");
+        drop(copy);
+        // One look decides nothing, two a second apart do.
+        let made = || crate::resource::host_copy_if_made(texture);
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        crate::resource::shrink_held(u64::MAX);
+        assert_eq!(made(), Some(raw as usize));
+        std::thread::sleep(std::time::Duration::from_millis(1_050));
+        crate::resource::shrink_held(u64::MAX);
+        assert_eq!(made(), None, "to be made again at the next use");
+        assert_eq!(shows(), [true, true], "what they showed");
+        assert_eq!(heap.neutral_census(), (0, 0, 0));
+        assert!(!queued(&heap));
+        assert_eq!(heap.texture_slots_remapped(50), 1);
+        assert!(queued(&heap), "looked at again");
+        assert_eq!(shows(), [true, true]);
+        // The new copy: the slot goes on with the old one until it is flipped.
+        crate::resource::want_level(texture, 2);
+        let less = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(less.base, 2);
+        assert!(less.texture.as_raw() != raw);
+        assert_eq!(shows(), [true, true]);
+        crate::soft::title_memory_soft(at, len, false);
+    }
+
+    /// A slot whose upload has run, but whose memory is not mapped at that
+    /// moment, is in the queue again: nothing else would look at it.
+    #[test]
+    fn a_flip_that_finds_no_memory_puts_its_slot_back() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let slots = [[0u32; 8]; 1];
+        let handle = slots[0].as_ptr() as u64;
+        let mut desc = [0u32; 16];
+        // (An address no test and no title has.)
+        (desc[4], desc[5], desc[11]) = (0, 1, 0x7ff0);
+        crate::descriptor::record(handle, View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc));
+        let key = record_key(handle);
+        heap.made.set(3, 0);
+        let own = std::ptr::from_ref(&heap) as usize;
+        let queued = || heap.textures.of(3).slots.contains_key(&3);
+        assert!(!queued());
+        FLIPS.lock().unwrap().push(Flip { after: 0, heap: own, index: 3, handle, key, late: Some(0), asked: 0 });
+        assert_eq!(heap.texture_slots_flip(), 0);
+        assert!(queued());
+    }
+
+    /// What was given the gray stand-in counts as having shown a texture only
+    /// if it had: not a slot that had shown a buffer.
+    #[test]
+    fn only_a_texture_shown_counts_as_one() {
+        let slots = [[0u32; 8]; 2];
+        let handle = |i: usize| slots[i].as_ptr() as u64;
+        let texture = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        crate::descriptor::record(handle(0), View::Placed(false, texture, [0; 16]));
+        let buffer = [1u32, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 1, 0, 0, 0, 0];
+        crate::descriptor::record(handle(1), View::Placed(false, buffer, [0; 16]));
+        assert!(texture_shown(record_key(handle(0))));
+        assert!(!texture_shown(record_key(handle(1))));
+        assert!(!texture_shown(0));
     }
 
     /// Gray stands for pictures; not for depths, distances, heights or
