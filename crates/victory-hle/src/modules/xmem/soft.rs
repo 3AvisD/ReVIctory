@@ -274,9 +274,15 @@ fn leave_now(at: usize) -> Left3 {
         Some(left) if !left.begun => left.begun = true,
         _ => return Left3::Others,
     }
+    // (Should what follows panic, the view is there to be unmapped again and
+    // who waits for it wakes: nobody would otherwise.)
+    let begun = Begun(at);
     #[cfg(test)]
     PAUSE_LEAVING.pass(at);
+    #[cfg(test)]
+    panic_at(at);
     let unmapped = unmap_for_good(at);
+    std::mem::forget(begun);
     let mut l = leaving();
     if unmapped == Unmapped::Stays {
         if let Some(left) = l.views.get_mut(&at) {
@@ -297,6 +303,18 @@ fn leave_now(at: usize) -> Left3 {
     drop(l);
     LEFT.notify_all();
     Left3::Done
+}
+
+/// A view this thread has begun to unmap, until it is done ([`leave_now`]).
+struct Begun(usize);
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        if let Some(left) = leaving().views.get_mut(&self.0) {
+            left.begun = false;
+        }
+        LEFT.notify_all();
+    }
 }
 
 /// What [`leave_now`] did: unmapped the view, found none that was its to
@@ -448,11 +466,18 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             queue = BESIDE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    if goes {
-                        leave_beside(at);
-                    // (Touched meanwhile, or changed again: nothing.)
-                    } else if table().get(&at).is_some_and(|e| !e.mapped && !e.busy) && map_now(at) {
-                        count(17, 1);
+                    let done = std::panic::catch_unwind(|| {
+                        if goes {
+                            leave_beside(at);
+                        // (Touched meanwhile, or changed again: nothing.)
+                        } else if table().get(&at).is_some_and(|e| !e.mapped && !e.busy) && map_now(at) {
+                            count(17, 1);
+                        }
+                    });
+                    // (The marks are undone ([`Begun`], [`Mapping`]): who maps
+                    // or touches there does it itself.)
+                    if done.is_err() {
+                        tracing::error!(at = format_args!("{at:#x}"), goes, "a thread that maps and unmaps beside the title panicked: it goes on with the next");
                     }
                 }
             });
@@ -1322,7 +1347,7 @@ fn map_now(page: usize) -> bool {
     // so does who wants it mapped too. Told to the GPU side before the mark
     // goes: told after, a change made in between would be told first, and the
     // page taken for mapped memory after it was unmapped.
-    let (slice, own) = loop {
+    let (slice, own, mut mapping) = loop {
         let mut table = table_mut();
         let Some(e) = table.get_mut(&page) else {
             return false;
@@ -1333,7 +1358,7 @@ fn map_now(page: usize) -> bool {
         if !e.busy {
             e.busy = true;
             MAPPING_NOW.fetch_add(1, Ordering::SeqCst);
-            break (e.slice.clone(), e.own);
+            break (e.slice.clone(), e.own, Mapping { page, done: false });
         }
         drop(table);
         std::thread::yield_now();
@@ -1350,6 +1375,8 @@ fn map_now(page: usize) -> bool {
     // A cut and a map, retried once: another thread may be cutting the same
     // placeholder.
     CHANGING.set(true);
+    #[cfg(test)]
+    panic_at(page);
     let done = super::show(page, PAGE, &slice, own) || super::show(page, PAGE, &slice, false);
     CHANGING.set(false);
     if done {
@@ -1361,17 +1388,33 @@ fn map_now(page: usize) -> bool {
         victory_gpu::title_memory_soft_mapped(page, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
     }
     drop(coming);
-    let mut table = table_mut();
-    if let Some(e) = table.get_mut(&page) {
-        e.busy = false;
-        if done {
-            e.mapped = true;
-            e.own = true;
-        }
-    }
-    drop(table);
-    MAPPING_NOW.fetch_sub(1, Ordering::SeqCst);
+    mapping.done = done;
+    drop(mapping);
     done
+}
+
+/// This thread maps the page at `page` ([`map_now`]): the entry's mark, and the
+/// count of those that map, until it is done or (a panic) gives up. A mark that
+/// stays would have every call of the title's there wait for ever.
+struct Mapping {
+    page: usize,
+    done: bool,
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        CHANGING.set(false);
+        let mut table = table_mut();
+        if let Some(e) = table.get_mut(&self.page) {
+            e.busy = false;
+            if self.done {
+                e.mapped = true;
+                e.own = true;
+            }
+        }
+        drop(table);
+        MAPPING_NOW.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 thread_local! {
@@ -1488,7 +1531,12 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
         return false;
     }
     let started = std::time::Instant::now();
-    let done = map_now(page);
+    // (A panic goes no further than here, what is above is Windows'; and it is
+    // tried once more, the access would end the title.)
+    let done = std::panic::catch_unwind(|| map_now(page)).unwrap_or_else(|_| {
+        tracing::error!(at = format_args!("{at:#x}"), "mapping a page the title touched panicked: tried again");
+        std::panic::catch_unwind(|| map_now(page)).unwrap_or(false)
+    });
     if done {
         count(4, 1);
         let ns = started.elapsed().as_nanos() as u64;
@@ -1730,6 +1778,15 @@ impl Drop for Held {
 static PAUSE_MAPPING: Pause = Pause::new();
 #[cfg(test)]
 static PAUSE_LEAVING: Pause = Pause::new();
+/// Where the next that maps or unmaps panics (0: nowhere).
+#[cfg(test)]
+static PANIC_AT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+fn panic_at(at: usize) {
+    if PANIC_AT.compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        panic!("as the test asks, at {at:#x}");
+    }
+}
 /// How many unmappings at an address are refused, as by Windows.
 #[cfg(test)]
 static REFUSED: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
@@ -2337,6 +2394,70 @@ mod tests {
         assert_eq!(lost, 0, "of {read}");
         assert!(within(|| (0..N).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// A thread that panics while it maps or unmaps a page leaves no mark:
+    /// nobody waits for it for good, the threads beside the title go on.
+    #[test]
+    fn a_panic_leaves_nobody_waiting() {
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(1);
+        let pages = allocate(2);
+        let cpu = reserve(2);
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(&[*page], 0, &(20 + k as u64).to_le_bytes()));
+        }
+        // Mapping: the thread beside the title panics at it. The title's next
+        // call there does not wait for that, and the page is mapped when touched.
+        PANIC_AT.store(cpu, Ordering::SeqCst);
+        scatter(cpu, &pages[..1]);
+        assert!(within(|| PANIC_AT.load(Ordering::SeqCst) == 0));
+        assert!(within(|| MAPPING_NOW.load(Ordering::SeqCst) == 0));
+        assert_eq!(mapped_at(cpu), Some(false));
+        let first = pages[0];
+        let title = std::thread::spawn(move || {
+            let _aside = Aside::of(1);
+            scatter(cpu, &[first]);
+            // SAFETY: the table shows it.
+            unsafe { word(cpu).read_volatile() }
+        });
+        assert!(within(|| title.is_finished()), "waits for a thread that is gone");
+        assert_eq!(title.join().unwrap(), 20);
+        // Unmapping: the same; the title's next call there does it itself.
+        PANIC_AT.store(cpu, Ordering::SeqCst);
+        scatter(cpu, &[0]);
+        assert!(within(|| PANIC_AT.load(Ordering::SeqCst) == 0));
+        assert!(within(|| !leaving().views.get(&cpu).is_some_and(|left| left.begun)));
+        let second = pages[1];
+        let title = std::thread::spawn(move || {
+            let _aside = Aside::of(1);
+            scatter(cpu, &[second]);
+            // SAFETY: as above.
+            unsafe { word(cpu).read_volatile() }
+        });
+        assert!(within(|| title.is_finished()), "waits for a thread that is gone");
+        assert_eq!(title.join().unwrap(), 21);
+        // The threads beside the title are there still: both, a page each.
+        let _held = PAUSE_LEAVING.hold(cpu, 2);
+        scatter(cpu + PAGE, &pages[..1]);
+        assert!(within(|| mapped_at(cpu + PAGE) == Some(true)));
+        scatter(cpu, &[0, 0]);
+        assert!(within(|| [cpu, cpu + PAGE].iter().all(|at| leaving().views.get(at).is_some_and(|left| left.begun))));
+        PAUSE_LEAVING.let_on();
+        settled();
+        // In a fault: tried again, and the access is made.
+        let _aside = Aside::of(2);
+        scatter(cpu, &pages[..1]);
+        PANIC_AT.store(cpu, Ordering::SeqCst);
+        // SAFETY: the table shows it.
+        assert_eq!(unsafe { word(cpu).read_volatile() }, 20);
+        assert_eq!(PANIC_AT.load(Ordering::SeqCst), 0);
+        scatter(cpu, &[0]);
+        settled();
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     /// A view Windows will not unmap: nobody waits for it for good, nobody finds
