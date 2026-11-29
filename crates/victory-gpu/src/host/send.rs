@@ -110,6 +110,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When its submission came back (`crate::host::now_ms`).
+    used: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -156,16 +158,34 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        used: 0,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    memory.used = super::now_ms();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
+    }
+}
+
+/// Lets go of memory no submission used for a while, past 64 MB of it
+/// (`crate::vram::trim_idle`): a submission that sends more than 256 MB leaves
+/// a buffer of 512 MB behind, kept for the run before.
+pub(super) fn trim() {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = super::now_ms();
+    let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
+    let mut go = crate::vram::idle_beyond(&things, 64 << 20);
+    go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+    for i in go {
+        // (Not in use: its submission ran.)
+        let gone = spare.remove(i);
+        crate::vram::TRIMMED[usize::from(!on_card())].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

@@ -19,7 +19,7 @@ rem                                  The game's HUD is kept out of interpolation
 rem   victory-play.cmd borderless    the whole screen without a frame, the picture at its own
 rem                                  size in the middle (black sides on a wider screen)
 rem   Streaming goes through the software page table by default, as scripts\play.ps1 does
-rem   (VICTORY_SOFT_PAGES=1 with the wide clamp batches and joined sends played with it).
+rem   (VICTORY_SOFT_PAGES=1 with the title's maps, the wide clamp batches and joined sends played with it).
 rem   victory-play.cmd nosoftpages   the streaming of the build of 2026-11-27 11:55 instead
 rem                                  (docs/streaming-paths.md); "softpages" is still accepted.
 rem The words go together in any order: victory-play.cmd fsr3 balanced borderless
@@ -58,6 +58,8 @@ goto words
 :words_done
 if not defined SOFT_PAGES goto soft_done
 set VICTORY_SOFT_PAGES=1
+set VICTORY_SOFT_TITLE_MAPS=2
+set VICTORY_SOFT_WRITE_PAGES=1
 set VICTORY_INDIRECT_BATCH_WIDE=1
 set VICTORY_CLAMP_SCAN=1
 set VICTORY_JOIN_SEND=1

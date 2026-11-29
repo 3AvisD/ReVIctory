@@ -14,7 +14,13 @@
 mod host;
 mod image_watch;
 #[cfg(windows)]
+mod title_pump;
+#[cfg(windows)]
 mod title_stream;
+/// What the title's texture level pump and its job list maker call first
+/// (`victory_loader::stream_pump`), by the switches.
+#[cfg(windows)]
+pub use title_pump::asked as title_pump_asked;
 #[cfg(windows)]
 mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]

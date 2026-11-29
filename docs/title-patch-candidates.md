@@ -132,6 +132,14 @@ over-limit mark never seen. The memory behind it is the title's own heaps
 4,722 MB on Series S), which a higher limit could run past. Leave it; on the Series S profile,
 check the probe for the over-limit mark before considering it.
 
+Lowering it is another matter: the card holds copies of what the pool holds, and at 3.0 GB of
+levels they do not fit beside the targets on a card with 11 GB for this process. A lower limit
+has the title itself choose what to hold. `VICTORY_TITLE_TEX_POOL_MB=<mb>` (1024-6236, off)
+changes the two immediates after comparing the function (`stream_limits.rs`). A level past the
+limit is not taken and sets the over-limit mark (+0x98d26d0), which +0x9da980 (the texture
+manager's frame begin) reads: with it the cut-off at +0x16700 of the manager stays 0xffff, without
+it it is the one at +0x16702. Not followed further, so what the title drops first is not known.
+
 ## 6. Ring in-flight budget 512 MB (not binding)
 
 `vic_StreamRingReserveBudget` (+0x4f2a440): `cmp rdx, 20000000h` at +0x4f2a483. Run 10:38: at most
@@ -566,3 +574,61 @@ is the right place for that.
 - Waits: `-More @{VICTORY_JOIN_BORROW='1'}` against without; in a diagnostics build
   `-More @{VICTORY_AB='20,VICTORY_JOIN_BORROW'}` swaps it every 20 s. Read first the new lines
   without the switch.
+
+# Fifth pass: why the texture streaming queue stalls (2026-11-28, evening)
+
+Seen: with `VICTORY_TITLE_PUMP_RETIRE=1` on, 33 to 53 of the 64 job lists waiting for minutes, none
+free, the first one due yet held at 66 to 87 % of looks; the ring 4 to 9 batches deep, at most
+154 MB of 512; the DirectStorage workers idle.
+
+Found by reading the title (static):
+
+- A waiting list is held only by an entry that **lowers** a texture's level, when a 64 KiB page the
+  entry tests is marked by a read batch that was not found done (+0x4fd26e0). The marks are counted
+  per physical page, set at the batch's submission, taken back when a poll finds it done.
+- The ring is polled oldest first (+0x65c0) and only under its lock (+0x78f6940), in three places: a
+  scope begun with request slots, a batch's submission, and the retire (+0x121f20). The retire
+  returns at once when no texture list is issued, and tries the lock once.
+- Three threads use the ring: the render thread (the texture pump), the model streamer, and a third
+  (+0x2590e60). A batch's page mapping (`XMemMapPhysicalPagesScatter`, then the GPU's copy of the
+  mappings) is done at its submission, inside the scope's end, with the lock held. In a profile of
+  play that did not stall the third thread was in there for 12 to 26 % of the time, 3 to 4 ms at
+  once in the middle and up to 43, 84 % of it in our mapping; but the render thread found the lock
+  taken at 0 to 6 % of its passes: that alone is not shown to be the stall.
+- The request slots (+0x78f6968 against what the free batches hold, +0x4f2a4d0) can refuse a list
+  too, and nothing said so.
+
+Measured over that day's logs (1,588 windows of 5 s; 98 stalled, held at 60 % and more): mappings,
+bytes, requests, the longest request (49.5 against 49.9 ms) and the longest status write (51 against
+51 ms) do not tell the stalled windows from the flowing ones. The longest time a batch that is done
+goes unseen does (243 ms in the middle, against 36 to 54). So what holds the queue looks to be that
+nobody looks, or nobody can, not the decode: splitting the 4 MB BCPack decode is not the remedy (and
+its blocks refer to the 256 before them, so it does not split by block ranges).
+
+Issuing a later list past a held one was not built: lists of successive frames name the same
+textures, an entry's "from" level is the level the list before it leaves, a raise's pages are taken
+from what an earlier lowering gave back, and the two-frame wait of a lowering list counts from its
+own frame. Nothing found shows that their order does not matter.
+
+Built (`victory_loader::stream_pump`, `victory_hle::title_pump`), each off without its switch:
+
+- `VICTORY_TITLE_PUMP_POLL=1`: the pump polls the ring before its retire, also with no list issued.
+- `VICTORY_TITLE_PUMP_WAIT_US=1500`: the pump tries the lock for up to so long first (at most 5,000)
+  when the first list is due and another thread has it.
+- `VICTORY_TITLE_POLL_MID=1`: the ring is polled once a frame on the main thread too (the job list
+  maker's entry, +0x1b2bc0).
+- `VICTORY_TITLE_PUMP_WHY=1` (diagnostics builds; off): why
+  the first list waits at each pass: the mark's page and batch, whether that is an issued texture
+  list's or another user's, whether its reads run, or it is done behind an older one, or done and
+  not looked at; the lock (and whose it was), the slots, the bytes, the due frame.
+
+The log's "title pump" line every 5 s has the counts; the "dstorage: last" line how often the title
+looked and the longest time it did not. If the POLL switches work: "busy: ... not looked at" gone,
+"found done ... longest" at one or two frames, the first list held at a few percent of looks. If
+instead "busy: a texture batch's reads run" is most of it, the chain is the reads' own (one list a
+frame), and a second issue in the frame would be next; if "the ring's lock held" is, shortening the
+mapping under the lock (a range at a time instead of a page) is.
+
+Not patched: an issue in mid frame. A list's due frame and the freeing two frames later are counted
+in the render thread's frames; issued from another thread in mid frame, a level could go up to a
+frame before the last picture that reads it is done.

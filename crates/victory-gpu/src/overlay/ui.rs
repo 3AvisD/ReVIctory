@@ -953,7 +953,7 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
                     row(ui, "Submit", format!("{:.1} ms", stats.submit_ms), if stats.submit_ms > 30.0 { AMBER } else { TEXT });
                     if let Some((used, budget)) = stats.vram_local {
                         let pct = used as f64 * 100.0 / budget.max(1) as f64;
-                        let warn = (crate::vram::target_percent() + 3) as f64;
+                        let warn = crate::vram::warn_percent() as f64;
                         row(ui, "VRAM", format!("{:.1} / {:.1} GB · {pct:.0}%", gib(used), gib(budget)), share_color(pct, warn, 100.0));
                     }
                     if let Some(t) = stats.translators {
@@ -1095,7 +1095,7 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
             dash_panel(ui, "MEMORY & VRAM", None, |ui| {
                 let [local, capacity] = video_memory_lines(s.vram_local, s.vram_dedicated, s.vram_shared);
                 let vram_pct = s.vram_local.map_or(0.0, |(u, b)| u as f64 * 100.0 / b.max(1) as f64);
-                let warn = (crate::vram::target_percent() + 3) as f64;
+                let warn = crate::vram::warn_percent() as f64;
                 kv(ui, "VRAM", local, share_color(vram_pct, warn, 100.0));
                 if let Some((_, budget)) = s.vram_local {
                     stacked_vram_bar(ui, s.vram_parts, s.vram_other.unwrap_or(0), budget);
@@ -2090,7 +2090,7 @@ fn top_header(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, width: f3
                     ui.spacing_mut().item_spacing.x = 12.0;
                     if let Some((used, budget)) = stats.vram_local {
                         let pct = used as f64 * 100.0 / budget.max(1) as f64;
-                        let warn = (crate::vram::target_percent() + 3) as f64;
+                        let warn = crate::vram::warn_percent() as f64;
                         ui.label(
                             RichText::new(format!("VRAM {:.1} / {:.1}G", gib(used), gib(budget)))
                                 .size(11.5)

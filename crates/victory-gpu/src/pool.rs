@@ -69,6 +69,16 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The same with `crate::vram::trim_idle`: 14 blocks (896 MB) stood in
+/// play-20261128-164643-fast-softpages for 74 MB of staging alive and what
+/// rested for [`REST`] (some 85 MB uploaded a second).
+const STAGING_TRIMMED: usize = 4;
+
+/// How many empty blocks of staging buffers are kept.
+fn staging_kept() -> usize {
+    if crate::vram::trim_idle() { STAGING_TRIMMED } else { STAGING_KEPT }
+}
+
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -154,6 +164,41 @@ fn spares_under(memory: Option<[u64; 4]>, keep: bool, empty: usize, percent: u64
         }
         _ => SPARE,
     }
+}
+
+/// Of the live textures that take one piece of 64 KiB for its placement
+/// alone: how many, and the bytes they would take placed at multiples of 4
+/// KiB ([`small_placement`]). Counted in diagnostics builds.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+static SMALL_AT_64K: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`SMALL_AT_64K`] for the policy's line.
+pub(crate) fn small_line() -> String {
+    if cfg!(feature = "diagnostics") {
+        let [n, tight] = SMALL_AT_64K.each_ref().map(|s| s.load(Ordering::Relaxed));
+        format!(
+            "{n} textures take {} MB where 4 KiB steps would give them {} MB (VICTORY_POOL_SMALL={})",
+            (n * (64 << 10)) >> 20,
+            tight >> 20,
+            u8::from(small_placement())
+        )
+    } else {
+        "counted in diagnostics builds".into()
+    }
+}
+
+/// Diagnostics: the bytes a texture of `d` would take placed at a multiple
+/// of 4 KiB, if the host would have it there and it took `len` bytes, one
+/// 64 KiB piece, for not being; 0 otherwise.
+#[cfg(feature = "diagnostics")]
+fn tight(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, len: u64) -> u64 {
+    if len != 64 << 10 {
+        return 0;
+    }
+    let small = D3D12_RESOURCE_DESC { Alignment: u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT), ..*d };
+    // SAFETY: a plain query of a valid description.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[small]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment != small.Alignment { 0 } else { info.SizeInBytes }
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -727,6 +772,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     let bytes = bytes.next_multiple_of(512);
     let mut pool = lock(&STAGING);
     pool.fullest = fullest_first();
+    pool.most = staging_kept();
     let (piece, memory, again) = pool.take(bytes, 512, now(), || {
         // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
         // while commit is short; those a draw samples now still get one.)
@@ -760,6 +806,8 @@ struct Reclaim {
     piece: Piece,
     /// The texture's address as a COM object ([`WHERE`]).
     texture: usize,
+    /// What it adds to [`SMALL_AT_64K`] while it lives (0: not counted).
+    tight: u64,
 }
 
 struct Methods([*const (); 3]);
@@ -801,6 +849,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 if at.get(&gone.texture) == Some(&gone.piece.block) {
                     at.remove(&gone.texture);
                 }
+            }
+            if gone.tight != 0 {
+                SMALL_AT_64K[0].fetch_sub(1, Ordering::Relaxed);
+                SMALL_AT_64K[1].fetch_sub(gone.tight, Ordering::Relaxed);
             }
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             lock(&TEXTURES).give(gone.piece, now());
@@ -965,12 +1017,17 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+/// Makes `texture` give `piece` back when the last reference to it goes
+/// (`tight`: [`SMALL_AT_64K`]).
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, tight: u64) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let at = texture.as_raw() as usize;
     WHERE.lock().unwrap_or_else(|e| e.into_inner()).insert(at, piece.block);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: at }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: at, tight }));
+    if tight != 0 {
+        SMALL_AT_64K[0].fetch_add(1, Ordering::Relaxed);
+        SMALL_AT_64K[1].fetch_add(tight, Ordering::Relaxed);
+    }
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1136,7 +1193,11 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            #[cfg(feature = "diagnostics")]
+            let tight = tight(device, &d, piece.len);
+            #[cfg(not(feature = "diagnostics"))]
+            let tight = 0;
+            give_back_with(&made, piece, tight);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {

@@ -212,7 +212,7 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
-/// Whether a texture found changed with nothing to tell of it is looked at
+/// Whether a texture found changed since its upload by a look is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
 fn recheck_soon() -> bool {
@@ -1196,6 +1196,54 @@ fn regrow_count(made: &[(u64, u64)], room: u64) -> usize {
             taken <= room / 2
         })
         .count()
+}
+
+/// How long a texture only some of whose levels' memory is mapped is waited
+/// for, in milliseconds, before what is there is uploaded with zeros for the
+/// rest (`VICTORY_WHOLE_LEVELS_MS`, 500; 0: uploaded at once, as before).
+///
+/// The title views a texture from a level only once that level's batch is
+/// done, and maps a level's pages before it reads into them; when it lets a
+/// level go it rewrites the view first and takes the pages out after (its
+/// streamer, image +0x121c70 and +0x43c4850, docs/detail-in-place.md). So a
+/// view of levels not all mapped is a moment in between: the next look finds
+/// them, or another view. Uploaded with what was there, the level not there
+/// was zeros, the first level the view shows: a texture went black for the
+/// look or two until its pages came (700 such uploads in the four minutes of
+/// play-20261128-164643-fast-softpages). Until then the slot shows what it
+/// showed, or the stand-in.
+pub(crate) fn whole_levels_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_WHOLE_LEVELS_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500u64).min(10_000)
+    })
+}
+
+/// Whether a look that found `mapped` of a texture's `len` bytes waits for
+/// the rest ([`whole_levels_ms`]): the slot waits since `since` (ms), the
+/// look is at `now`.
+fn waits_whole(mapped: u64, len: u64, since: u64, now: u64, most: u64) -> bool {
+    mapped < len && now.saturating_sub(since) < most
+}
+
+/// Looks that waited so, since the start.
+pub(crate) static WHOLE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod whole_levels_tests {
+    use super::waits_whole;
+
+    #[test]
+    fn a_texture_not_all_mapped_is_waited_for_half_a_second() {
+        let (mapped, len) = (64 << 10, 1 << 20);
+        assert!(waits_whole(mapped, len, 1_000, 1_000, 500));
+        assert!(waits_whole(mapped, len, 1_000, 1_499, 500));
+        // Long enough: what is there.
+        assert!(!waits_whole(mapped, len, 1_000, 1_500, 500));
+        // All there; and the switch off.
+        assert!(!waits_whole(len, len, 1_000, 1_000, 500));
+        assert!(!waits_whole(mapped, len, 1_000, 1_000, 0));
+    }
 }
 
 /// Whether textures picked by index are looked at again after their upload
@@ -3536,7 +3584,8 @@ impl State {
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks,
                         changed = n + 1,
-                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
+                        "a texture picked by index was found changed since its upload by a look at its bytes (told by a notice if table_changed_frames_ago is \
+                         that small; gone if none of its pages is there): looked at and uploaded again"
                     );
                 }
             }
@@ -3556,7 +3605,25 @@ impl State {
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
+                // Not read while bytes come into it ([`crate::soft::coming_waits`]).
+                if crate::soft::coming_waits() && !baking && crate::soft::coming(address as usize, (address + len) as usize) {
+                    let since = host.texture_slot_since(index).map_or(0, |(since, ..)| since);
+                    if waits_whole(0, len, since, crate::host::now_ms(), 500) {
+                        crate::soft::COMING_READ[1].fetch_add(1, Ordering::Relaxed);
+                        host.texture_slot_later(index, write, frame, 4);
+                        continue;
+                    }
+                }
                 if mapped < len {
+                    // Not shown before all its levels are there
+                    // ([`whole_levels_ms`]).
+                    let since = host.texture_slot_since(index).map_or(0, |(since, ..)| since);
+                    if !baking && waits_whole(mapped, len, since, crate::host::now_ms(), whole_levels_ms()) {
+                        WHOLE_WAITS.fetch_add(1, Ordering::Relaxed);
+                        // (Soon again, whatever the looks before.)
+                        host.texture_slot_later(index, write, frame, 4);
+                        continue;
+                    }
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
@@ -3592,7 +3659,21 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            //
+            // (Nor a slot that holds no texture any more: the title writes
+            // its draws' tables by copying records, which are looked at only
+            // some frames later, so a slot here may hold a buffer's view by
+            // now. With room it leaves the queue below; without, each such
+            // slot was held back and counted as a texture the card had no
+            // room for, a pass ending at the 1,025th: 65,424 of the 66,878
+            // in play-20261128-164643-fast-softpages. `VICTORY_FULL_KNOWN_COPY`
+            // undoes this too.)
+            let holds_texture = !full_known_copy()
+                || heap
+                    .handle(index)
+                    .and_then(crate::descriptor::view)
+                    .is_none_or(|view| crate::descriptor::host::is_texture_view(&view));
+            if !room && holds_texture {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 // Nor one whose new view is of a texture with a host copy

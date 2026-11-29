@@ -61,6 +61,9 @@ set VICTORY_PRECISE_BARRIERS=1
 set VICTORY_TITLE_CBV_ALIGN=256
 set VICTORY_TITLE_RING_PAGES=64
 set VICTORY_TITLE_PUMP_RETIRE=1
+set VICTORY_TITLE_PUMP_POLL=1
+set VICTORY_TITLE_PUMP_WAIT_US=1500
+set VICTORY_TITLE_POLL_MID=1
 rem The end of each submission on a thread of its own.
 set VICTORY_SEND_STAGE=1
 set VICTORY_TITLE_SUBMIT_MERGE=1
@@ -78,5 +81,7 @@ set VICTORY_TITLE_TEX_JOB_CAPS=2
 
 rem The streaming path of 2026-11-27 11:55 (docs/streaming-paths.md): the software
 rem page table off. "victory-play.cmd softpages" (scripts\play.ps1 -SoftPages) turns the
-rem table on, with the three switches it is played with.
+rem table on, with the five switches it is played with.
 set "VICTORY_SOFT_PAGES="
+set "VICTORY_SOFT_TITLE_MAPS="
+set "VICTORY_SOFT_WRITE_PAGES="

@@ -556,10 +556,15 @@ written into a slot again, the targets were 4.3 GB in 1,170 copies against
    play-20261128-014226.
 2. *Caches of title memory* (textures the title fills, in blocks): drained
    to a line under the budget as it is now (`VICTORY_VRAM_TARGET_PERCENT`,
-   85), asked again within a tenth of a second of the system saying the
+   85; new textures are made up to `VICTORY_TEXTURE_ROOM_PERCENT`, 93, always
+   at least three points above it, `VICTORY_VRAM_GAP`), asked again within a tenth of a second of the system saying the
    budget changed (`RegisterVideoMemoryBudgetChangeNotificationEvent`).
-   Over the line, copies nothing holds go, those that empty a block first,
-   then the least lately used (`vram::plan`, `drain_order`). Blocks are
+   Over the line, copies nothing holds go (`vram::plan`, `drain_order`):
+   with `VICTORY_VRAM_TITLE_FREES` first what the title let go of (memory not
+   mapped any more, then changed since the copy was used, then the largest
+   levels' pages gone), then the longest unused, the block deciding among
+   copies of one age; and copies slots hold lose the levels the title let go
+   of (`vram::shrink_order`). Blocks are
    32 MiB (`VICTORY_POOL_BLOCK_MB`), and holes are worked out of them: from
    80 % of the budget to the line, whole sparse blocks are emptied of what
    nothing holds (`VICTORY_POOL_EVACUATE`); from 80 % on, the copies of
@@ -574,9 +579,10 @@ written into a slot again, the targets were 4.3 GB in 1,170 copies against
 
 Under pressure, in this order, and never someone else's bytes:
 
-- *Fewer levels first*: from the line a new copy of a streamed placed
-  texture gets at most 512 texels a side, from where new textures stop
-  (`resource::room`, 90 %) 256 (`resource::pressure_side`). The title writes
+- *Fewer levels first*: from halfway between the line and where new textures
+  stop (89 %) a new copy of a streamed placed texture gets at most 512 texels
+  a side, from where they stop (`vram::room_percent`, 93 %) 256
+  (`resource::pressure_side`). The title writes
   the view again as it streams levels in; once the card is back under the
   line the textures made small are made due and get their levels
   (`draw::regrow_small`).
@@ -588,8 +594,8 @@ Under pressure, in this order, and never someone else's bytes:
   as much of copies nothing holds and nothing used for half a second
   (`VICTORY_EVICT_FOR_ROOM`, `vram::urgent`); it is looked at again when the
   card has room.
-- *The stand-in, never another texture*: while it waits, a slot shows the
-  gray stand-in, not the texture of the same description it showed before
+- *The stand-in, never nothing nor another texture*: while it waits, a slot
+  shows the gray stand-in (`VICTORY_WAIT_STANDIN`), not nothing, and not the texture of the same description it showed before
   (`VICTORY_FULL_STANDIN`; `VICTORY_KEEP_SHOWN_FULL=1` brings that back).
   Of the same description is most often another texture streamed into the
   place: roads showed other roads' surfaces in play-20261128-011753.
@@ -633,9 +639,27 @@ session's 11,989 small copies were made in the 32 seconds after the cut;
   not fill the card back to where copies are made small again.
 - The 512-texel step begins at the policy's line, so every copy made while
   the card sat just over it got at most 512 texels a side and kept that
-  until it was let go. `VICTORY_LEVELS_MIDWAY=1` (off) moves the step
-  halfway to the room's line; the residency line now counts the copies held
-  down at each step, which says whether that is worth turning on.
+  until it was let go. `VICTORY_LEVELS_MIDWAY` (on with the gap) moves the
+  step halfway to the room's line; the residency line counts the copies held
+  down at each step.
+
+**What nothing needs goes back** (`VICTORY_TRIM_IDLE`). Buffers the layer
+kept at the most it ever needed go after ten seconds unused: what goes up is
+copied through (`host/upq.rs`), what submissions send from (`host/send.rs`),
+what views of targets in another format are copied through
+(`texture::alias`), spare batch buffers never taken lately, staging blocks
+past four empty ones. Windows of title memory unused for a minute go while
+they come to more than 4 GB (`VICTORY_WINDOW_IDLE_S`): one taken again is made
+on the draw's thread that asks (a buffer, 1 to 3 ms, and a copy of up to
+4 MiB), so eight go at a time, every two seconds, and none for a minute once
+more than eight were asked for again within ten seconds.
+
+**What small textures take.** A texture of 64 KiB or less takes 64 KiB
+(`VICTORY_POOL_SMALL` off: two device losses of 2026-11-25 faulted in textures
+at 4 KiB steps, the cause not proven, before `VICTORY_SHOW_NEW_LATER`). The
+copies of play-20261128-164643-fast-softpages took 70 KB in the mean
+(17,972 MB in 263,769), so most are such. Diagnostics builds count what 4 KiB
+steps would give them (the "buffers of ours given back" line).
 
 **What to read in the log.** The policy's line every five seconds (budget,
 the line, in use and its percentage, each class, "the rest" with how much of

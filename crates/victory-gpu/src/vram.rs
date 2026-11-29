@@ -48,24 +48,86 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_VRAM_POLICY")
 }
 
+/// Whether the line new textures stop at lies above the line the sweep
+/// drains to by eight points (`VICTORY_VRAM_GAP`, on; `0`: both at 90, as in
+/// the build that played play-20261128-164643; A/B-able): [`lines_for`].
+///
+/// With both at 90 the sweep let go only from the very line at which new
+/// textures were refused, so a texture that needed room waited until others
+/// had been let go for it, and those were wanted again: in
+/// play-20261128-164643-fast-softpages (four minutes, the card at 85 to 91 %
+/// of the budget once the world was up) 257,313 copies were let go, 112,771
+/// of them made again (9.4 GB), and 16,246 passes over the textures picked
+/// by index made none for want of room. A margin between what is drained to
+/// and what is admitted up to lets the sweep work while new textures still
+/// have room.
+pub(crate) fn gap_on() -> bool {
+    crate::toggled!("VICTORY_VRAM_GAP")
+}
+
+/// The least number of points between the two lines ([`lines_for`]). The
+/// system's own count moves by some 100 MB between two looks a second apart
+/// (1 % of an 11 GB budget), and the sweep takes a second or more to empty
+/// and give back a block.
+const LEAST_GAP: u64 = 3;
+
+/// The line the sweep drains to and the line new textures stop at, in
+/// percent of the budget, by what `VICTORY_VRAM_TARGET_PERCENT` (`target`)
+/// and `VICTORY_TEXTURE_ROOM_PERCENT` (`room`) say.
+///
+/// With `gap` ([`gap_on`]): 85 and 93 unless set (60 to 94, and 50 to 97),
+/// and the second at least [`LEAST_GAP`] above the first whatever is set.
+/// Without: 90 and 90 unless set, as they are.
+fn lines_for(target: Option<u64>, room: Option<u64>, gap: bool) -> (u64, u64) {
+    if !gap {
+        return (target.map_or(90, |p| p.clamp(60, 98)), room.map_or(90, |p| p.clamp(50, 97)));
+    }
+    let drain = target.map_or(85, |p| p.clamp(60, 97 - LEAST_GAP));
+    (drain, room.map_or(93, |p| p.clamp(50, 97)).max(drain + LEAST_GAP))
+}
+
+/// [`lines_for`] with what the environment says.
+fn lines() -> (u64, u64) {
+    static SET: OnceLock<[Option<u64>; 2]> = OnceLock::new();
+    let [target, room] = *SET.get_or_init(|| {
+        ["VICTORY_VRAM_TARGET_PERCENT", "VICTORY_TEXTURE_ROOM_PERCENT"]
+            .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()))
+    });
+    lines_for(target, room, gap_on())
+}
+
 /// The share of the budget, in percent, the policy keeps what is in use
-/// under (`VICTORY_VRAM_TARGET_PERCENT`, 90 by the owner's choice of
-/// 2026-11-28, 85 before; 60 to 98). The system's own
+/// under (`VICTORY_VRAM_TARGET_PERCENT`, 85; 60 to 94). The system's own
 /// count moves by some 100 MB between two looks a second apart, and the
 /// budget itself by hundreds of MB as other programs take memory: at 90 the
 /// card rode at 93-99 % of the budget in the soft-pages sessions of
 /// 2026-11-28 (play-20261127-233336, play-20261128-010052), and past it the
-/// system moves memory to the PC's. At 85 the room new textures stop at
-/// (`resource::room`, 90) is five points above the line the sweep drains to;
-/// at 90 the two are the same.
+/// system moves memory to the PC's.
 pub(crate) fn target_percent() -> u64 {
-    static PERCENT: OnceLock<u64> = OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_VRAM_TARGET_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |p| p.clamp(60, 98))
-    })
+    lines().0
+}
+
+/// The share of the budget, in percent, up to which new textures are made
+/// (`VICTORY_TEXTURE_ROOM_PERCENT`, 93; 50 to 97, at least [`LEAST_GAP`]
+/// above [`target_percent`]): `resource::room`.
+pub(crate) fn room_percent() -> u64 {
+    lines().1
+}
+
+/// From this share of the budget in use, in percent, the overlay shows it
+/// amber: past the line new textures stop at, and three points above the
+/// line the sweep drains to.
+pub(crate) fn warn_percent() -> u64 {
+    let (drain, room) = lines();
+    room.max(drain + 3)
+}
+
+/// The most that may be in use, by the system's count, for new textures to
+/// be made still: the line at `percent` of `budget` less the bytes `kept` for
+/// card copies and render targets not made yet, with the `free` bytes of the
+/// texture blocks that new textures take without any more of the card.
+pub(crate) fn admits_to(budget: u64, percent: u64, kept: u64, free: u64) -> u64 {
+    (budget / 100 * percent).saturating_sub(kept).saturating_add(free)
 }
 
 /// Whether a texture the card had no room for has copies nothing holds let
@@ -269,15 +331,153 @@ pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64,
     Plan { idle_ms, most, drain: false, empties_only: false }
 }
 
+/// Whether the sweep goes by what the title itself has let go
+/// (`VICTORY_VRAM_TITLE_FREES`, on; `0`: by blocks and age alone, as before;
+/// A/B-able): [`Backing`] first, then age before blocks ([`drain_order`]),
+/// and the levels of copies that the title let go of while slots hold the
+/// rest ([`shrink_order`]).
+///
+/// The title owns residency (docs/xbox-api-notes.md): it takes a level's
+/// pages out of a texture's memory when it lets go of it, and gives them to
+/// the next. In play-20261128-164643-fast-softpages it held 3,036 MB of
+/// texture levels while the blocks held 3,380 MB of copies, and of 257,313
+/// copies the sweep let go of by blocks and age 112,771 were made again.
+pub(crate) fn title_frees() -> bool {
+    crate::toggled!("VICTORY_VRAM_TITLE_FREES")
+}
+
+/// What the title has of the memory a copy was filled from: the levels the
+/// copy holds, not all of the texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Backing {
+    /// None of it is mapped: the title let go of the texture. The copy can
+    /// never be shown again as it is.
+    Gone,
+    /// Pages of it show something else, or were written, since the copy was
+    /// last used: what the copy holds is not what is there.
+    Changed,
+    /// The largest levels are not mapped, smaller ones are: the title let go
+    /// of those levels.
+    Partly,
+    /// All there as it was, or nothing is known of it.
+    Held,
+}
+
+/// Textures of less title memory than this share the 64 KiB pages a change
+/// is told by with others: a change says nothing of one of them.
+const OWN_PAGES: u64 = 64 << 10;
+
+/// What the title has of the `bytes` of title memory a copy was filled from:
+/// `mapped` of them are mapped (`crate::texture::mapped_bytes`); its pages
+/// were last changed at frame `changed` (`crate::soft::texture_pages`), and
+/// the copy last used at frame `used`.
+pub(crate) fn backing(bytes: u64, mapped: u64, changed: Option<u64>, used: u64) -> Backing {
+    if bytes == 0 {
+        Backing::Held
+    } else if mapped == 0 {
+        Backing::Gone
+    } else if bytes >= OWN_PAGES && changed.is_some_and(|at| at > used) {
+        Backing::Changed
+    } else if mapped < bytes {
+        Backing::Partly
+    } else {
+        Backing::Held
+    }
+}
+
+/// Since the start: textures let go by the sweep of each [`Backing`] with
+/// [`title_frees`], and their bytes.
+pub(crate) static LET_GO_AS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+/// Since the start: copies made again without the levels the title let go
+/// of ([`shrink_order`]) and the bytes of those levels.
+pub(crate) static SHRUNK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A copy with levels the title let go of: its title texture, its bytes, and
+/// the bytes it would take without those levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Excess {
+    pub(crate) at: usize,
+    pub(crate) bytes: u64,
+    pub(crate) without: u64,
+}
+
+/// How long what a look finds of a copy must stand for another look to act
+/// on it ([`settled`]), and after which it is forgotten unless found again.
+const SETTLED_MS: u64 = 1_000;
+const FORGET_MS: u64 = 30_000;
+
+/// Of the copies `found` with levels the title let go of, each with the first
+/// level it still views, those found so by an earlier look at least
+/// [`SETTLED_MS`] before `now` (ms), with the same level; `seen` keeps since
+/// when.
+pub(crate) fn settled(
+    seen: &mut std::collections::HashMap<usize, (u32, u64)>,
+    found: &[(Excess, u32)],
+    now: u64,
+) -> Vec<Excess> {
+    seen.retain(|_, &mut (_, since)| now.saturating_sub(since) < FORGET_MS);
+    let mut out = Vec::new();
+    for &(excess, base) in found {
+        match seen.get(&excess.at) {
+            Some(&(was, since)) if was == base => {
+                if now.saturating_sub(since) >= SETTLED_MS {
+                    out.push(excess);
+                }
+            }
+            _ => {
+                seen.insert(excess.at, (base, now));
+            }
+        }
+    }
+    out
+}
+
+/// Which copies a slot or a list holds are made again without the levels the
+/// title let go of, over the policy's line: those that give back the most
+/// first, until `most` bytes are given back or the new copies come to
+/// `make` (both copies are there until the slots show the new one); none
+/// that gives back less than 64 KiB, or less than half of what it takes (a
+/// level is three quarters of the copy that begins with it).
+pub(crate) fn shrink_order(copies: &[Excess], most: u64, make: u64) -> Vec<usize> {
+    let mut worth: Vec<&Excess> = copies
+        .iter()
+        .filter(|c| c.without < c.bytes && c.bytes - c.without >= (64 << 10).max(c.bytes / 2))
+        .collect();
+    worth.sort_unstable_by_key(|c| (std::cmp::Reverse(c.bytes - c.without), c.at));
+    let (mut given, mut made, mut chosen) = (0u64, 0u64, Vec::new());
+    for c in worth {
+        if given >= most || (made > 0 && made + c.without > make) {
+            break;
+        }
+        given += c.bytes - c.without;
+        made += c.without.max(1);
+        chosen.push(c.at);
+    }
+    chosen
+}
+
 /// A texture the sweep could let go: its title texture (`at`), the block of
-/// textures it lies in, its bytes, and when it was last used
-/// (`host::moment`: frames first).
+/// textures it lies in, its bytes, how long ago it was last used (tenths of
+/// a second), and what the title has of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub(crate) at: usize,
     pub(crate) block: Option<usize>,
     pub(crate) bytes: u64,
-    pub(crate) used: u64,
+    pub(crate) idle: u64,
+    pub(crate) backing: Backing,
+}
+
+/// How long a copy has been unused, in steps: over a minute first, then over
+/// fifteen seconds, over five, and the rest.
+fn age_step(idle: u64) -> u8 {
+    match idle {
+        600.. => 0,
+        150.. => 1,
+        50.. => 2,
+        _ => 3,
+    }
 }
 
 /// The order in which `candidates` go over the line, and what each gives
@@ -293,7 +493,15 @@ pub(crate) struct Candidate {
 ///    at once, but their holes take new textures in place of new blocks.
 ///
 /// With `empties_only` ([`evacuation`]) only the first.
-pub(crate) fn drain_order(candidates: &[Candidate], live: &[u64], block: u64, empties_only: bool) -> Vec<(usize, u64)> {
+///
+/// With `title` ([`title_frees`]) what the title let go of goes first
+/// whatever block it lies in ([`Backing`], in that order); and of what it
+/// holds, those unused the longest ([`age_step`]), and the order above only
+/// among those of one age, the copies of a block they empty all of the age
+/// of the one used last. By blocks first, a copy unused for three seconds in
+/// a sparse block went before one unused for minutes in a full one, and came
+/// back.
+pub(crate) fn drain_order(candidates: &[Candidate], live: &[u64], block: u64, empties_only: bool, title: bool) -> Vec<(usize, u64)> {
     let mut evictable = vec![0u64; live.len()];
     for c in candidates {
         if let Some(e) = c.block.and_then(|b| evictable.get_mut(b)) {
@@ -301,22 +509,41 @@ pub(crate) fn drain_order(candidates: &[Candidate], live: &[u64], block: u64, em
         }
     }
     let empties = |b: usize| live.get(b).is_some_and(|&l| l > 0 && evictable[b] >= l);
-    let mut keyed: Vec<((u8, u64, usize, u64), usize, u64)> = candidates
+    // The least time any of a block's candidates has been unused.
+    let mut youngest = vec![u64::MAX; live.len()];
+    for c in candidates {
+        if let Some(y) = c.block.and_then(|b| youngest.get_mut(b)) {
+            *y = (*y).min(c.idle);
+        }
+    }
+    // (The longest unused first.)
+    let old = |c: &Candidate| std::cmp::Reverse(c.idle);
+    type Key = ((Backing, u8), (u8, u64, usize, std::cmp::Reverse<u64>));
+    let mut keyed: Vec<(Key, usize, u64)> = candidates
         .iter()
-        .map(|c| match c.block {
-            Some(b) if empties(b) => {
-                let share = (u128::from(c.bytes) * u128::from(block) / u128::from(live[b])) as u64;
-                ((0, live[b], b, c.used), c.at, share)
-            }
-            None => ((1, 0, 0, c.used), c.at, c.bytes),
-            Some(b) => {
-                let eighths = live.get(b).map_or(0, |&l| l.saturating_mul(8) / block.max(1));
-                ((2, eighths, 0, c.used), c.at, c.bytes)
-            }
+        .map(|c| {
+            let (place, idle, gives) = match c.block {
+                Some(b) if empties(b) => {
+                    let share = (u128::from(c.bytes) * u128::from(block) / u128::from(live[b])) as u64;
+                    ((0, live[b], b, old(c)), youngest[b], share)
+                }
+                None => ((1, 0, 0, old(c)), c.idle, c.bytes),
+                Some(b) => {
+                    let eighths = live.get(b).map_or(0, |&l| l.saturating_mul(8) / block.max(1));
+                    ((2, eighths, 0, old(c)), c.idle, c.bytes)
+                }
+            };
+            // What the title let go of, whatever its age and place.
+            let first = match c.backing {
+                _ if !title => (Backing::Held, 0),
+                Backing::Held => (Backing::Held, age_step(idle)),
+                let_go => (let_go, 0),
+            };
+            ((first, place), c.at, gives)
         })
         .collect();
     if empties_only {
-        keyed.retain(|k| k.0.0 == 0);
+        keyed.retain(|k| k.0.1.0 == 0);
     }
     keyed.sort_unstable_by_key(|k| k.0);
     keyed.into_iter().map(|(_, at, credit)| (at, credit)).collect()
@@ -342,6 +569,78 @@ pub(crate) fn let_go(n: u64, bytes: u64, drain: bool) {
 static EVENT: AtomicUsize = AtomicUsize::new(0);
 /// Budget changes the system said, since the start.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether buffers of ours that nothing needed for a while go back to the
+/// system (`VICTORY_TRIM_IDLE`, on; `0`: kept, as before; A/B-able): the
+/// spares each maker kept at the most it ever needed at once
+/// ([`idle_beyond`], [`Spare`]). At the end of
+/// play-20261128-164643-fast-softpages, with the card at 89 % of its budget
+/// and its sweep letting textures go, they were
+/// - of the card's memory 248 MB of buffers what goes up is copied through
+///   (`host::upq`; one of 216 MB, for the megabyte or two a submission
+///   sends), 257 MB of buffers views of targets in another format are copied
+///   through (`texture::alias`), and up to 64 MB of spare batch buffers;
+/// - of the PC's memory 584 MB of what submissions send (`host::send`; one
+///   buffer of 512 MB), and 896 MB of staging blocks for 74 MB of staging.
+pub(crate) fn trim_idle() -> bool {
+    crate::toggled!("VICTORY_TRIM_IDLE")
+}
+
+/// How long something of ours must have been unused to go ([`trim_idle`]).
+pub(crate) const TRIM_AFTER_MS: u64 = 10_000;
+
+/// Of `things` (bytes, and how long each has been unused in ms), those to
+/// let go: unused for [`TRIM_AFTER_MS`] or longer, the biggest first, until
+/// all that is left comes to `keep` bytes or less.
+pub(crate) fn idle_beyond(things: &[(u64, u64)], keep: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..things.len()).filter(|&i| things[i].1 >= TRIM_AFTER_MS).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(things[i].0));
+    let mut left: u64 = things.iter().map(|t| t.0).sum();
+    let mut go = Vec::new();
+    for i in order {
+        if left <= keep {
+            break;
+        }
+        left -= things[i].0;
+        go.push(i);
+    }
+    go
+}
+
+/// The spares of something interchangeable that nobody needed lately: the
+/// fewest there were at any taking since they were last asked about.
+pub(crate) struct Spare {
+    fewest: usize,
+    since: u64,
+}
+
+impl Spare {
+    pub(crate) const fn new() -> Spare {
+        Spare { fewest: usize::MAX, since: 0 }
+    }
+
+    /// One is taken (or given back): `left` spares are there after it.
+    pub(crate) fn left(&mut self, left: usize) {
+        self.fewest = self.fewest.min(left);
+    }
+
+    /// At `now` (ms), with `have` spares: how many of them were never needed
+    /// in the last [`TRIM_AFTER_MS`]; 0 if that has not passed since they were
+    /// last asked about.
+    pub(crate) fn unneeded(&mut self, have: usize, now: u64) -> usize {
+        let first = self.since == 0;
+        if !first && now < self.since.saturating_add(TRIM_AFTER_MS) {
+            return 0;
+        }
+        self.since = now.max(1);
+        let fewest = std::mem::replace(&mut self.fewest, have);
+        if first { 0 } else { fewest.min(have) }
+    }
+}
+
+/// Since the start: bytes of the card's memory and of the PC's given back
+/// for being unused ([`trim_idle`]).
+pub(crate) static TRIMMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Asks the system to set an event of ours whenever it changes the budget
 /// of the card's memory (`IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent`):
@@ -500,10 +799,12 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let rest = used.saturating_sub(known);
     let rest_parts = rest_split(rest, used, crate::ledger::on().then(|| crate::ledger::totals()[0]));
     tracing::info!(
-        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
+        "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%; new textures made up to {}%, VICTORY_VRAM_GAP={}), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
         mb(budget),
         mb(line),
         target_percent(),
+        room_percent(),
+        u8::from(gap_on()),
         mb(used),
         percent(used),
         mb(shared),
@@ -539,7 +840,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
     let pressed = crate::resource::PRESSED.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
-        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN); copies made with fewer levels than their view shows for the card's pressure (512 from the policy's line, or halfway to the room's with VICTORY_LEVELS_MIDWAY=1): {} at most 1,024 texels a side, {} at 512, {} at 256, {} by VICTORY_TEXTURE_MAX",
+        "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN); copies made with fewer levels than their view shows for the card's pressure (512 from halfway between the line drained to and the one new textures stop at, or with VICTORY_LEVELS_MIDWAY=0 from the former): {} at most 1,024 texels a side, {} at 512, {} at 256, {} by VICTORY_TEXTURE_MAX",
         again[0],
         mb(again[1]),
         again[2],
@@ -592,6 +893,35 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         if let Some(line) = crate::ledger::line() {
             tracing::info!("{line}");
         }
+        let [waits, us, longest] = crate::resource::TEXTURES_WAITED.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "the table of title textures (the sweep's looks hold it, a texture made or released takes it), since the start: waited for {waits} times, {} ms in all, the longest {longest} us",
+            us / 1000
+        );
+        tracing::info!(
+            "buffers of ours given back as nothing needed them for {} s (VICTORY_TRIM_IDLE={}), since the start: {} MB of the card's memory, {} MB of the PC's; alive now of what views in another format are copied through: {} in {} buffers, of small textures placed at 64 KiB: {}",
+            TRIM_AFTER_MS / 1000,
+            u8::from(trim_idle()),
+            mb(TRIMMED[0].load(Relaxed)),
+            mb(TRIMMED[1].load(Relaxed)),
+            format_args!("{} MB", mb(crate::texture::through_bytes().1)),
+            crate::texture::through_bytes().0,
+            crate::pool::small_line(),
+        );
+        let [idle, idle_bytes, free, free_bytes] = crate::shadow::windows_idle(30_000);
+        tracing::info!(
+            "windows of title memory unused for 30 s: {} {} MB, of them {} {} MB held by no list and no slot (let go after VICTORY_WINDOW_IDLE_S={} s while the windows come to more than {} MB); so let go since the start: {}, of them asked for again {} (their buffers made in {} ms in all, the longest {} us, the copy from title memory not counted)",
+            idle,
+            mb(idle_bytes),
+            free,
+            mb(free_bytes),
+            crate::shadow::window_idle_s(),
+            mb(crate::shadow::WINDOWS_MANY),
+            crate::shadow::RULED_COUNTS[0].load(Relaxed),
+            crate::shadow::RULED_COUNTS[1].load(Relaxed),
+            crate::shadow::RULED_COUNTS[2].load(Relaxed) / 1000,
+            crate::shadow::RULED_COUNTS[3].load(Relaxed),
+        );
         let [windows, window_bytes, tails, grid] = crate::shadow::window_trim();
         tracing::info!(
             "windows of title memory outside buffers (the PC's memory the card reads through them): {} alive {} MB; of that, tails (VICTORY_WINDOW_TAILS=1) would leave out about {} MB below the lowest ask of the windows asked for without a length, and a 1 MiB grid (VICTORY_WINDOW_KB=1024) about {} MB outside the asks of the others",
@@ -608,6 +938,55 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn levels_are_given_up_when_two_looks_a_second_apart_agree() {
+        let mut seen = std::collections::HashMap::new();
+        let a = Excess { at: 1, bytes: 8, without: 2 };
+        let b = Excess { at: 2, bytes: 8, without: 2 };
+        assert_eq!(settled(&mut seen, &[(a, 1)], 10_000), []);
+        assert_eq!(settled(&mut seen, &[(a, 1), (b, 1)], 10_999), []);
+        assert_eq!(settled(&mut seen, &[(a, 1), (b, 1)], 11_000), [a]);
+        // Another level is another finding: from then on.
+        assert_eq!(settled(&mut seen, &[(b, 2)], 12_000), []);
+        assert_eq!(settled(&mut seen, &[(b, 2)], 13_000), [b]);
+        // Found long ago is found no more.
+        assert_eq!(settled(&mut seen, &[(a, 1)], 50_000), []);
+    }
+
+    /// What new textures are admitted up to must lie above what the sweep
+    /// drains to, whatever is set and whatever is kept for targets (256 MB
+    /// once a world is up, up to 3 GB before): both count the same `kept`.
+    /// At a use in between, textures are made and the sweep lets go.
+    #[test]
+    fn new_textures_have_room_above_the_line_the_sweep_drains_to() {
+        let between = |budget: u64, kept: u64, (drain, room): (u64, u64)| {
+            let admits = admits_to(budget, room, kept, 0);
+            // The last byte that is admitted, and one a point of the budget
+            // lower: the sweep is at work at both.
+            [admits.saturating_sub(1), admits.saturating_sub(budget / 100)]
+                .into_iter()
+                .all(|used| plan(budget, used, 0, kept, 0, drain).drain && plan(budget, used, 0, kept, 0, drain).most > 0)
+        };
+        for budget in [4_096 * MB, 8_192 * MB, 11_354 * MB, 15_419 * MB, 24_576 * MB] {
+            for kept in [0, 256 * MB, 1_024 * MB, 3_072 * MB] {
+                assert!(between(budget, kept, lines_for(None, None, true)), "{budget} {kept}");
+                for target in [0, 60, 85, 90, 95, 98, 200] {
+                    for room in [0, 50, 85, 90, 93, 97, 200] {
+                        let lines = lines_for(Some(target), Some(room), true);
+                        assert!(lines.1 >= lines.0 + LEAST_GAP, "{target} {room}: {lines:?}");
+                        assert!(between(budget, kept, lines), "{budget} {kept} {target} {room}: {lines:?}");
+                    }
+                }
+            }
+            // The two lines at 90, of before: the sweep is idle at every use
+            // at which a texture is admitted.
+            assert!(!between(budget, 256 * MB, lines_for(None, None, false)));
+            assert!(!between(budget, 256 * MB, lines_for(Some(90), Some(88), false)));
+        }
+        assert_eq!(lines_for(None, None, true), (85, 93));
+        assert_eq!(lines_for(None, None, false), (90, 90));
+    }
 
     #[test]
     fn under_the_line_the_rule_of_before_with_only_usable_room_free() {
@@ -658,7 +1037,8 @@ mod tests {
     #[test]
     fn blocks_that_empty_go_first_then_own_memory_then_the_sparsest() {
         const BLOCK: u64 = 64 * MB;
-        let c = |at, block, bytes, used| Candidate { at, block, bytes, used };
+        // (`used`: a moment; the higher the later.)
+        let c = |at, block, bytes, used: u64| Candidate { at, block, bytes, idle: 1_000 - used, backing: Backing::Held };
         // Block 0: 10 MB live, all of it candidates (empties). Block 1: 40 MB
         // live, 8 MB candidates. Block 2: 4 MB live, all candidates.
         // Block 3: 60 MB live, 1 MB candidate.
@@ -672,7 +1052,7 @@ mod tests {
             c(6, None, 3 * MB, 20),
             c(7, Some(3), MB, 1),
         ];
-        let order = drain_order(&candidates, &live, BLOCK, false);
+        let order = drain_order(&candidates, &live, BLOCK, false, false);
         let ats: Vec<usize> = order.iter().map(|o| o.0).collect();
         // Block 2 (4 MB live) before block 0 (10 MB), the older first in a
         // block; then own memory, older first; then block 1 (5 eighths)
@@ -684,8 +1064,115 @@ mod tests {
         assert_eq!(order[3].1, 3 * MB);
         assert_eq!(order[5].1, 8 * MB);
         // Evacuating: only those that empty their block.
-        let order = drain_order(&candidates, &live, BLOCK, true);
+        let order = drain_order(&candidates, &live, BLOCK, true, false);
         assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [5, 2, 1]);
+    }
+
+    #[test]
+    fn what_is_unused_for_long_goes_the_biggest_first() {
+        let long = TRIM_AFTER_MS;
+        let things = [(216 * MB, long + 1), (8 * MB, long), (16 * MB, 40), (512 * MB, long - 1)];
+        // What was needed lately stays, however big.
+        assert_eq!(idle_beyond(&things, 0), [0, 1]);
+        assert_eq!(idle_beyond(&things, 540 * MB), [0]);
+        assert_eq!(idle_beyond(&things, 752 * MB), Vec::<usize>::new());
+        assert_eq!(idle_beyond(&[], 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn spares_nobody_took_in_a_while_are_unneeded() {
+        let mut spare = Spare::new();
+        // The first asking begins the count.
+        assert_eq!(spare.unneeded(64, 1_000), 0);
+        // 64 there, 50 taken at most at once, all given back.
+        spare.left(14);
+        spare.left(64);
+        assert_eq!(spare.unneeded(64, 5_000), 0, "not long enough");
+        assert_eq!(spare.unneeded(64, 11_000), 14);
+        // Nothing taken since: all of the 50 left.
+        assert_eq!(spare.unneeded(50, 21_000), 50);
+        // All taken at once: none to spare.
+        spare.left(0);
+        assert_eq!(spare.unneeded(50, 31_000), 0);
+    }
+
+    /// What the title let go of goes before anything it holds: gone, then
+    /// changed, then partly there; and of what it holds the longest unused,
+    /// not what lies in the sparsest block.
+    #[test]
+    fn what_the_title_let_go_of_goes_first() {
+        use Backing::*;
+        const BLOCK: u64 = 32 * MB;
+        // Block 0 full (30 MB), block 1 sparse (4 MB, all of it candidates),
+        // block 2 at 10 MB of which 2 MB are candidates.
+        let live = [30 * MB, 4 * MB, 10 * MB];
+        let c = |at, block: Option<usize>, bytes, idle, backing| Candidate { at, block, bytes, idle, backing };
+        let candidates = [
+            c(1, Some(1), 4 * MB, 30, Held),
+            c(2, Some(0), MB, 3_000, Held),
+            c(3, Some(0), MB, 30, Partly),
+            c(4, None, MB, 40, Changed),
+            c(5, Some(0), MB, 26, Gone),
+            c(6, Some(2), 2 * MB, 200, Held),
+            c(7, None, MB, 60, Held),
+        ];
+        let ats = |title| drain_order(&candidates, &live, BLOCK, false, title).into_iter().map(|o| o.0).collect::<Vec<_>>();
+        assert_eq!(ats(true), [5, 4, 3, 2, 6, 7, 1]);
+        // As before: what empties a block, then memory of its own, then the
+        // sparsest block, whatever the title has of it.
+        assert_eq!(ats(false), [1, 7, 4, 6, 2, 3, 5]);
+        // A block that empties is as old as the copy of it used last.
+        let candidates = [
+            c(1, Some(1), 2 * MB, 9_000, Held),
+            c(2, Some(1), 2 * MB, 30, Held),
+            c(3, None, MB, 200, Held),
+        ];
+        let order = drain_order(&candidates, &live, BLOCK, false, true);
+        assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [3, 1, 2]);
+        // Emptying sparse blocks takes those of blocks that empty alone.
+        let order = drain_order(&candidates, &live, BLOCK, true, true);
+        assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn a_copy_is_backed_by_what_the_title_has_mapped_now() {
+        use Backing::*;
+        assert_eq!(backing(MB, 0, None, 10), Gone);
+        assert_eq!(backing(MB, 0, Some(50), 10), Gone);
+        // Its pages changed after the copy was last used, or before.
+        assert_eq!(backing(MB, MB, Some(11), 10), Changed);
+        assert_eq!(backing(MB, MB, Some(10), 10), Held);
+        assert_eq!(backing(MB, MB / 4, Some(11), 10), Changed);
+        // The largest level's pages taken out.
+        assert_eq!(backing(MB, MB / 4, Some(9), 10), Partly);
+        assert_eq!(backing(MB, MB, None, 10), Held);
+        // A small texture shares its pages with others: their changes are
+        // not its own. Nothing known of its memory: kept.
+        assert_eq!(backing(32 << 10, 32 << 10, Some(11), 10), Held);
+        assert_eq!(backing(32 << 10, 0, Some(11), 10), Gone);
+        assert_eq!(backing(0, 0, Some(11), 10), Held);
+    }
+
+    #[test]
+    fn copies_lose_the_levels_the_title_let_go_of_the_largest_first() {
+        let e = |at, bytes, without| Excess { at, bytes, without };
+        let copies = [
+            e(1, 1_398_102, 349_526),
+            e(2, 5_592_405, 1_398_102),
+            // A level whose loss gives back little, and one that gives
+            // nothing (or whose other levels are not smaller): left.
+            e(3, 43_690, 10_922),
+            e(4, 4 * MB, 3 * MB),
+            e(5, MB, MB),
+            e(6, MB, 2 * MB),
+        ];
+        assert_eq!(shrink_order(&copies, u64::MAX, u64::MAX), [2, 1]);
+        // Enough given back by the first; or no room for both new copies.
+        assert_eq!(shrink_order(&copies, MB, u64::MAX), [2]);
+        assert_eq!(shrink_order(&copies, u64::MAX, 1_500_000), [2]);
+        // The first always, however little may be made.
+        assert_eq!(shrink_order(&copies, u64::MAX, 0), [2]);
+        assert_eq!(shrink_order(&copies, 0, u64::MAX), Vec::<usize>::new());
     }
 
     #[test]
@@ -769,11 +1256,11 @@ mod tests {
     #[test]
     fn a_block_with_a_texture_held_is_not_counted_as_emptied() {
         const BLOCK: u64 = 64 * MB;
-        let candidates = [Candidate { at: 1, block: Some(0), bytes: 5 * MB, used: 0 }];
-        let order = drain_order(&candidates, &[6 * MB], BLOCK, false);
+        let candidate = |at, block, bytes| Candidate { at, block: Some(block), bytes, idle: 100, backing: Backing::Held };
+        let order = drain_order(&[candidate(1, 0, 5 * MB)], &[6 * MB], BLOCK, false, false);
         assert_eq!(order, [(1, 5 * MB)]);
         // A block number the snapshot does not have: as a partial one.
-        let order = drain_order(&[Candidate { at: 2, block: Some(9), bytes: MB, used: 0 }], &[6 * MB], BLOCK, false);
+        let order = drain_order(&[candidate(2, 9, MB)], &[6 * MB], BLOCK, false, true);
         assert_eq!(order, [(2, MB)]);
     }
 }

@@ -501,7 +501,9 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Status);
     let done = status_result(this, index) != E_PENDING;
+    counts::looked(done);
     if done {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written_us;
@@ -517,6 +519,23 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     done
+}
+
+/// Whether entry 0 of the status array at `at` is written, and when
+/// ([`counts::now_us`]; 0 once the title has seen it). `None` if it is not a
+/// status array of ours. For the pump's counts (`title_pump`), which must not
+/// count as the title's own look ([`is_complete`]).
+pub(crate) fn status_state(at: usize) -> Option<(bool, u64)> {
+    // SAFETY: an object the title's batch names as its status array, which it
+    // holds; its first word is its method table, ours or another's.
+    unsafe {
+        if at == 0 || (at as *const usize).read() != std::ptr::from_ref(&STATUS_VTABLE) as usize {
+            return None;
+        }
+        let state = &(*(at as *const Instance<StatusArray>)).state;
+        let done = state.entries.first()?.load(Ordering::Acquire) != E_PENDING;
+        Some((done, state.written_us.first()?.load(Ordering::Relaxed)))
+    }
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -859,6 +878,20 @@ pub(crate) mod counts {
         add(&SEEN, us);
     }
 
+    /// The title's looks ([`super::is_complete`]): all, and those that found
+    /// the entry pending; the longest time without one (us), and the last.
+    static LOOKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(crate) fn looked(done: bool) {
+        LOOKS[0].fetch_add(1, Relaxed);
+        LOOKS[1].fetch_add(u64::from(!done), Relaxed);
+        let now = now_us();
+        let last = LOOKS[3].swap(now, Relaxed);
+        if last != 0 {
+            LOOKS[2].fetch_max(now.saturating_sub(last), Relaxed);
+        }
+    }
+
     /// Entries written while copies asked before them were still to be done
     /// (`xmem`'s `VICTORY_ALIAS_PRECISE`: they did not wait for those), and
     /// the others.
@@ -886,7 +919,11 @@ pub(crate) mod counts {
             "{w} status entries written {w_mean:.1} ms after their enqueue on average (longest {w_max:.0}); \
              {early} of them before copies asked earlier were done, not theirs (VICTORY_ALIAS_PRECISE); \
              {h} of them held for page-mapping copies {h_mean:.1} ms on average (longest {h_max:.0}); \
-             the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0})"
+             the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0}); \
+             it looked {} times, {} of them at one not done, the longest time without a look {:.0} ms",
+            LOOKS[0].swap(0, Relaxed),
+            LOOKS[1].swap(0, Relaxed),
+            LOOKS[2].swap(0, Relaxed) as f64 / 1000.0,
         )
     }
 }
@@ -1639,6 +1676,7 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Enqueue);
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -1648,6 +1686,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Enqueue);
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
         return;
@@ -1746,6 +1785,7 @@ fn queue(this: QueueRef, command: Command) {
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Submit);
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -2074,6 +2114,15 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // Into the pages behind the address, if they are the table of streamed
+        // pages' and mapped nowhere there (`VICTORY_SOFT_WRITE_PAGES`).
+        if let Some(behind) = super::xmem::pages_behind(request.destination as usize, len) {
+            match behind.write(&mut fill) {
+                Some(filled) if filled.is_err() || behind.still() => return filled,
+                Some(_) => {}
+                None => tracing::warn!(len, "dstorage: a destination's pages could not be written; written at its address"),
+            }
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2084,6 +2133,8 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::title_memory_landed(request.destination as usize, len);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
@@ -2126,6 +2177,7 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let _coming = super::xmem::coming_into(pages, offset, len);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
