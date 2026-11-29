@@ -1415,6 +1415,10 @@ fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// The depth pyramid's texture, as the frame recording found it last.
+#[cfg(feature = "diagnostics")]
+static PYRAMID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -4128,6 +4132,10 @@ impl State {
             && let Some(name) = p.stages.iter().find_map(|s| crate::flashrec::culls(s.shader.hash.as_str()))
         {
             crate::flashrec::in_list(list.list.as_raw() as usize, || self.culling_text(name, [x, y, z]));
+            self.culling_watched(list, name);
+            if crate::flashrec::keeps_pyramid() && matches!(name, "tree" | "prop") {
+                Self::keep_levels(list);
+            }
         }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4669,6 +4677,7 @@ impl State {
             }
         });
         let Some(resource) = written else { return };
+        PYRAMID.store(resource as usize, Ordering::Relaxed);
         let Some(copy) = crate::resource::host_copy(resource) else { return };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
@@ -4705,7 +4714,101 @@ impl State {
         // SAFETY: an open list, live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         bring(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        crate::flashrec::image(list.list.as_raw() as usize, crate::flashrec::Image { back, footprint });
+        let image = crate::flashrec::Image { what: "pyramid", back, levels: vec![footprint] };
+        crate::flashrec::image(list.list.as_raw() as usize, image);
+    }
+
+    /// For the frame recording: copies out the pyramid's levels behind the
+    /// first, as the first culling dispatch of a list finds them.
+    #[cfg(feature = "diagnostics")]
+    fn keep_levels(list: &HostList) {
+        const LEVELS: usize = usize::MAX - 0x5d;
+        let resource = PYRAMID.load(Ordering::Relaxed) as This;
+        let Some(host) = crate::host::host() else { return };
+        if resource.is_null() || !list.first_use(LEVELS) {
+            return;
+        }
+        let Some(copy) = crate::resource::host_copy(resource) else { return };
+        // SAFETY: a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        let levels = u32::from(desc.MipLevels).saturating_sub(1).min(12);
+        if levels == 0 {
+            return;
+        }
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels as usize];
+        let mut total = 0;
+        // SAFETY: outputs for that many subresources.
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, 1, levels, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
+        }
+        if total == 0 || total > 16 << 20 {
+            return;
+        }
+        let Some(back) = host.read_back_pooled(total) else { return };
+        let bring = |wanted: u32| {
+            let (texture, before) = list.transition(resource, wanted)?;
+            let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+            // SAFETY: an open list, a live texture.
+            unsafe { list.list.ResourceBarrier(&[crate::host::transition(texture, state(before), state(wanted))]) };
+            Some(before)
+        };
+        // (Bound for the dispatch by now, in a state of its own, which it goes
+        // back to; or not a texture of this list's yet, read through a slot:
+        // it begins as what is copied here and goes on as what shaders read.)
+        let shaders = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32;
+        let before = bring(D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32).unwrap_or(shaders);
+        let buffer: &ID3D12Resource = &back;
+        for (i, footprint) in footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 1 + i as u32 },
+            };
+            // SAFETY: an open list, live resources.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        bring(before);
+        let image = crate::flashrec::Image { what: "level", back, levels: footprints };
+        crate::flashrec::image(list.list.as_raw() as usize, image);
+    }
+
+    /// For the frame recording: the buffers a culling dispatch is given.
+    #[cfg(feature = "diagnostics")]
+    fn culling_watched(&self, list: &HostList, name: &str) {
+        if !matches!(name, "tree" | "prop" | "slod" | "pyramid" | "meshlet_args") {
+            return;
+        }
+        let key = list.list.as_raw() as usize;
+        for (slot, root) in self.compute.iter().enumerate() {
+            match root {
+                Root::Table(at) if *at != 0 => {
+                    for k in 0..16 {
+                        let mut there = [0u8; 32];
+                        if !crate::host::read_into((at + k * 32) as *const u8, &mut there) {
+                            break;
+                        }
+                        let Some(view) = crate::descriptor::view(at + k * 32) else { continue };
+                        let range = match &view {
+                            crate::descriptor::View::Constant(at, len) => Some((*at, u64::from(*len))),
+                            view => crate::descriptor::host::buffer_range(view),
+                        };
+                        if let Some((at, len)) = range {
+                            let kind = if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) { "w" } else { "" };
+                            crate::flashrec::watch(key, format!("{name} {slot}.{k}{kind} of {len:#x}"), at, len);
+                        }
+                    }
+                }
+                Root::View(at) => crate::flashrec::watch(key, format!("{name} v{slot}"), *at, 256),
+                _ => {}
+            }
+        }
     }
 
     /// For the frame recording: a dispatch of one of the title's culling

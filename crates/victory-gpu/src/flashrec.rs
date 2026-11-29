@@ -505,14 +505,43 @@ struct OfList {
     execs: Vec<Exec>,
     texts: Vec<String>,
     images: Vec<Image>,
+    watched: Vec<Watch>,
     /// Executions and draws left out, and why.
     dropped: std::collections::BTreeMap<String, u32>,
 }
 
-/// A level of a texture on its way back.
+/// Levels of a texture on their way back.
 pub(crate) struct Image {
+    pub(crate) what: &'static str,
     pub(crate) back: crate::host::ReadBack,
-    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) levels: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+}
+
+/// Title memory a culling dispatch is given: which, where, the bytes looked
+/// at, and what they were as its list went to the card.
+pub(crate) struct Watch {
+    what: String,
+    at: u64,
+    len: usize,
+    went: String,
+}
+
+/// What `len` bytes at `at` hold, in short: a hash, and how many of the
+/// dwords are zero.
+fn held(at: u64, len: usize, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> String {
+    let mut bytes = vec![0u8; len & !3];
+    if bytes.is_empty() || !read(at, &mut bytes) {
+        return "not there".into();
+    }
+    let zeros = bytes.chunks_exact(4).filter(|c| **c == [0; 4]).count();
+    format!("{:08x}/{zeros}", folded(&bytes))
+}
+
+/// The list's culling dispatch `what` is given `len` bytes at `at`.
+pub(crate) fn watch(list: usize, what: String, at: u64, len: u64) {
+    const MOST: u64 = 4096;
+    let len = len.min(MOST) as usize;
+    of_list(list, |l| l.watched.push(Watch { what, at, len, went: String::new() }));
 }
 
 /// The pyramid's picture in `hzb.bin`.
@@ -556,6 +585,10 @@ fn least_and_most(rows: &[u8], width: usize, height: usize, pitch: usize, format
     let (w, h) = HZB;
     let mut out = vec![f32::INFINITY; w * h];
     out.resize(2 * w * h, f32::NEG_INFINITY);
+    let (mut width, mut height) = (width, height);
+    if width > w * 32 || height > h * 32 {
+        (width, height) = (width.min(w * 32), height.min(h * 32));
+    }
     for y in 0..height {
         for x in 0..width {
             let size = depth(format, &[0; 8])?.0;
@@ -568,6 +601,13 @@ fn least_and_most(rows: &[u8], width: usize, height: usize, pitch: usize, format
             out[w * h + n] = out[w * h + n].max(v);
         }
     }
+    // (Parts a small level has no texel of.)
+    for n in 0..w * h {
+        if out[n] == f32::INFINITY {
+            let at = (n / w * height / h) * h / height.max(1) * w + (n % w * width / w) * w / width.max(1);
+            (out[n], out[w * h + n]) = (out[at], out[w * h + at]);
+        }
+    }
     Some(out)
 }
 
@@ -578,39 +618,44 @@ fn images(went: &[Went]) -> (Vec<f32>, String) {
         Went::List(_, of) => of.images.as_slice(),
         Went::Text(_) => &[],
     }) {
-        let f = image.footprint.Footprint;
-        let len = f.RowPitch as usize * f.Height as usize;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: the copy has run; the mapping spans the footprint's rows.
-        let found = unsafe {
-            if image.back.Map(0, None, Some(&mut data)).is_err() {
+        for level in &image.levels {
+            let what = image.what;
+            let f = level.Footprint;
+            // (The last row is not padded.)
+            let texel = depth(f.Format.0, &[0; 8]).map_or(4, |d| d.0);
+            let len = f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * texel;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the copy has run; the mapping spans the footprint's rows.
+            let found = unsafe {
+                if image.back.Map(0, None, Some(&mut data)).is_err() {
+                    continue;
+                }
+                let rows = std::slice::from_raw_parts(data.cast::<u8>().add(level.Offset as usize), len);
+                let found = least_and_most(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, f.Format.0);
+                image.back.Unmap(0, None);
+                found
+            };
+            let Some(found) = found else {
+                let _ = writeln!(text, "{what} {}x{} format {}: not read", f.Width, f.Height, f.Format.0);
                 continue;
+            };
+            let half = found.len() / 2;
+            let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+            let zeros = found[..half].iter().filter(|&&v| v == 0.0).count();
+            let _ = writeln!(
+                text,
+                "{what} {}x{} format {}: least {} mean {}, most {} mean {}, {zeros} of {half} parts with a zero",
+                f.Width,
+                f.Height,
+                f.Format.0,
+                found[..half].iter().copied().fold(f32::INFINITY, f32::min),
+                mean(&found[..half]),
+                found[half..].iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                mean(&found[half..]),
+            );
+            if floats.is_empty() {
+                floats = found;
             }
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-            let found = least_and_most(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, f.Format.0);
-            image.back.Unmap(0, None);
-            found
-        };
-        let Some(found) = found else {
-            let _ = writeln!(text, "pyramid {}x{} format {}: not read", f.Width, f.Height, f.Format.0);
-            continue;
-        };
-        let half = found.len() / 2;
-        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-        let zeros = found[..half].iter().filter(|&&v| v == 0.0).count();
-        let _ = writeln!(
-            text,
-            "pyramid {}x{} format {}: least {} mean {}, most {} mean {}, {zeros} of {half} parts with a zero",
-            f.Width,
-            f.Height,
-            f.Format.0,
-            found[..half].iter().copied().fold(f32::INFINITY, f32::min),
-            mean(&found[..half]),
-            found[half..].iter().copied().fold(f32::NEG_INFINITY, f32::max),
-            mean(&found[half..]),
-        );
-        if floats.is_empty() {
-            floats = found;
         }
     }
     (floats, text)
@@ -671,7 +716,10 @@ pub(crate) fn reset(list: usize) {
 /// The list goes to the card; `what` it is.
 pub(crate) fn list_goes(list: usize, what: impl FnOnce() -> String) {
     if recording() {
-        let of = LISTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&list).unwrap_or_default();
+        let mut of = LISTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&list).unwrap_or_default();
+        for w in &mut of.watched {
+            w.went = held(w.at, w.len, |at, out| crate::host::read_into(at as *const u8, out));
+        }
         WENT.lock().unwrap_or_else(|e| e.into_inner()).push(Went::List(what(), of));
     }
 }
@@ -731,6 +779,9 @@ fn said(went: &[Went], frame: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool)
         let _ = writeln!(out, "list {what}");
         for text in &of.texts {
             let _ = writeln!(out, "  {text}");
+        }
+        for w in &of.watched {
+            let _ = writeln!(out, "  watch {} {:#x}+{:#x} {} then {}", w.what, w.at, w.len, w.went, held(w.at, w.len, &mut read));
         }
         for (why, n) in &of.dropped {
             let _ = writeln!(out, "  left out {n}: {why}");
@@ -1059,12 +1110,13 @@ mod tests {
             execs: vec![exec(0, 10, 12), exec(12, 10, 12), exec(4096, 10, 12)],
             texts: vec!["cull".into()],
             images: Vec::new(),
+            watched: vec![Watch { what: "in".into(), at: 0, len: 8, went: "w".into() }],
             dropped: [("no pipeline".to_owned(), 2)].into(),
         };
         let went = [Went::Text("run 1".into()), Went::List("0x10".into(), of), Went::Text("up".into())];
         assert_eq!(
             said(&went, 9, read),
-            "== f9\nrun 1\nlist 0x10\n  cull\n  left out 2: no pipeline\n  \
+            "== f9\nrun 1\nlist 0x10\n  cull\n  watch in 0x0+0x8 w then 58ea5264/0\n  left out 2: no pipeline\n  \
              indirect 10 3 unread 1 empty 1 work 6 at 0x0..0x1000 ?\nup\n"
         );
         // A page is read once, across its end too, and none that is not there.
