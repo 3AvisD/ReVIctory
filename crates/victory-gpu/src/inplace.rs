@@ -1579,6 +1579,11 @@ pub(crate) fn tick() {
 pub(crate) mod tests {
     use super::*;
 
+    /// As the runtime tells of a view of `section`'s beginning.
+    pub(crate) fn told_view(at: usize, len: usize, section: usize) {
+        super::title_memory_view(at, len, section, 0);
+    }
+
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.

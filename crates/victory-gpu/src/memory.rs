@@ -179,6 +179,9 @@ struct Memory {
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
+    /// The programs that used memory by address since the faults were last
+    /// read (diagnostics builds, or `VICTORY_EARLY_READS=2`).
+    programs: std::collections::BTreeSet<String>,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -254,6 +257,7 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
+            programs: Default::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -698,7 +702,8 @@ impl Memory {
                 made,
                 held = self.pages.len(),
                 ?some,
-                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
+                programs = ?self.programs,
+                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now; 0x1fffff0000 stands for every address from 128 GiB on, which lanes that do not run name too"
             );
         }
     }
@@ -916,6 +921,7 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        m.programs.clear();
         m.look_again();
         m.report();
         #[cfg(feature = "diagnostics")]
@@ -931,6 +937,9 @@ pub(crate) fn ready(
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
+    if let Some(program) = list.program_now() {
+        m.programs.insert(program);
+    }
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
     const READ: usize = usize::MAX - 0x6d;
