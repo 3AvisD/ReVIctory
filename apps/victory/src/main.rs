@@ -5,6 +5,8 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod launcher;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod rpf_scan;
@@ -229,6 +231,11 @@ fn main() -> Result<()> {
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
+    }
+    // Started without arguments, as from Explorer: the launcher.
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 {
+        return launcher::run();
     }
     let cli = Cli::parse();
     match cli.command {
