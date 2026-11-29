@@ -1,5 +1,5 @@
 //! Diagnostics: two counts of what a texture's slot waits for
-//! (`VICTORY_LATE_COUNTS`, on in diagnostics builds; a line each every few
+//! (`VICTORY_LATE_COUNTS=1`, in diagnostics builds; a line each every few
 //! seconds, with the memory lines). Nothing is decided by them.
 //!
 //! **Why the card had no copy** of what a slot was written with
@@ -23,7 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_LATE_COUNTS")
+    if let Some(on) = crate::ab::pick("VICTORY_LATE_COUNTS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LATE_COUNTS"))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

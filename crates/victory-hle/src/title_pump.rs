@@ -28,8 +28,8 @@
 //!   5,000) first. The render thread waits that long at worst a frame.
 //! - `VICTORY_TITLE_POLL_MID=1` (off): the ring is also polled once a frame
 //!   on the main thread, when the title makes its job list.
-//! - `VICTORY_TITLE_PUMP_WHY` (diagnostics builds: on with
-//!   `VICTORY_TITLE_PUMP_RETIRE` unless `0`, with `1` in any case): why the
+//! - `VICTORY_TITLE_PUMP_WHY=1` (diagnostics builds; off, whatever
+//!   `VICTORY_TITLE_PUMP_RETIRE` says: it patches the title to count): why the
 //!   first list waits, at every pass; how many lists a pass issues and what
 //!   ends it (a call of ours in front of the pump's own retire, where its
 //!   issuing ends whatever ended it); and who holds the ring's lock and in
@@ -142,10 +142,15 @@ fn switches() -> Switches {
             poll: on("VICTORY_TITLE_PUMP_POLL"),
             wait_us: var("VICTORY_TITLE_PUMP_WAIT_US").and_then(|v| v.parse().ok()).unwrap_or(0).min(MOST_WAIT_US),
             mid: on("VICTORY_TITLE_POLL_MID"),
-            why: cfg!(feature = "diagnostics") && why.map_or(retire, |v| v != "0"),
+            why: why_asked(cfg!(feature = "diagnostics"), why.as_deref()),
             retire,
         }
     })
+}
+
+/// Whether the counts are asked for (`VICTORY_TITLE_PUMP_WHY`).
+fn why_asked(diagnostics: bool, said: Option<&str>) -> bool {
+    diagnostics && said.is_some_and(|v| v != "0")
 }
 
 /// What is to be patched in, for the launcher; nothing without a switch.
@@ -834,6 +839,7 @@ pub(crate) fn line() -> Option<String> {
         if all.is_empty() { "-".to_owned() } else { all.join(", ") }
     };
     let by: [u64; 4] = std::array::from_fn(|i| take(&BY_ISSUED[i]));
+    let passes_counted = by[0] + by[1] + by[2];
     let looks = take(&LOOKS);
     let held: Vec<String> = HELD
         .iter()
@@ -874,7 +880,7 @@ pub(crate) fn line() -> Option<String> {
         LAST_BUSY[1].load(Relaxed),
         LAST_SLOTS[0].load(Relaxed),
         LAST_SLOTS[1].load(Relaxed),
-    ) + &lists)
+    ) + if passes_counted == 0 { "" } else { &lists })
 }
 
 #[cfg(test)]
@@ -1050,6 +1056,12 @@ mod tests {
         set(pages, 0x42u32 | 2 << 21);
         assert_eq!(now(), Why::BusyUnknown);
         assert_ne!(slot(&busy(true, Holder::Unseen)), slot(&busy(false, Holder::Unseen)));
+    }
+
+    #[test]
+    fn the_counts_are_asked_for() {
+        assert!(why_asked(true, Some("1")));
+        assert!(!why_asked(true, None) && !why_asked(true, Some("0")) && !why_asked(false, Some("1")));
     }
 
     #[test]

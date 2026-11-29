@@ -2966,7 +2966,7 @@ fn look_at(from: &std::sync::atomic::AtomicUsize, us: u128, mut each: impl FnMut
 
 /// Diagnostics: what the host copies of placed textures hold that the title
 /// does not have any more, by what it is and whether a slot or a list holds
-/// the copy (`VICTORY_VRAM_TITLE_CENSUS`, on in diagnostics builds): the
+/// the copy (`VICTORY_VRAM_TITLE_CENSUS=1`; off): the
 /// worth of following the title's frees (`crate::vram::title_frees`). The
 /// textures are looked at in turns, for two milliseconds a sweep; a line
 /// is said each time all have been.
@@ -2991,7 +2991,10 @@ fn title_census() {
     }
     static CENSUS: std::sync::Mutex<Option<Census>> = std::sync::Mutex::new(None);
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if !crate::toggled!("VICTORY_VRAM_TITLE_CENSUS") {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = crate::ab::pick("VICTORY_VRAM_TITLE_CENSUS")
+        .unwrap_or_else(|| *ON.get_or_init(|| crate::switch::on("VICTORY_VRAM_TITLE_CENSUS")));
+    if !on {
         return;
     }
     let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());

@@ -131,6 +131,6 @@ bytes made ahead, and the copy let go if no view asks for it in a second. It
 needs numbers first: how long the bytes lie there before the view is
 written.
 
-Diagnostics builds count that (`VICTORY_LATE_COUNTS`, `late.rs`): for each view
+Diagnostics builds count that (`VICTORY_LATE_COUNTS=1`, `late.rs`): for each view
 that shows levels none before it did, for how many frames their bytes had been
 landed and mapped, and why the card had no copy of what a slot was written with.

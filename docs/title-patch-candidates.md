@@ -617,7 +617,7 @@ Built (`victory_loader::stream_pump`, `victory_hle::title_pump`), each off witho
   when the first list is due and another thread has it.
 - `VICTORY_TITLE_POLL_MID=1`: the ring is polled once a frame on the main thread too (the job list
   maker's entry, +0x1b2bc0).
-- `VICTORY_TITLE_PUMP_WHY` (diagnostics builds, on with `VICTORY_TITLE_PUMP_RETIRE` unless `0`): why
+- `VICTORY_TITLE_PUMP_WHY=1` (diagnostics builds; off): why
   the first list waits at each pass: the mark's page and batch, whether that is an issued texture
   list's or another user's, whether its reads run, or it is done behind an older one, or done and
   not looked at; the lock (and whose it was), the slots, the bytes, the due frame.
