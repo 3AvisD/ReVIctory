@@ -462,6 +462,74 @@ static BEFORE: Mutex<std::collections::BTreeMap<u32, (u64, u64, (u64, u64), &'st
     Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(feature = "diagnostics")]
+thread_local! {
+    /// What [`HostHeap::keep_safely`] or [`HostHeap::keep_other`] said last on
+    /// this thread, and of which slot.
+    static KEEP_SAID: std::cell::RefCell<(u32, String)> = const { std::cell::RefCell::new((u32::MAX, String::new())) };
+}
+
+/// For the frame recording: why a slot is kept or not.
+#[cfg(feature = "diagnostics")]
+fn keep_said(index: u32, what: impl FnOnce() -> String) {
+    if crate::flashrec::recording() {
+        let what = what();
+        KEEP_SAID.with(|s| *s.borrow_mut() = (index, what));
+    }
+}
+
+/// A texture's view in a few words: where, its size and levels, the first and
+/// the count shown, its format.
+#[cfg(feature = "diagnostics")]
+fn view_said(key: u64) -> String {
+    match view_at(key as u32, (key >> 32) as u32) {
+        Some(View::Placed(_, r, d)) => format!(
+            "{:#x} {}x{} {}/{} format {} view {:x?}",
+            placed_address(&d),
+            r[4],
+            r[6],
+            r[7] & 0xffff,
+            r[7] >> 16,
+            r[8],
+            &d[..6]
+        ),
+        Some(view) => format!("{view:?}").chars().take(120).collect(),
+        None => "no view".into(),
+    }
+}
+
+/// For the frame recording: slot `index`, which showed the texture of `shown`
+/// and is written with that of `key`, shows the stand-in now, by `by`.
+#[cfg(feature = "diagnostics")]
+fn swapped(index: u32, shown: u64, key: u64, by: &str) {
+    if !crate::flashrec::recording() || !texture_shown(shown) {
+        return;
+    }
+    let of = |key: u64| view_at(key as u32, (key >> 32) as u32);
+    let kin = match (of(shown), of(key)) {
+        (Some(a), Some(b)) => match kin(&a, &b) {
+            Kin::Same => "same",
+            Kin::Moved => "moved",
+            Kin::Sized => "sized",
+            Kin::Other => "other",
+            Kin::None => "none",
+        },
+        _ => "unknown",
+    };
+    let why = KEEP_SAID.with(|s| {
+        let s = s.borrow();
+        if s.0 == index { s.1.clone() } else { "not asked".into() }
+    });
+    crate::flashrec::note(|| {
+        format!(
+            "swap slot {index} {by} {kin} room {} keep [{why}] from {} to {}",
+            u8::from(crate::resource::room_lately()),
+            view_said(shown),
+            view_said(key)
+        )
+    });
+}
+
+#[cfg(feature = "diagnostics")]
 fn note_before(index: u32, was: u64, by: &'static str) {
     if crate::book::on() {
         let entry = (was, crate::host::now_ms(), crate::host::submissions(), by);
@@ -896,6 +964,63 @@ fn integer_format(format: u32) -> bool {
 /// on showing their old texture of the same kind while the card had no room
 /// (`VICTORY_KEEP_SHOWN_FULL`).
 pub(crate) static NEUTRAL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Slots written with a view of a texture that waits, and showing the
+/// stand-in for it, since a round of the heaps' records last asked for a
+/// texture pass for them ([`fresh_textures`]).
+static FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the last frame line: passes asked for by rounds, and the slots they
+/// were asked for.
+static FRESH_ASKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the texture pass is asked for as soon as the slots that need it are
+/// written (`VICTORY_TEXTURES_AT_ONCE`, on; `0`: once a frame, by the first
+/// list translated that needs the heap, as before; A/B-able).
+///
+/// The title fills a small texture's memory, writes its view into a slot and
+/// draws with it in the same frame: the console's card reads the memory as it
+/// is. Here the slot shows the gray stand-in until the pass has made a copy,
+/// and what was written after the frame's pass had begun waited for the next
+/// frame's: in a recording 23,703 slots were written about 40 % into a frame
+/// and shown 26 ms later in the mean, one frame gray. Trees whose blossoms
+/// became pale cards, road decals that became gray patches.
+pub(crate) fn textures_at_once() -> bool {
+    crate::toggled!("VICTORY_TEXTURES_AT_ONCE")
+}
+
+/// Whether a round of the heaps' records that just ended asks for a pass: how
+/// many slots wait for one.
+fn take_fresh(fresh: &std::sync::atomic::AtomicU64, on: bool) -> Option<u64> {
+    let n = fresh.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (on && n > 0).then_some(n)
+}
+
+/// A round of the heaps' records is over: where it wrote slots whose textures
+/// wait, the pass that makes them begins now ([`textures_at_once`]), on its own
+/// thread. The submission the round is for, and those ahead of it, are still to
+/// be prepared: by the time it goes to the card most are there, and those on
+/// their way are waited for a moment (`crate::texture::ahead::land`).
+pub(crate) fn fresh_textures(heap: impl FnOnce() -> Option<usize>) {
+    let on = textures_at_once() && crate::draw::textures_aside();
+    if let Some(n) = take_fresh(&FRESH, on)
+        && let Some(heap) = heap()
+        && crate::host::aside::texture_pass(heap)
+    {
+        FRESH_ASKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FRESH_ASKED[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// For the frame-rate line.
+pub(crate) fn fresh_log(frames: f64) {
+    let [passes, slots] = FRESH_ASKED.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if passes > 0.0 {
+        tracing::info!(
+            "texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: {passes:.2}, for {slots:.1} slots"
+        );
+    }
+}
 
 /// What gave a slot the gray stand-in: the counts of [`NEUTRAL_BY`].
 #[derive(Clone, Copy)]
@@ -1348,7 +1473,7 @@ fn holds_other(view: &View) -> bool {
     let at = placed_address(desc);
     SAME_CHANGED[1].fetch_add(1, Relaxed);
     let Some(texture) = crate::resource::texture_at(at, resource) else { return false };
-    if crate::texture::holds_at(texture, at) != crate::texture::HeldThere::Other {
+    if crate::texture::holds_at(texture, at, 0) != crate::texture::HeldThere::Other {
         return false;
     }
     let n = SAME_CHANGED[2].fetch_add(1, Relaxed);
@@ -3764,6 +3889,8 @@ impl HostHeap {
             self.put(index);
             self.clear_twin(index);
             self.neutral_given(index, kept.is_some(), true, Gave::Kept);
+            #[cfg(feature = "diagnostics")]
+            swapped(index, shown, key, "no room");
             self.keep(index, kept);
             stale
         };
@@ -3788,7 +3915,10 @@ impl HostHeap {
                 // A refusal is asked again after a while: the new place may
                 // be filled by then.
                 if k.kept || now.saturating_sub(k.at) < REFUSED_MS {
-                    return k.kept && k.intact();
+                    let keeps = k.kept && k.intact();
+                    #[cfg(feature = "diagnostics")]
+                    keep_said(index, || format!("moved: asked before, kept {} intact {}", k.kept, k.intact()));
+                    return keeps;
                 }
             }
         }
@@ -3822,10 +3952,27 @@ impl HostHeap {
         let there = match (alike, texture, &current) {
             _ if blind => HeldThere::Unknown,
             (true, ..) if !keep_moved_held() => HeldThere::Same,
-            (_, Some(texture), Some(_)) => crate::texture::holds_at(texture, b),
+            (_, Some(texture), Some(_)) => crate::texture::holds_at(texture, b, crate::resource::first_mip(to)),
             _ => HeldThere::Unknown,
         };
         let kept = there == HeldThere::Same;
+        #[cfg(feature = "diagnostics")]
+        keep_said(index, || {
+            let held = current.as_ref().and_then(|c| *c.holds.lock().unwrap_or_else(|e| e.into_inner())).map(|h| h.0);
+            let first = crate::resource::first_mip(to);
+            let (shown, whole) =
+                (crate::resource::placed_bytes_from(resource, first), crate::resource::placed_bytes(resource));
+            // Of what the view shows, at each place: how much can be read, and whether it is the same.
+            let (mut x, mut y) = (vec![0u8; shown.unwrap_or(0) as usize], vec![0u8; shown.unwrap_or(0) as usize]);
+            let got = [(a, &mut x), (b, &mut y)].map(|(at, into)| crate::host::read_there(at as *const u8, into));
+            format!(
+                "moved: alike {alike} blind {blind} its copy {} there {there:?} held from {held:?} shown from {first}, {shown:?} of {whole:?} bytes, \
+                 read {got:?} same {} zeros {}",
+                current.is_some(),
+                x == y,
+                y.iter().all(|&v| v == 0)
+            )
+        });
         if alike && !kept {
             let n = ALIKE_REFUSED[usize::from(current.is_none() || there != HeldThere::Other)].fetch_add(1, Relaxed);
             if n < 16 {
@@ -3899,6 +4046,8 @@ impl HostHeap {
             }
         }
         let refuse = |why: usize| {
+            #[cfg(feature = "diagnostics")]
+            keep_said(index, || format!("other: refused, {why}"));
             OTHER_COUNTS[why].fetch_add(1, Relaxed);
             let entry = SafeKeep { shown, new, handle, copy: None, kept: false, at: now, until: None };
             SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
@@ -4004,6 +4153,8 @@ impl HostHeap {
             self.put(index);
             self.clear_twin(index);
             self.neutral_given(index, kept.is_some(), true, Gave::Kept);
+            #[cfg(feature = "diagnostics")]
+            swapped(index, shown, key, "kept copy changed");
             self.keep(index, kept);
             stale
         };
@@ -4061,6 +4212,8 @@ impl HostHeap {
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Upload);
+                #[cfg(feature = "diagnostics")]
+                swapped(index, shown, key, "upload");
                 self.keep(index, kept);
             }
             stale
@@ -4180,6 +4333,10 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                #[cfg(feature = "diagnostics")]
+                if f.late.is_some() && was == 0 {
+                    crate::flashrec::note(|| format!("shown slot {} {}", f.index, view_said(f.key)));
+                }
                 FLIPS_MADE.fetch_add(1, Relaxed);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
@@ -4457,6 +4614,8 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.neutral_given(index, stand.is_some(), true, Gave::Gone);
+        #[cfg(feature = "diagnostics")]
+        swapped(index, key, 0, "gone");
         self.keep(index, stand);
     }
 
@@ -5448,6 +5607,8 @@ impl HostHeap {
                     self.put(index);
                     self.clear_twin(index);
                     self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Lists);
+                    #[cfg(feature = "diagnostics")]
+                    swapped(index, shown, key, "lists");
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
@@ -5506,6 +5667,12 @@ impl HostHeap {
             if !made {
                 if standin {
                     self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
+                    // (A table's slot waits for the draw that reads it.)
+                    if !for_draw && !self.tabled_lately(index, crate::frame::current()) {
+                        FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    swapped(index, shown, key, "written");
                 }
                 self.keep(index, stand);
             }
@@ -7560,6 +7727,21 @@ fn null_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// A round asks for one pass, however many slots it wrote; none where it
+    /// wrote none; and what it wrote with the switch off is not asked for
+    /// when it is on again.
+    #[test]
+    fn a_round_that_wrote_textures_asks_for_one_pass() {
+        let fresh = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(super::take_fresh(&fresh, true), None);
+        fresh.fetch_add(17, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::take_fresh(&fresh, true), Some(17));
+        assert_eq!(super::take_fresh(&fresh, true), None);
+        fresh.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::take_fresh(&fresh, false), None);
+        assert_eq!(super::take_fresh(&fresh, true), None);
+    }
+
     /// On a full card a slot stops showing a texture of the same description
     /// elsewhere (most often another one streamed in), and of another size;
     /// another level of the same placed texture is the right texture and
@@ -7860,6 +8042,30 @@ mod tests {
         assert!(shows(1), "the same texture, at the new place");
         // Another texture there, and at both places: what the slot shows is
         // neither's.
+        // Moved to a place with the smaller levels alone, with another texture
+        // where its larger ones would be: the same, as far as the view goes.
+        let small = crate::resource::placed_bytes_from(&resource, 2).unwrap() as usize;
+        assert!(small < bytes);
+        fill(b, 1);
+        let parts = {
+            // SAFETY: as above.
+            let there = unsafe { std::slice::from_raw_parts(b as *const u8, bytes) };
+            vec![(small, crate::texture::digest(&there[..small]))]
+        };
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes((b + small) as *mut u8, 9, bytes - small) };
+        write(5, a, 0);
+        assert!(shows(5));
+        write(5, b, 2);
+        assert!(!shows(5), "what its smaller levels hold is not known");
+        *copy.levels.lock().unwrap() = Some((crate::texture::Digest(1), parts.clone()));
+        write(6, a, 0);
+        write(6, b, 2);
+        assert!(!shows(6), "of another filling");
+        *copy.levels.lock().unwrap() = Some((held, parts));
+        write(7, a, 0);
+        write(7, b, 2);
+        assert!(shows(7), "the same texture, as far as it is there");
         fill(b, 2);
         write(2, b, 0);
         assert!(!shows(2), "another texture");
