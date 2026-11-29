@@ -965,6 +965,63 @@ fn integer_format(format: u32) -> bool {
 /// (`VICTORY_KEEP_SHOWN_FULL`).
 pub(crate) static NEUTRAL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Slots written with a view of a texture that waits, and showing the
+/// stand-in for it, since a round of the heaps' records last asked for a
+/// texture pass for them ([`fresh_textures`]).
+static FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the last frame line: passes asked for by rounds, and the slots they
+/// were asked for.
+static FRESH_ASKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the texture pass is asked for as soon as the slots that need it are
+/// written (`VICTORY_TEXTURES_AT_ONCE`, on; `0`: once a frame, by the first
+/// list translated that needs the heap, as before; A/B-able).
+///
+/// The title fills a small texture's memory, writes its view into a slot and
+/// draws with it in the same frame: the console's card reads the memory as it
+/// is. Here the slot shows the gray stand-in until the pass has made a copy,
+/// and what was written after the frame's pass had begun waited for the next
+/// frame's: in a recording 23,703 slots were written about 40 % into a frame
+/// and shown 26 ms later in the mean, one frame gray. Trees whose blossoms
+/// became pale cards, road decals that became gray patches.
+pub(crate) fn textures_at_once() -> bool {
+    crate::toggled!("VICTORY_TEXTURES_AT_ONCE")
+}
+
+/// Whether a round of the heaps' records that just ended asks for a pass: how
+/// many slots wait for one.
+fn take_fresh(fresh: &std::sync::atomic::AtomicU64, on: bool) -> Option<u64> {
+    let n = fresh.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (on && n > 0).then_some(n)
+}
+
+/// A round of the heaps' records is over: where it wrote slots whose textures
+/// wait, the pass that makes them begins now ([`textures_at_once`]), on its own
+/// thread. The submission the round is for, and those ahead of it, are still to
+/// be prepared: by the time it goes to the card most are there, and those on
+/// their way are waited for a moment (`crate::texture::ahead::land`).
+pub(crate) fn fresh_textures(heap: impl FnOnce() -> Option<usize>) {
+    let on = textures_at_once() && crate::draw::textures_aside();
+    if let Some(n) = take_fresh(&FRESH, on)
+        && let Some(heap) = heap()
+        && crate::host::aside::texture_pass(heap)
+    {
+        FRESH_ASKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FRESH_ASKED[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// For the frame-rate line.
+pub(crate) fn fresh_log(frames: f64) {
+    let [passes, slots] = FRESH_ASKED.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if passes > 0.0 {
+        tracing::info!(
+            "texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: {passes:.2}, for {slots:.1} slots"
+        );
+    }
+}
+
 /// What gave a slot the gray stand-in: the counts of [`NEUTRAL_BY`].
 #[derive(Clone, Copy)]
 enum Gave {
@@ -5595,6 +5652,10 @@ impl HostHeap {
             if !made {
                 if standin {
                     self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
+                    // (A table's slot waits for the draw that reads it.)
+                    if !for_draw && !self.tabled_lately(index, crate::frame::current()) {
+                        FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     #[cfg(feature = "diagnostics")]
                     swapped(index, shown, key, "written");
                 }
@@ -7650,6 +7711,21 @@ fn null_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A round asks for one pass, however many slots it wrote; none where it
+    /// wrote none; and what it wrote with the switch off is not asked for
+    /// when it is on again.
+    #[test]
+    fn a_round_that_wrote_textures_asks_for_one_pass() {
+        let fresh = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(super::take_fresh(&fresh, true), None);
+        fresh.fetch_add(17, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::take_fresh(&fresh, true), Some(17));
+        assert_eq!(super::take_fresh(&fresh, true), None);
+        fresh.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::take_fresh(&fresh, false), None);
+        assert_eq!(super::take_fresh(&fresh, true), None);
+    }
 
     /// On a full card a slot stops showing a texture of the same description
     /// elsewhere (most often another one streamed in), and of another size;

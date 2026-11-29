@@ -172,6 +172,7 @@ pub(crate) fn given(heap: usize, own: Option<&Arc<Coming>>) -> Vec<Refresh> {
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
+    crate::descriptor::host::fresh_log(frames);
     let [first, moved, refreshes, more] = GIVEN.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     if first > 0.0 {
         tracing::info!(

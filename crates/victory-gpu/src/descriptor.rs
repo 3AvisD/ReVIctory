@@ -254,6 +254,9 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
+                // (What waits for the round has waited long enough.)
+                drop(_over);
+                host::fresh_textures(view_heap_at);
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -921,6 +924,20 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .filter_map(|heap| heap.host.get()?.as_ref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
+}
+
+/// The address of that heap.
+#[cfg(windows)]
+fn view_heap_at() -> Option<usize> {
+    let heaps = SHADER_HEAPS.try_read().ok()?;
+    heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .map(|&(_, _, at)| (at, unsafe { &*(at as *const Heap) }))
+        .filter(|(_, heap)| !heap.samplers())
+        .filter_map(|(at, heap)| Some((heap.host.get()?.as_ref()?.count(), at)))
+        .max_by_key(|&(count, _)| count)
+        .map(|(_, at)| at)
 }
 
 /// As [`with_view_heap`], with the title's heap too.
