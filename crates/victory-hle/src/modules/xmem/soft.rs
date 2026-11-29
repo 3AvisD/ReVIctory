@@ -1,9 +1,9 @@
 //! A software page table for streamed memory (`VICTORY_SOFT_PAGES`).
 //!
-//! The title streams its textures by mapping physical pages into a pool
-//! (`XMemMapPhysicalPagesScatter`) and having the GPU copy those mappings
-//! into its tiled heap (`CopyPageMappingsBatchX`, about 6,000 pages a second
-//! while driving). Each page was a view of its own (`MapViewOfFile3`) and an
+//! The title streams its textures by having the GPU copy mappings into its
+//! tiled heap (`CopyPageMappingsBatchX`, about 6,000 pages a second while
+//! driving) from its page pool, a range it mapped all of its physical pages
+//! at once, at the start. Each page was a view of its own (`MapViewOfFile3`) and an
 //! unmapping (`UnmapViewOfFile2`), system calls that wait for the process's
 //! one address-space lock: 0.15-2 ms a page while the world streams in, the
 //! copier's backlog held DirectStorage's status entries, and the title froze
@@ -28,11 +28,42 @@
 //! `VICTORY_SOFT_PAGES=2` also takes the title's own maps into its page
 //! pool (the reservations copies take their pages from) this way: they are
 //! mapped when the title's processor first touches them. Unset or `0`: off.
+//! (Grand Theft Auto VI makes one such map, before the first copy: level 2
+//! takes nothing of it. Until 2026-11-28 this text had the title map into
+//! the pool with `XMemMapPhysicalPagesScatter`; it does not.)
+//!
+//! **The title's scattered maps** (`VICTORY_SOFT_TITLE_MAPS`, [`aside`]). With
+//! `XMemMapPhysicalPagesScatter` it maps pages at a third range, the
+//! processor's view of the tiled heap, a page where the GPU's view has it too
+//! (game_scarlett_master.exe 1.0.2.1: +0xf2c470, in the submission of a batch
+//! of reads, under its batch ring's lock; of its kinds of page operations
+//! those of textures change the GPU's view alone, so what is mapped here is
+//! what its processor reads: models and the like). It holds the lock while
+//! this runs, a page a system call or two, each of which waits for some 0.2
+//! to 0.3 ms at times, and its texture streaming waits for the lock: in
+//! play-20261128-194129 for 34 s, "the ring's lock held by another thread" at
+//! 75 to 92 % of its passes.
+//!
+//! With the switch no system call is made in that call: what is mapped goes
+//! into the table, what is unmapped is taken out of every note at once and
+//! unmapped by a thread of ours ([`Leaving`]). `1`: that thread also maps what
+//! went in, in order, so that the title finds most of it mapped; `2`: pages
+//! are mapped when touched, and before kernel writes, alone. Unset or `0`:
+//! off. What makes it sound:
+//! - nothing is mapped at an address whose old view is not gone: a map there
+//!   waits for that, or unmaps it itself ([`settle`]), and so does every other
+//!   way of mapping there ([`take`], [`freed`]);
+//! - until then what still shows the old page is an address the title has
+//!   unmapped;
+//! - a page in the table that nothing maps yet faults, whoever touches it
+//!   ([`fault`]), and it is mapped, or waited for, then;
+//! - DirectStorage writes into pages, not addresses (its page lists), and
+//!   whoever is told of writes is told at the addresses the table shows.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, RwLock};
 
 use super::{PAGE, Physical, Slice};
 
@@ -71,6 +102,9 @@ struct Entry {
     slice: Slice,
     mapped: bool,
     own: bool,
+    /// A thread maps it now, with no lock held ([`map_now`]): nobody changes
+    /// the entry until it is done ([`free_of`]).
+    busy: bool,
 }
 
 /// The pages the table shows, by address. Taken after [`super::PHYSICAL`]
@@ -104,11 +138,399 @@ thread_local! {
 /// 9 pages mapped before a kernel write into them, 10 faults on pages the
 /// table showed and could not map, 11 faults of the title's own code (its
 /// image), 12 reads through the table answered with zeros because the page
-/// was never committed anywhere, 13 reads through it that found only zeros.
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// was never committed anywhere, 13 reads through it that found only zeros;
+/// of the title's scattered maps ([`aside`]): 14 pages put in the table, 15
+/// views left to be unmapped, 16 of them unmapped in a call of the title's
+/// after all, 17 pages mapped beside it, 18 maps at an address whose old view
+/// was still to go.
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `VICTORY_SOFT_TITLE_MAPS`: 0 off, 1 the title's scattered maps done beside
+/// it, 2 done when touched (see the head of this file). Nothing with the table
+/// off.
+pub(super) fn aside() -> u8 {
+    const UNSET: u8 = u8::MAX;
+    static ASIDE: AtomicU8 = AtomicU8::new(UNSET);
+    #[cfg(test)]
+    if let Some(level) = ASIDE_IN_TEST.get() {
+        return level;
+    }
+    match ASIDE.load(Ordering::Relaxed) {
+        UNSET => {
+            let asked = std::env::var("VICTORY_SOFT_TITLE_MAPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u8).min(2);
+            let aside = if level() == 0 { 0 } else { asked };
+            ASIDE.store(aside, Ordering::Relaxed);
+            if aside > 0 {
+                tracing::info!(aside, "the title's scattered maps go into the table of streamed pages, their system calls beside it (VICTORY_SOFT_TITLE_MAPS)");
+            }
+            aside
+        }
+        aside => aside,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ASIDE_IN_TEST: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// Whether the title's scattered maps of `pages` (addresses) are done beside
+/// it: all of them whole pages of reservations of its own.
+pub(super) fn takes_scatter(pages: impl IntoIterator<Item = usize>) -> bool {
+    aside() > 0 && pages.into_iter().all(|at| at % PAGE == 0 && reservation(at).is_some())
+}
+
+/// Views the title has unmapped that are still to be unmapped, by us: nothing
+/// notes them any more. A leaf lock: nothing is asked with it held.
+struct Leaving {
+    /// The addresses, and whether a thread unmaps that one now.
+    views: std::collections::HashMap<usize, bool, Fixed>,
+    /// What is done: a page's own placeholder, to be noted as one
+    /// ([`Physical::holes`]) by who holds [`super::PHYSICAL`] next.
+    holes: Vec<usize>,
+}
+
+static LEAVING: Mutex<Leaving> = Mutex::new(Leaving { views: std::collections::HashMap::with_hasher(Fixed), holes: Vec::new() });
+/// Something of [`LEAVING`] is done.
+static LEFT: Condvar = Condvar::new();
+/// How many are in [`LEAVING`] (the way out of those that find none).
+static LEAVES: AtomicUsize = AtomicUsize::new(0);
+
+/// A hasher that needs no keys made at run time (addresses of 64 KiB pages).
+#[derive(Clone, Copy, Default)]
+struct Fixed;
+
+struct FixedHasher(u64);
+
+impl std::hash::BuildHasher for Fixed {
+    type Hasher = FixedHasher;
+    fn build_hasher(&self) -> FixedHasher {
+        FixedHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FixedHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+fn leaving() -> std::sync::MutexGuard<'static, Leaving> {
+    LEAVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Unmaps the leaving view at `at` if nobody has: whether this thread did.
+fn leave_now(at: usize) -> bool {
+    match leaving().views.get_mut(&at) {
+        Some(begun) if !*begun => *begun = true,
+        _ => return false,
+    }
+    #[cfg(test)]
+    PAUSE_LEAVING.pass();
+    let own = unmap_view(at);
+    let mut l = leaving();
+    l.views.remove(&at);
+    if own {
+        l.holes.push(at);
+    }
+    LEAVES.fetch_sub(1, Ordering::Release);
+    drop(l);
+    LEFT.notify_all();
+    true
+}
+
+/// No view leaves `[base, base + len)` any more: those still to be unmapped
+/// there are, by this thread or by the one that does it now. And every
+/// placeholder left so, anywhere, is noted. With [`super::PHYSICAL`] held.
+fn settle(physical: &mut Physical, base: usize, len: usize) {
+    if LEAVES.load(Ordering::Acquire) != 0 && len != 0 {
+        let (first, end) = (base - base % PAGE, base.saturating_add(len));
+        // (By the address for a few pages, by what leaves for many.)
+        let there = |l: &Leaving| {
+            if end - first <= 64 * PAGE {
+                (first..end).step_by(PAGE).find(|at| l.views.contains_key(at))
+            } else {
+                l.views.keys().copied().find(|at| (first..end).contains(at))
+            }
+        };
+        loop {
+            let mut l = leaving();
+            let Some(at) = there(&l) else { break };
+            if l.views.get(&at) == Some(&true) {
+                l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
+                drop(l);
+                continue;
+            }
+            drop(l);
+            if leave_now(at) {
+                count(16, 1);
+            }
+        }
+    }
+    let holes = std::mem::take(&mut leaving().holes);
+    for at in holes {
+        physical.holes.insert(at, PAGE);
+    }
+}
+
+/// What the threads beside the title are to do.
+#[derive(Clone, Copy)]
+enum Beside {
+    Map(usize),
+    Unmap(usize),
+}
+
+static BESIDE: (Mutex<VecDeque<Beside>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
+
+fn beside(work: &[Beside]) {
+    if work.is_empty() {
+        return;
+    }
+    static THREADS: std::sync::Once = std::sync::Once::new();
+    THREADS.call_once(|| {
+        for n in 0..2 {
+            let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(|| {
+                loop {
+                    let work = {
+                        let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(work) = queue.pop_front() {
+                                break work;
+                            }
+                            queue = BESIDE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match work {
+                        Beside::Map(page) => {
+                            // (Touched meanwhile, or changed again: nothing.)
+                            if table().get(&page).is_some_and(|e| !e.mapped && !e.busy) && map_now(page) {
+                                count(17, 1);
+                            }
+                        }
+                        Beside::Unmap(at) => {
+                            leave_now(at);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+    queue.extend(work);
+    MOST_BESIDE.fetch_max(queue.len() as u64, Ordering::Relaxed);
+    drop(queue);
+    BESIDE.1.notify_all();
+}
+
+/// The most there was to do beside the title since the line.
+static MOST_BESIDE: AtomicU64 = AtomicU64::new(0);
+
+/// The title's scattered maps since the line: calls, pages, nanoseconds in
+/// them, the longest call (whichever way they are done).
+pub(super) static SCATTERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The title's scattered maps of `wanted` (address, page number or 0), their
+/// system calls beside it ([`takes_scatter`]); false if a page is not the
+/// title's.
+pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
+    let (ok, slices) = slices_of(wanted);
+    for &(at, _) in wanted {
+        victory_gpu::title_memory_streamed(at, PAGE);
+    }
+    let _costed = super::Costed::begin(Some(wanted.len()));
+    let _busy = super::Busy::begin();
+    let mut physical = super::physical();
+    let changing = victory_gpu::title_memory_remapping();
+    let work = apply_aside(&mut physical, slices);
+    drop(changing);
+    drop(physical);
+    beside(&work);
+    ok
+}
+
+/// [`apply`] with no system call: what is to be made beside the title is
+/// returned. With [`super::PHYSICAL`] and the GPU side's change of mapping
+/// held.
+fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> Vec<Beside> {
+    hooks();
+    let mut last: BTreeMap<usize, Option<Slice>> = BTreeMap::new();
+    for (at, slice) in wanted {
+        last.insert(at, slice);
+    }
+    settle(physical, 0, 0);
+    let mut work: Vec<Beside> = Vec::new();
+    // The views of before: a page's own goes as the table's do; a larger one
+    // is cut here (it has to be mapped again around the page).
+    let mut gone: Vec<(usize, Slice)> = Vec::new();
+    for &at in last.keys() {
+        let there = physical.views.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0));
+        match there {
+            Some((base, PAGE)) if base == at => {
+                if let Some((_, slice)) = physical.views.remove(&at) {
+                    gone.push((at, slice));
+                }
+                physical.holes.remove(&at);
+            }
+            Some(_) => {
+                super::unmap(physical, at, PAGE);
+                count(7, 1);
+            }
+            None => {}
+        }
+    }
+    for (at, _) in &gone {
+        count(7, 1);
+        leaves(*at);
+    }
+    let mut changed: Vec<(usize, Option<Slice>, Option<Slice>)> = Vec::with_capacity(last.len());
+    {
+        let mut table = free_of(last.keys().copied());
+        CHANGING.set(true);
+        for (&at, want) in &last {
+            let before = table.get(&at);
+            if let (Some(e), Some(s)) = (before, want)
+                && std::sync::Arc::ptr_eq(&e.slice.section, &s.section)
+                && e.slice.index == s.index
+            {
+                count(1, 1);
+                continue;
+            }
+            let was_view = gone.iter().position(|g| g.0 == at);
+            let mut own = physical.holes.remove(&at) == Some(PAGE);
+            if let Some(e) = before {
+                own |= e.own;
+                if e.mapped {
+                    victory_gpu::title_memory_soft(at, PAGE, false);
+                    leaves(at);
+                    count(6, 1);
+                    own = false;
+                }
+            }
+            let old = match want {
+                Some(slice) => {
+                    table.insert(at, Entry { slice: slice.clone(), mapped: false, own, busy: false }).map(|e| e.slice)
+                }
+                None => {
+                    if own {
+                        physical.holes.insert(at, PAGE);
+                    }
+                    table.remove(&at).map(|e| e.slice)
+                }
+            };
+            let old = old.or_else(|| was_view.map(|i| gone[i].1.clone()));
+            if old.is_none() && want.is_none() {
+                continue;
+            }
+            victory_gpu::title_memory_soft(at, PAGE, want.is_some());
+            changed.push((at, old, want.clone()));
+        }
+        if !table.is_empty() {
+            ANY.store(true, Ordering::Release);
+        }
+        CHANGING.set(false);
+    }
+    // A page that shows another now and whose old view is still to be unmapped
+    // (by this call or an earlier one): the view first (no table lock held, and nobody maps the page meanwhile but
+    // who finds it settled: the entry is not told of yet, and a fault there
+    // meets the old view, not a fault).
+    for (at, _, want) in &changed {
+        if want.is_some() && leaving().views.contains_key(at) {
+            count(18, 1);
+            settle(physical, *at, PAGE);
+            if let Some(e) = table_mut().get_mut(at) {
+                e.own = physical.holes.remove(at) == Some(PAGE);
+            }
+        }
+    }
+    for (at, _) in leaving_now() {
+        work.push(Beside::Unmap(at));
+    }
+    if aside() == 1 {
+        work.extend(changed.iter().filter(|c| c.2.is_some()).map(|c| Beside::Map(c.0)));
+    }
+    count(0, changed.len() as u64);
+    count(14, changed.iter().filter(|c| c.2.is_some()).count() as u64);
+    // The notes, as for a mapping (`super::prepare`, `super::tell`); runs of
+    // addresses told at once, as their guards' lock is waited for each time.
+    {
+        let mut shown = super::shown_mut();
+        for (at, old, new) in &changed {
+            if let Some(old) = old {
+                shown.forget(*at, PAGE, old);
+            }
+            if let Some(new) = new {
+                shown.note(*at, PAGE, new);
+            }
+        }
+    }
+    for (at, n) in runs(changed.iter().map(|c| c.0)) {
+        victory_gpu::title_memory_unmapping(at, n * PAGE);
+    }
+    for (at, n) in runs(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0)) {
+        victory_gpu::title_memory_remapped(at, n * PAGE);
+    }
+    for (at, _, new) in changed {
+        if let Some(new) = new {
+            victory_gpu::title_memory_view(at, PAGE, new.section.handle as usize, (new.index * PAGE) as u64);
+        }
+    }
+    work
+}
+
+/// The runs of pages side by side of `pages`, in order.
+fn runs(pages: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for at in pages {
+        match out.last_mut() {
+            Some((start, n)) if *start + *n * PAGE == at => *n += 1,
+            _ => out.push((at, 1)),
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// What this call of [`apply_aside`] leaves to be unmapped.
+    static LEAVES_NOW: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The view at `at` is to be unmapped beside the title.
+fn leaves(at: usize) {
+    leaving().views.insert(at, false);
+    LEAVES.fetch_add(1, Ordering::Release);
+    LEAVES_NOW.with_borrow_mut(|l| l.push(at));
+    count(15, 1);
+}
+
+/// Of what this call left to be unmapped, what still is.
+fn leaving_now() -> Vec<(usize, bool)> {
+    let mine = LEAVES_NOW.with_borrow_mut(std::mem::take);
+    let l = leaving();
+    mine.into_iter().filter_map(|at| l.views.get(&at).map(|&begun| (at, begun))).collect()
+}
+
+/// The table, for a change of the pages `at`: none of them being mapped by
+/// another thread ([`Entry::busy`]).
+fn free_of(
+    at: impl Iterator<Item = usize> + Clone,
+) -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>> {
+    loop {
+        let table = table_mut();
+        if !at.clone().any(|at| table.get(&at).is_some_and(|e| e.busy)) {
+            return table;
+        }
+        drop(table);
+        std::thread::yield_now();
+    }
 }
 
 /// The title's reservations that can take physical pages (placeholders):
@@ -240,27 +662,30 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     Some(ok)
 }
 
+/// What each of `wanted` (address, page number or 0) is to show, and whether
+/// every page is the title's.
+fn slices_of(wanted: &[(usize, usize)]) -> (bool, Vec<(usize, Option<Slice>)>) {
+    let mut ok = true;
+    let table = super::page_table();
+    let slices = wanted
+        .iter()
+        .map(|&(at, page)| {
+            let slice = (page != 0).then(|| table.pages.get(&page).cloned()).flatten();
+            if page != 0 && slice.is_none() {
+                tracing::warn!(page, "a map of the title's: unknown page");
+                ok = false;
+            }
+            (at, slice)
+        })
+        .collect();
+    (ok, slices)
+}
+
 /// The title's maps of `wanted` (address, page number or 0) in the table
 /// (level 2, [`takes_title_maps`]); false if a page is not the title's.
 pub(super) fn title_maps(wanted: &[(usize, usize)]) -> bool {
     count(3, 1);
-    let mut ok = true;
-    let slices: Vec<(usize, Option<Slice>)> = {
-        let table = super::page_table();
-        wanted
-            .iter()
-            .map(|&(at, page)| {
-                let slice = (page != 0)
-                    .then(|| table.pages.get(&page).cloned())
-                    .flatten();
-                if page != 0 && slice.is_none() {
-                    tracing::warn!(page, "a map of the title's: unknown page");
-                    ok = false;
-                }
-                (at, slice)
-            })
-            .collect()
-    };
+    let (ok, slices) = slices_of(wanted);
     for &(at, _) in wanted {
         victory_gpu::title_memory_streamed(at, PAGE);
     }
@@ -287,6 +712,9 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
             order.push(at);
         }
     }
+    for &at in &order {
+        settle(physical, at, PAGE);
+    }
     // Views of before there go (one cut at a time: a view of many pages is
     // mapped again around them, as the title's own unmapping does).
     for &at in &order {
@@ -306,7 +734,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
     // What changes, with what was shown before (for the notes).
     let mut changed: Vec<(usize, Option<Slice>, Option<Slice>)> = Vec::with_capacity(order.len());
     {
-        let mut table = table_mut();
+        let mut table = free_of(order.iter().copied());
         CHANGING.set(true);
         for &at in &order {
             let want = last.remove(&at).flatten();
@@ -340,6 +768,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                             slice: slice.clone(),
                             mapped: false,
                             own,
+                            busy: false,
                         },
                     )
                     .map(|e| e.slice),
@@ -408,12 +837,20 @@ fn unmap_view(at: usize) -> bool {
 /// shows its pages, and pages a fault mapped are unmapped. With
 /// [`super::PHYSICAL`] (and the change of mapping, unless freed) held.
 pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
+    settle(physical, base, len);
     if !shows(base, len) {
         return;
     }
     let first = base - base % PAGE;
     let taken: Vec<(usize, Entry)> = {
-        let mut table = table_mut();
+        let mut table = loop {
+            let table = table_mut();
+            if !table.range(first..base + len).any(|(_, e)| e.busy) {
+                break table;
+            }
+            drop(table);
+            std::thread::yield_now();
+        };
         CHANGING.set(true);
         let at: Vec<usize> = table.range(first..base + len).map(|(&at, _)| at).collect();
         let taken = at
@@ -460,7 +897,7 @@ pub(super) fn freed(base: usize, len: usize) {
     } else {
         len
     };
-    if !shows(base, len) {
+    if !shows(base, len) && LEAVES.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut physical = super::physical();
@@ -489,30 +926,47 @@ pub(crate) fn before_kernel_write(at: usize, len: usize) {
 /// Maps the page at `page` as the table shows it, unless it is mapped:
 /// whether it is now.
 fn map_now(page: usize) -> bool {
-    let mut table = table_mut();
-    let Some(e) = table.get_mut(&page) else {
-        return false;
+    // The system calls with no lock held (a cut, a map, a commit: 0.2 ms and
+    // more at times, and our GPU side reads through the table 100,000 times a
+    // second), the entry marked: who would change it waits ([`free_of`]), and
+    // so does who wants it mapped too. Told to the GPU side before the mark
+    // goes: told after, a change made in between would be told first, and the
+    // page taken for mapped memory after it was unmapped.
+    let (slice, own) = loop {
+        let mut table = table_mut();
+        let Some(e) = table.get_mut(&page) else {
+            return false;
+        };
+        if e.mapped {
+            return true;
+        }
+        if !e.busy {
+            e.busy = true;
+            break (e.slice.clone(), e.own);
+        }
+        drop(table);
+        std::thread::yield_now();
     };
-    if e.mapped {
-        return true;
-    }
     // A cut and a map, retried once: another thread may be cutting the same
     // placeholder.
     CHANGING.set(true);
-    let done = super::show(page, PAGE, &e.slice, e.own) || super::show(page, PAGE, &e.slice, false);
+    let done = super::show(page, PAGE, &slice, own) || super::show(page, PAGE, &slice, false);
     CHANGING.set(false);
     if done {
-        e.mapped = true;
-        e.own = true;
-        let (section, offset) = (
-            e.slice.section.handle as usize,
-            (e.slice.index * PAGE) as u64,
-        );
-        drop(table);
+        #[cfg(test)]
+        PAUSE_MAPPING.pass();
         // Ordinary view memory from now on (guarded and asked as such), and
         // writable: the same bytes guarded at other views are looked at
         // again.
-        victory_gpu::title_memory_soft_mapped(page, PAGE, section, offset);
+        victory_gpu::title_memory_soft_mapped(page, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    }
+    let mut table = table_mut();
+    if let Some(e) = table.get_mut(&page) {
+        e.busy = false;
+        if done {
+            e.mapped = true;
+            e.own = true;
+        }
     }
     done
 }
@@ -633,7 +1087,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     if level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let n: [u64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let n: [u64; 19] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let [read, written, passed, told_elsewhere, through_other, gpu_only] = victory_gpu::soft_counts();
     let (pages, mapped) = {
         let table = table();
@@ -668,8 +1122,76 @@ pub(super) fn line(secs: f64) -> Option<String> {
         per(gpu_only),
         pages,
         mapped
-    ))
+    ) + &{
+        let [calls, scattered, ns, longest] = std::array::from_fn(|i| SCATTERED[i].swap(0, Ordering::Relaxed));
+        format!(
+            "; the title's scattered maps (VICTORY_SOFT_TITLE_MAPS={}): {:.1} calls of {:.0} pages, {:.2} ms in them, the longest {:.2} ms; {:.1} pages put in the table, \
+             {:.1} of them mapped beside it; {:.1} views left to be unmapped beside it, {:.1} of them unmapped in its call after all; {:.1} maps where the old view was still to go; \
+             at most {} to do beside it",
+            aside(),
+            per(calls),
+            per(scattered),
+            ns as f64 / 1e6 / secs,
+            longest as f64 / 1e6,
+            per(n[14]),
+            per(n[17]),
+            per(n[15]),
+            per(n[16]),
+            per(n[18]),
+            MOST_BESIDE.swap(0, Ordering::Relaxed),
+        )
+    })
 }
+
+/// Tests: a place a thread is held at until it is let on.
+#[cfg(test)]
+struct Pause(Mutex<(bool, u64)>, Condvar);
+
+#[cfg(test)]
+impl Pause {
+    const fn new() -> Pause {
+        Pause(Mutex::new((false, 0)), Condvar::new())
+    }
+    fn pass(&self) {
+        let mut held = self.0.lock().unwrap();
+        held.1 += 1;
+        self.1.notify_all();
+        while held.0 {
+            held = self.1.wait(held).unwrap();
+        }
+    }
+    /// Holds whoever comes by from now on, until [`Pause::let_on`] or what
+    /// this returns is dropped (a test that fails holds nobody for good).
+    fn hold(&'static self) -> Held {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = (true, 0);
+        Held(self)
+    }
+    /// Until one is held; false after a while.
+    fn reached(&self) -> bool {
+        let held = self.0.lock().unwrap();
+        let (held, _) = self.1.wait_timeout_while(held, std::time::Duration::from_secs(10), |h| h.1 == 0).unwrap();
+        held.1 != 0
+    }
+    fn let_on(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 = false;
+        self.1.notify_all();
+    }
+}
+
+#[cfg(test)]
+struct Held(&'static Pause);
+
+#[cfg(test)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.let_on();
+    }
+}
+
+#[cfg(test)]
+static PAUSE_MAPPING: Pause = Pause::new();
+#[cfg(test)]
+static PAUSE_LEAVING: Pause = Pause::new();
 
 #[cfg(test)]
 mod tests {
@@ -899,6 +1421,303 @@ mod tests {
             pool as *mut c_void
         );
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// The title's scattered maps, done beside it as `level` says, for as long
+    /// as this lives (on this thread).
+    struct Aside;
+    impl Aside {
+        fn of(level: u8) -> Aside {
+            ASIDE_IN_TEST.set(Some(level));
+            Aside
+        }
+    }
+    impl Drop for Aside {
+        fn drop(&mut self) {
+            ASIDE_IN_TEST.set(None);
+        }
+    }
+
+    fn scatter(at: usize, pages: &[usize]) {
+        let to: Vec<*mut c_void> = (0..pages.len()).map(|k| (at + k * PAGE) as *mut c_void).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), to.len(), pages.as_ptr()), 1);
+    }
+
+    fn within(what: impl Fn() -> bool) -> bool {
+        let began = std::time::Instant::now();
+        while began.elapsed().as_secs() < 10 {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// Whether `thread` is still at it a moment later.
+    fn waits<T>(thread: &std::thread::JoinHandle<T>) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        !thread.is_finished()
+    }
+
+    /// Scattered maps make no system call: what is mapped is read through the
+    /// table and mapped when touched; what is unmapped is told of nowhere at
+    /// once and unmapped beside the title; a copy takes a page from there.
+    #[test]
+    fn scattered_maps_are_made_when_touched() {
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(3);
+        let (cpu, heap) = (reserve(3), reserve(1));
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(&[*page], 0, &(40 + k as u64).to_le_bytes()));
+        }
+        scatter(cpu, &pages);
+        for k in 0..3 {
+            assert_eq!(state(cpu + k * PAGE), MEM_RESERVE);
+            assert_eq!(through_table(cpu + k * PAGE), Some(40 + k as u64));
+        }
+        assert!(physical().views.range(cpu..cpu + 3 * PAGE).next().is_none());
+        // SAFETY: the table shows it; the fault maps it.
+        assert_eq!(unsafe { word(cpu + PAGE).read_volatile() }, 41);
+        assert_eq!(mapped_at(cpu + PAGE), Some(true));
+        assert_eq!(state(cpu), MEM_RESERVE, "only the page touched");
+        assert!(map_now(cpu + PAGE), "mapped already");
+        // Writes into the pages are told at these addresses.
+        assert_eq!(shown_at(&pages[1..2], 0, 8), [(cpu + PAGE, 8)]);
+        assert_eq!(shown_at(&pages[..1], 0, 8), [(cpu, 8)]);
+        assert_eq!(copies(&[(heap as u64, cpu as u64, PAGE as u64)]), Some(true));
+        assert_eq!(through_table(heap), Some(40));
+        // The kernel writes: mapped first.
+        before_kernel_write(cpu + 2 * PAGE + 8, 8);
+        assert_eq!(state(cpu + 2 * PAGE), MEM_COMMIT);
+        // Unmapped, the thread beside held: gone from every note in the call.
+        let _held = PAUSE_LEAVING.hold();
+        scatter(cpu, &[0, 0, 0]);
+        assert!((0..3).all(|k| mapped_at(cpu + k * PAGE).is_none()));
+        assert!(shown_at(&pages[1..2], 0, 8).is_empty() && shown_at(&pages[2..], 0, 8).is_empty());
+        assert!(PAUSE_LEAVING.reached());
+        PAUSE_LEAVING.let_on();
+        assert!(within(|| (0..3).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        assert!(within(|| !leaving().views.keys().any(|at| (cpu..cpu + 3 * PAGE).contains(at))));
+        // And again, over placeholders of one page each.
+        scatter(cpu, &[pages[2], 0, pages[1]]);
+        // SAFETY: as above.
+        assert_eq!(unsafe { (word(cpu).read_volatile(), word(cpu + 2 * PAGE).read_volatile()) }, (42, 41));
+        scatter(cpu, &[0, 0, 0]);
+        assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// Done beside the title: mapped with nobody touching them.
+    #[test]
+    fn scattered_maps_are_made_beside_the_title() {
+        let _alone = alone();
+        let _aside = Aside::of(1);
+        let pages = allocate(4);
+        let cpu = reserve(4);
+        scatter(cpu, &pages);
+        assert!(within(|| (0..4).all(|k| mapped_at(cpu + k * PAGE) == Some(true) && state(cpu + k * PAGE) == MEM_COMMIT)));
+        // The same pages again: nothing changes.
+        scatter(cpu, &pages);
+        assert!((0..4).all(|k| mapped_at(cpu + k * PAGE) == Some(true)));
+        scatter(cpu, &[0; 4]);
+        assert!(within(|| (0..4).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// A map at an address whose old view is still to go waits for it, though
+    /// the thread that unmaps it is slow: the title never sees the old page
+    /// there. So does a map of another page over one that is mapped.
+    #[test]
+    fn a_scattered_map_waits_for_the_view_it_replaces() {
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(2);
+        let cpu = reserve(1);
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(&[*page], 0, &(70 + k as u64).to_le_bytes()));
+        }
+        scatter(cpu, &pages[..1]);
+        // SAFETY: the table shows it.
+        assert_eq!(unsafe { word(cpu).read_volatile() }, 70);
+        let _held = PAUSE_LEAVING.hold();
+        scatter(cpu, &[0]);
+        assert!(PAUSE_LEAVING.reached());
+        let second = pages[1];
+        let title = std::thread::spawn(move || {
+            let _aside = Aside::of(2);
+            scatter(cpu, &[second]);
+            // SAFETY: as above.
+            unsafe { word(cpu).read_volatile() }
+        });
+        let waited = waits(&title);
+        PAUSE_LEAVING.let_on();
+        assert_eq!(title.join().unwrap(), 71);
+        assert!(waited, "it went on with the old view there");
+        // Over a page mapped: in the call.
+        scatter(cpu, &pages[..1]);
+        // SAFETY: as above.
+        assert_eq!(unsafe { word(cpu).read_volatile() }, 70);
+        scatter(cpu, &[0]);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Every other way of mapping there waits for the old view too, and a
+    /// freed reservation has none left.
+    #[test]
+    fn what_maps_or_frees_there_waits_for_the_view_that_goes() {
+        if level() == 0 {
+            eprintln!("skipped: the table of streamed pages is off (VICTORY_SOFT_PAGES=1 runs it)");
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(2);
+        let cpu = reserve(2);
+        assert!(write_physical(&pages[1..], 0, &81u64.to_le_bytes()));
+        let touched = || {
+            scatter(cpu, &pages[..1]);
+            // SAFETY: the table shows it.
+            unsafe { word(cpu).write_volatile(80) };
+            let held = PAUSE_LEAVING.hold();
+            scatter(cpu, &[0]);
+            assert!(PAUSE_LEAVING.reached());
+            held
+        };
+        let held = touched();
+        let second = pages[1];
+        let title = std::thread::spawn(move || {
+            let at = cpu as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(at, 1, &second), at);
+            // SAFETY: mapped by the title.
+            unsafe { word(cpu).read_volatile() }
+        });
+        let waited = waits(&title);
+        PAUSE_LEAVING.let_on();
+        assert_eq!(title.join().unwrap(), 81);
+        assert!(waited);
+        assert_eq!(XMemMapPhysicalPages(cpu as *mut c_void, 1, std::ptr::null()), cpu as *mut c_void);
+        drop(held);
+        let _held = touched();
+        let title = std::thread::spawn(move || title_virtual_free(cpu as *mut c_void, 0, MEM_RELEASE));
+        let waited = waits(&title);
+        PAUSE_LEAVING.let_on();
+        title.join().unwrap();
+        assert!(waited);
+        assert!(!leaving().views.keys().any(|at| (cpu..cpu + 2 * PAGE).contains(at)));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A page being mapped by a fault is not changed meanwhile: a change told
+    /// before that mapping is would leave the GPU side taking the page for
+    /// mapped memory after it was unmapped.
+    #[test]
+    fn a_page_being_mapped_is_not_changed_until_it_is_told() {
+        let _alone = alone();
+        let pages = allocate(2);
+        let (pool, heap) = (reserve(2), reserve(1));
+        scatter(pool, &pages);
+        for k in 0..2 {
+            // SAFETY: mapped read-write.
+            unsafe { word(pool + k * PAGE).write(90 + k as u64) };
+        }
+        assert_eq!(copies(&[(heap as u64, pool as u64, PAGE as u64)]), Some(true));
+        let _held = PAUSE_MAPPING.hold();
+        // SAFETY: the table shows it.
+        let toucher = std::thread::spawn(move || unsafe { word(heap).read_volatile() });
+        assert!(PAUSE_MAPPING.reached());
+        let changer = std::thread::spawn(move || copies(&[(heap as u64, (pool + PAGE) as u64, PAGE as u64)]));
+        let waited = waits(&changer);
+        PAUSE_MAPPING.let_on();
+        assert_eq!(changer.join().unwrap(), Some(true));
+        assert!(matches!(toucher.join().unwrap(), 90 | 91));
+        assert!(waited, "changed while it was being mapped");
+        // (The toucher's read may have come after the change: mapped then.)
+        // SAFETY: as above.
+        assert_eq!(unsafe { word(heap).read_volatile() }, 91);
+        assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
+        scatter(pool, &[0, 0]);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// The title maps, writes, reads, and unmaps pages while threads beside it
+    /// map and unmap and others read the pages: what it reads where it mapped
+    /// a page is what it wrote into that page, always.
+    #[test]
+    fn what_the_title_reads_is_the_page_it_mapped() {
+        let _alone = alone();
+        const N: usize = 24;
+        let pages = allocate(N);
+        let cpu = reserve(N);
+        for level in [1, 2] {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (stop, pages) = (stop.clone(), pages.clone());
+                    std::thread::spawn(move || {
+                        let mut n = 0u64;
+                        while !stop.load(Ordering::Relaxed) {
+                            for k in 0..N {
+                                n += u64::from(through_table(cpu + k * PAGE).is_some());
+                                n += shown_at(&pages[k..k + 1], 0, 8).len() as u64;
+                            }
+                        }
+                        n
+                    })
+                })
+                .collect();
+            let _aside = Aside::of(level);
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as usize
+            };
+            // What each address shows (an index of `pages`), what each page holds.
+            let (mut at, mut holds) = (vec![None; N], vec![0u64; N]);
+            for page in &pages {
+                assert!(write_physical(&[*page], 0, &0u64.to_le_bytes()));
+            }
+            let began = std::time::Instant::now();
+            let mut rounds = 0;
+            while began.elapsed().as_millis() < 700 {
+                let (k, p) = (next() % N, next() % N);
+                match next() % 4 {
+                    0 if at[k].is_some() => {
+                        scatter(cpu + k * PAGE, &[0]);
+                        at[k] = None;
+                    }
+                    // (A page at two addresses at once is allowed too.)
+                    _ => {
+                        scatter(cpu + k * PAGE, &[pages[p]]);
+                        at[k] = Some(p);
+                    }
+                }
+                let j = next() % N;
+                if let Some(p) = at[j] {
+                    // SAFETY: the table shows it, or it is mapped.
+                    let seen = unsafe { word(cpu + j * PAGE).read_volatile() };
+                    assert_eq!(seen, holds[p], "round {rounds}, address {j}");
+                    holds[p] = next() as u64;
+                    // SAFETY: as above.
+                    unsafe { word(cpu + j * PAGE).write_volatile(holds[p]) };
+                }
+                rounds += 1;
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(readers.into_iter().map(|r| r.join().unwrap()).sum::<u64>() > 0 && rounds > 50, "{rounds}");
+            scatter(cpu, &[0; N]);
+            assert!(within(|| (0..N).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        }
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn runs_are_pages_side_by_side() {
+        assert_eq!(runs([1, 2, 3, 5, 7, 8].map(|k| k * PAGE).into_iter()), [(PAGE, 3), (5 * PAGE, 1), (7 * PAGE, 2)]);
+        assert!(runs(std::iter::empty()).is_empty());
     }
 
     /// What a page costs in the table: copies of 2,048 pages over each other,

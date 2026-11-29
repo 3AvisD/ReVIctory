@@ -1385,6 +1385,27 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    let began = std::time::Instant::now();
+    let done = map_scattered(addresses, n, pages);
+    let ns = began.elapsed().as_nanos() as u64;
+    for (count, n) in soft::SCATTERED.iter().zip([1, n as u64, ns]) {
+        count.fetch_add(n, Ordering::Relaxed);
+    }
+    soft::SCATTERED[3].fetch_max(ns, Ordering::Relaxed);
+    done
+}
+
+/// [`XMemMapPhysicalPagesScatter`], counted.
+fn map_scattered(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
+    if n > 0 && soft::aside() > 0 {
+        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        let wanted: Vec<(usize, usize)> = (0..n)
+            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+            .collect();
+        if soft::takes_scatter(wanted.iter().map(|w| w.0)) {
+            return soft::scatter_aside(&wanted).into();
+        }
+    }
     if soft::level() >= 2 {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let wanted: Vec<(usize, usize)> = (0..n)
