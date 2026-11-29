@@ -798,6 +798,14 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        // What is left to the CPU reads what a copy at its place puts into
+        // title memory only when it lands.
+        if place::steps_wait() && does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            let here: std::collections::HashSet<(usize, usize)> = chosen.iter().map(|&(i, _)| steps[i]).collect();
+            if place::read_by_but(runs, written, |list, i| here.contains(&(std::ptr::from_ref(list) as usize, i))) {
+                return Err("a step left to the CPU reads what a copy at its place writes");
+            }
+        }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();

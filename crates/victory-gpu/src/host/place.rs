@@ -269,6 +269,26 @@ impl NotTaken {
 /// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
 /// before.)
 pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+    read_by_but(runs, written, |_, _| false)
+}
+
+/// Whether what is done on the card for a submission in front of its lists
+/// ([`card_steps`]) leaves the wait that its copies at their place are due
+/// ([`read_by`]) to the CPU's steps that remain (`VICTORY_PLACED_STEPS`, on;
+/// `0`: such a submission waits for nothing, as before).
+///
+/// A fill that the flights are in the way of is done on the card, and with
+/// that the submission went on without a wait of any kind. What is done on
+/// the card is only compared with what a copy at its place reads and writes,
+/// not the steps left to the CPU: of a copy whose source a flight writes, and
+/// whose destination none does, a fill, a texture or a step of ours behind it
+/// read the destination in title memory, which takes the copy when it lands.
+pub(super) fn steps_wait() -> bool {
+    crate::toggled!("VICTORY_PLACED_STEPS")
+}
+
+/// [`read_by`] without the steps `done` elsewhere (the list, the place in it).
+pub(super) fn read_by_but(runs: &[&HostList], written: &[(usize, usize)], done: impl Fn(&HostList, usize) -> bool) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -287,7 +307,10 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
         }
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| {
+        list.deferred().copies.iter().enumerate().any(|(i, step)| {
+            if done(list, i) {
+                return false;
+            }
             // What reads, by kind ([`READERS`]).
             let (read, kind) = match step {
                 Step::Placed(p) => {
