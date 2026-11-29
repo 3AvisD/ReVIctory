@@ -402,6 +402,37 @@ pub(crate) struct Excess {
     pub(crate) without: u64,
 }
 
+/// How long what a look finds of a copy must stand for another look to act
+/// on it ([`settled`]), and after which it is forgotten unless found again.
+const SETTLED_MS: u64 = 1_000;
+const FORGET_MS: u64 = 30_000;
+
+/// Of the copies `found` with levels the title let go of, each with the first
+/// level it still views, those found so by an earlier look at least
+/// [`SETTLED_MS`] before `now` (ms), with the same level; `seen` keeps since
+/// when.
+pub(crate) fn settled(
+    seen: &mut std::collections::HashMap<usize, (u32, u64)>,
+    found: &[(Excess, u32)],
+    now: u64,
+) -> Vec<Excess> {
+    seen.retain(|_, &mut (_, since)| now.saturating_sub(since) < FORGET_MS);
+    let mut out = Vec::new();
+    for &(excess, base) in found {
+        match seen.get(&excess.at) {
+            Some(&(was, since)) if was == base => {
+                if now.saturating_sub(since) >= SETTLED_MS {
+                    out.push(excess);
+                }
+            }
+            _ => {
+                seen.insert(excess.at, (base, now));
+            }
+        }
+    }
+    out
+}
+
 /// Which copies a slot or a list holds are made again without the levels the
 /// title let go of, over the policy's line: those that give back the most
 /// first, until `most` bytes are given back or the new copies come to
@@ -862,6 +893,11 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         if let Some(line) = crate::ledger::line() {
             tracing::info!("{line}");
         }
+        let [waits, us, longest] = crate::resource::TEXTURES_WAITED.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "the table of title textures (the sweep's looks hold it, a texture made or released takes it), since the start: waited for {waits} times, {} ms in all, the longest {longest} us",
+            us / 1000
+        );
         tracing::info!(
             "buffers of ours given back as nothing needed them for {} s (VICTORY_TRIM_IDLE={}), since the start: {} MB of the card's memory, {} MB of the PC's; alive now of what views in another format are copied through: {} in {} buffers, of small textures placed at 64 KiB: {}",
             TRIM_AFTER_MS / 1000,
@@ -898,6 +934,21 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn levels_are_given_up_when_two_looks_a_second_apart_agree() {
+        let mut seen = std::collections::HashMap::new();
+        let a = Excess { at: 1, bytes: 8, without: 2 };
+        let b = Excess { at: 2, bytes: 8, without: 2 };
+        assert_eq!(settled(&mut seen, &[(a, 1)], 10_000), []);
+        assert_eq!(settled(&mut seen, &[(a, 1), (b, 1)], 10_999), []);
+        assert_eq!(settled(&mut seen, &[(a, 1), (b, 1)], 11_000), [a]);
+        // Another level is another finding: from then on.
+        assert_eq!(settled(&mut seen, &[(b, 2)], 12_000), []);
+        assert_eq!(settled(&mut seen, &[(b, 2)], 13_000), [b]);
+        // Found long ago is found no more.
+        assert_eq!(settled(&mut seen, &[(a, 1)], 50_000), []);
+    }
 
     /// What new textures are admitted up to must lie above what the sweep
     /// drains to, whatever is set and whatever is kept for targets (256 MB

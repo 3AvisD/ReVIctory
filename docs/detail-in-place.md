@@ -55,7 +55,7 @@ class's flags) is inferred from the branches, not seen at run time.
 | A view is not shown before all its levels' memory is mapped (500 ms at most) | `VICTORY_WHOLE_LEVELS_MS` | on |
 | A submission waits up to 1 ms a frame for uploads on their way | `VICTORY_TEXTURES_LAND_US` | on |
 | A slot with nothing to show shows gray, not black | `VICTORY_WAIT_STANDIN` | on |
-| A copy the title dropped levels of is made again without them | `VICTORY_VRAM_TITLE_FREES` | on |
+| A copy the title dropped levels of is made again without them (two looks a second apart agree; the slots keep the old one until the new is filled) | `VICTORY_VRAM_TITLE_FREES` | on |
 | Levels given tile by tile | `VICTORY_LEVELS_ON_DEMAND=1` | off |
 
 What is left of the empty moment after these: a texture the card has no copy

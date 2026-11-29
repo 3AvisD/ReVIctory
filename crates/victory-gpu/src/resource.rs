@@ -1700,8 +1700,36 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
-    TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Ok(all) = TEXTURES.try_lock() {
+        return all;
+    }
+    let began = std::time::Instant::now();
+    let all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let us = began.elapsed().as_micros() as u64;
+    TEXTURES_WAITED[0].fetch_add(1, Relaxed);
+    TEXTURES_WAITED[1].fetch_add(us, Relaxed);
+    TEXTURES_WAITED[2].fetch_max(us, Relaxed);
+    all
 }
+
+/// Since the start: how often [`textures`] was waited for (a thread that made
+/// or released a texture while the sweep looked, or the sweep itself), the
+/// microseconds, the longest.
+#[cfg(windows)]
+pub(crate) static TEXTURES_WAITED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// How many textures one hold of [`textures`] looks at in the sweep's looks
+/// that ask the system about each ([`shrink_held`] and others): some tens of
+/// microseconds, after which a thread that makes or releases a texture gets
+/// in. What makes the raw addresses in the table safe to read is that a
+/// texture leaves it, under this lock, before it is freed (`Drop for
+/// Resource`): so an address is followed only under the lock it was found (or
+/// found again) under, and no reference is kept over letting go. An address
+/// may by then be another texture's: what was found of the one before is
+/// asked again.
+#[cfg(windows)]
+const LOOK_AT_ONCE: usize = 64;
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
@@ -2655,6 +2683,14 @@ fn title_backing(r: &Resource, host: &HostTexture) -> crate::vram::Backing {
     crate::vram::backing(bytes, mapped, changed, r.host.used.load(Relaxed) >> 32)
 }
 
+/// Tests: the host copy `this` has now, by its address, if it has one.
+#[cfg(all(test, windows))]
+pub(crate) fn host_copy_if_made(this: This) -> Option<usize> {
+    use windows::core::Interface;
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map(|(host, _)| host.texture.as_raw() as usize)
+}
+
 /// The levels of `host`, the copy of placed texture `r`, that the title let
 /// go of: the first level it still views in a slot shaders pick by index,
 /// if that is later than the copy's first and the memory of the copy's first
@@ -2684,11 +2720,19 @@ fn title_excess(r: &Resource, host: &HostTexture) -> Option<(u32, u64)> {
 /// levels the title let go of ([`title_excess`], `crate::vram::shrink_order`):
 /// at most `most` bytes given back and a block's bytes made each half second,
 /// replaced as a copy with more levels is ([`want_level`]), and the slots
-/// show the old one until the new one has been filled. The textures are
-/// looked at in turns, for two milliseconds a look (on the sweep's thread).
+/// show the old one until the new one has been filled (a slot's descriptor
+/// and what it keeps are not touched here: the slot is only looked at again,
+/// [`crate::descriptor::host::remapped`]). The textures are looked at in
+/// turns, for two milliseconds a look (on the sweep's thread), the table's
+/// lock let go every [`LOOK_AT_ONCE`]; and a copy is made again only when two
+/// looks a second or more apart find the same ([`crate::vram::settled`]): a
+/// texture the title moves has its old place unmapped in part for a frame or
+/// two while a slot may still name it, and one let go for a moment comes back.
 #[cfg(windows)]
-fn shrink_held(all: &std::collections::BTreeSet<usize>, most: u64) {
+pub(crate) fn shrink_held(most: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (u32, u64)>>> =
+        std::sync::LazyLock::new(Default::default);
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now = crate::host::now_ms();
@@ -2696,21 +2740,15 @@ fn shrink_held(all: &std::collections::BTreeSet<usize>, most: u64) {
     if now < last + 500 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    let began = std::time::Instant::now();
-    let mut copies: Vec<crate::vram::Excess> = Vec::new();
-    let mut next = 0;
-    for (n, &at) in all.range(FROM.load(Relaxed)..).enumerate() {
-        if n % 64 == 63 && began.elapsed().as_micros() > 2_000 {
-            next = at;
-            break;
-        }
+    let mut found: Vec<(crate::vram::Excess, u32)> = Vec::new();
+    look_at(&FROM, 2_000, |at| {
         // SAFETY: as in `let_go_idle` (the table's lock is held).
         let r = unsafe { &*(at as *const Resource) };
         if r.host.used.load(Relaxed) == 0 || !fills(&r.desc) || !r.host.placed.load(Relaxed) {
-            continue;
+            return;
         }
-        let Ok(made) = r.host.made.try_lock() else { continue };
-        let Some((host, _)) = made.as_ref() else { continue };
+        let Ok(made) = r.host.made.try_lock() else { return };
+        let Some((host, _)) = made.as_ref() else { return };
         // (Too small to be worth it, made level by level, or not from title
         // memory alone.)
         if host.bytes < 64 << 10
@@ -2719,15 +2757,23 @@ fn shrink_held(all: &std::collections::BTreeSet<usize>, most: u64) {
             || host.prefill.lock().is_ok_and(|p| p.is_some())
             || host.prefilled.load(Relaxed) > 0
         {
-            continue;
+            return;
         }
-        if let Some((_, without)) = title_excess(r, host) {
-            copies.push(crate::vram::Excess { at, bytes: host.bytes, without });
+        if let Some((base, without)) = title_excess(r, host) {
+            found.push((crate::vram::Excess { at, bytes: host.bytes, without }, base));
         }
-    }
-    FROM.store(next, Relaxed);
+    });
+    let copies: Vec<crate::vram::Excess> = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        crate::vram::settled(&mut seen, &found, now)
+    };
     let mut due: Vec<(u64, u64)> = Vec::new();
     for at in crate::vram::shrink_order(&copies, most, crate::pool::block_bytes()) {
+        // (Each under the lock anew, and only what the table still has.)
+        let all = textures();
+        if !all.contains(&at) {
+            continue;
+        }
         // SAFETY: as above.
         let r = unsafe { &*(at as *const Resource) };
         if alias_of(at as This).is_some() {
@@ -2752,6 +2798,36 @@ fn shrink_held(all: &std::collections::BTreeSet<usize>, most: u64) {
     }
 }
 
+/// Runs `each` on the textures of the table from `from` on, its lock held
+/// for [`LOOK_AT_ONCE`] at a time, until all have been looked at or `us`
+/// microseconds have passed: where the next call begins is left in `from`.
+/// True: all have been, the next call begins anew.
+#[cfg(windows)]
+fn look_at(from: &std::sync::atomic::AtomicUsize, us: u128, mut each: impl FnMut(usize)) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = std::time::Instant::now();
+    let mut at = from.load(Relaxed);
+    loop {
+        {
+            let all = textures();
+            let mut looked = 0;
+            for &texture in all.range(at..).take(LOOK_AT_ONCE) {
+                each(texture);
+                at = texture + 1;
+                looked += 1;
+            }
+            if looked < LOOK_AT_ONCE {
+                from.store(0, Relaxed);
+                return true;
+            }
+        }
+        if began.elapsed().as_micros() > us {
+            from.store(at, Relaxed);
+            return false;
+        }
+    }
+}
+
 /// Diagnostics: what the host copies of placed textures hold that the title
 /// does not have any more, by what it is and whether a slot or a list holds
 /// the copy (`VICTORY_VRAM_TITLE_CENSUS`, on in diagnostics builds): the
@@ -2759,12 +2835,11 @@ fn shrink_held(all: &std::collections::BTreeSet<usize>, most: u64) {
 /// textures are looked at in turns, for two milliseconds a sweep; a line
 /// is said each time all have been.
 #[cfg(all(windows, feature = "diagnostics"))]
-fn title_census(all: &std::collections::BTreeSet<usize>) {
+fn title_census() {
     use crate::vram::Backing;
     use std::sync::atomic::Ordering::Relaxed;
     #[derive(Default)]
     struct Census {
-        from: usize,
         began: u64,
         /// Copies and their bytes; of them held by a slot or a list.
         all: [u64; 4],
@@ -2779,25 +2854,20 @@ fn title_census(all: &std::collections::BTreeSet<usize>) {
         nowhere: [u64; 2],
     }
     static CENSUS: std::sync::Mutex<Option<Census>> = std::sync::Mutex::new(None);
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if !crate::toggled!("VICTORY_VRAM_TITLE_CENSUS") {
         return;
     }
     let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     let c = guard.get_or_insert_with(|| Census { began: crate::host::now_ms(), ..Census::default() });
-    let began = std::time::Instant::now();
-    let mut next = 0;
-    for (n, &at) in all.range(c.from..).enumerate() {
-        if n % 64 == 63 && began.elapsed().as_micros() > 2_000 {
-            next = at;
-            break;
-        }
+    let whole = look_at(&FROM, 2_000, |at| {
         // SAFETY: as in `let_go_idle` (the table's lock is held).
         let r = unsafe { &*(at as *const Resource) };
         if r.host.used.load(Relaxed) == 0 || !fills(&r.desc) || !r.host.placed.load(Relaxed) {
-            continue;
+            return;
         }
-        let Ok(made) = r.host.made.try_lock() else { continue };
-        let Some((host, _)) = made.as_ref() else { continue };
+        let Ok(made) = r.host.made.try_lock() else { return };
+        let Some((host, _)) = made.as_ref() else { return };
         let held = std::sync::Arc::strong_count(host) > 1 || crate::host::references(&host.texture) > 1;
         let of_held = |bytes: u64| if held { bytes } else { 0 };
         for (sum, add) in c.all.iter_mut().zip([1, host.bytes, u64::from(held), of_held(host.bytes)]) {
@@ -2829,9 +2899,8 @@ fn title_census(all: &std::collections::BTreeSet<usize>) {
             }
             Some(_) => {}
         }
-    }
-    c.from = next;
-    if next != 0 {
+    });
+    if !whole {
         return;
     }
     let Some(c) = guard.take() else { return };
@@ -2973,23 +3042,21 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one; `given`: what they gave back as the limit counts.
     let (mut went, mut bytes, mut given, mut first) = (0u64, 0u64, 0u64, None);
-    let all = textures();
     // With a limit, the longest idle first; over the policy's line, in its
     // order, with what each gives back.
     let title = drain && crate::vram::title_frees();
     #[cfg(feature = "diagnostics")]
-    title_census(&all);
+    title_census();
     if title && !empties_only {
-        shrink_held(&all, most);
+        shrink_held(most);
     }
+    let mut all = textures();
     let mut by_age: Vec<(usize, Option<u64>)> = Vec::new();
     let mut as_backed: std::collections::HashMap<usize, crate::vram::Backing> = std::collections::HashMap::new();
     if most != u64::MAX && most > 0 {
         let mut idle: Vec<crate::vram::Candidate> = Vec::new();
-        // What the title has of each is asked for at most so long (the sweep
-        // runs on the submitting thread); those past it count as held.
-        const ASK_US: u128 = 3_000;
-        let (asking, mut asked) = (std::time::Instant::now(), true);
+        // Those to ask about, of `idle`.
+        let mut ask_of: Vec<usize> = Vec::new();
         let now = crate::host::moment() & 0xffff_ffff;
         for &at in all.iter() {
             // SAFETY: as below.
@@ -3013,14 +3080,12 @@ pub(crate) fn let_go_idle() {
                         Some((host, _)) => {
                             let ask = title
                                 && !empties_only
-                                && asked
                                 && std::sync::Arc::strong_count(host) == 1
                                 && crate::host::references(&host.texture) == 1;
-                            let backing = if ask { title_backing(r, host) } else { crate::vram::Backing::Held };
-                            if idle.len() % 64 == 63 {
-                                asked = asking.elapsed().as_micros() < ASK_US;
+                            if ask {
+                                ask_of.push(idle.len());
                             }
-                            (crate::pool::block_of(&host.texture), host.bytes, backing)
+                            (crate::pool::block_of(&host.texture), host.bytes, crate::vram::Backing::Held)
                         }
                         None => continue,
                     }
@@ -3030,6 +3095,32 @@ pub(crate) fn let_go_idle() {
                 let unused = now.saturating_sub(used & 0xffff_ffff);
                 idle.push(crate::vram::Candidate { at, block, bytes, idle: unused, backing });
             }
+        }
+        // What the title has of each is asked for at most so long (the sweep
+        // runs on the submitting thread); those past it count as held. The
+        // table's lock is let go in between ([`LOOK_AT_ONCE`]).
+        const ASK_US: u128 = 3_000;
+        if !ask_of.is_empty() {
+            drop(all);
+            let asking = std::time::Instant::now();
+            for some in ask_of.chunks(LOOK_AT_ONCE) {
+                if asking.elapsed().as_micros() >= ASK_US {
+                    break;
+                }
+                let all = textures();
+                for &i in some {
+                    let c = &mut idle[i];
+                    if !all.contains(&c.at) {
+                        continue;
+                    }
+                    // SAFETY: as below.
+                    let r = unsafe { &*(c.at as *const Resource) };
+                    if let Some((host, _)) = r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                        c.backing = title_backing(r, host);
+                    }
+                }
+            }
+            all = textures();
         }
         if drain {
             let live = crate::pool::live_by_block();
@@ -3067,6 +3158,10 @@ pub(crate) fn let_go_idle() {
         looked += 1;
         if part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        }
+        // (The lock was let go since the candidates were gathered.)
+        if gives.is_some() && !all.contains(&at) {
+            continue;
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
