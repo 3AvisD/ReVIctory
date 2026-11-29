@@ -691,18 +691,52 @@ fn leaving_now() -> Vec<usize> {
     mine.into_iter().filter(|at| l.views.contains_key(at)).collect()
 }
 
+/// A wait for another thread, with locks held that others wait for: named once
+/// it takes 100 ms, so that a hang says what it is.
+struct Slow {
+    since: std::time::Instant,
+    said: bool,
+    what: &'static str,
+}
+
+/// Waits that took that long, for the tests.
+static SLOW: AtomicU64 = AtomicU64::new(0);
+
+impl Slow {
+    fn new(what: &'static str) -> Slow {
+        Slow { since: std::time::Instant::now(), said: false, what }
+    }
+
+    /// Gives the other thread a turn.
+    fn turn(&mut self, at: usize) {
+        if !self.said && self.since.elapsed().as_millis() >= 100 {
+            self.said = true;
+            let n = SLOW.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(
+                n,
+                at = format_args!("{at:#x}"),
+                mapping = MAPPING_NOW.load(Ordering::SeqCst),
+                "{}: has waited for 100 ms for a thread that maps a page, the page lock and the change of mapping held maybe; it goes on waiting",
+                self.what
+            );
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// The table, for a change of the pages `at`: none of them being mapped by
 /// another thread ([`Entry::busy`]).
 fn free_of(
     at: impl Iterator<Item = usize> + Clone,
 ) -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>> {
+    let mut slow = Slow::new("a change of the table");
     loop {
         let table = table_mut();
-        if !at.clone().any(|at| table.get(&at).is_some_and(|e| e.busy)) {
+        let Some(busy) = at.clone().find(|at| table.get(at).is_some_and(|e| e.busy)) else {
             return table;
-        }
+        };
         drop(table);
-        std::thread::yield_now();
+        slow.turn(busy);
     }
 }
 
@@ -1098,13 +1132,14 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
     }
     let first = base - base % PAGE;
     let taken: Vec<(usize, Entry)> = {
+        let mut slow = Slow::new("pages taken out of the table");
         let mut table = loop {
             let table = table_mut();
-            if !table.range(first..base + len).any(|(_, e)| e.busy) {
+            let Some(busy) = table.range(first..base + len).find(|(_, e)| e.busy).map(|(&at, _)| at) else {
                 break table;
-            }
+            };
             drop(table);
-            std::thread::yield_now();
+            slow.turn(busy);
         };
         CHANGING.set(true);
         let at: Vec<usize> = table.range(first..base + len).map(|(&at, _)| at).collect();
@@ -1320,6 +1355,7 @@ static MAPPING_NOW: AtomicUsize = AtomicUsize::new(0);
 /// when a page is shown at one more address, is written with nobody knowing
 /// that it is seen there too.
 fn told_mapped(at: usize, n: usize) {
+    let mut slow = Slow::new("the telling of a change of the table");
     while MAPPING_NOW.load(Ordering::SeqCst) != 0 {
         let slices: Vec<Slice> =
             table().range(at..at + n * PAGE).map(|(_, e)| e.slice.clone()).collect();
@@ -1329,12 +1365,10 @@ fn told_mapped(at: usize, n: usize) {
         };
         let busy = {
             let table = table();
-            others.iter().any(|at| table.get(at).is_some_and(|e| e.busy))
+            others.iter().copied().find(|at| table.get(at).is_some_and(|e| e.busy))
         };
-        if !busy {
-            return;
-        }
-        std::thread::yield_now();
+        let Some(busy) = busy else { return };
+        slow.turn(busy);
     }
 }
 
@@ -1347,6 +1381,7 @@ fn map_now(page: usize) -> bool {
     // so does who wants it mapped too. Told to the GPU side before the mark
     // goes: told after, a change made in between would be told first, and the
     // page taken for mapped memory after it was unmapped.
+    let mut slow = Slow::new("the mapping of a page");
     let (slice, own, mut mapping) = loop {
         let mut table = table_mut();
         let Some(e) = table.get_mut(&page) else {
@@ -1361,7 +1396,7 @@ fn map_now(page: usize) -> bool {
             break (e.slice.clone(), e.own, Mapping { page, done: false });
         }
         drop(table);
-        std::thread::yield_now();
+        slow.turn(page);
     };
     // A view before it that could not be unmapped: once more.
     if LEAVES.load(Ordering::Acquire) != 0 && leaving().views.get(&page).is_some_and(|left| left.stays) {
@@ -2643,7 +2678,9 @@ mod tests {
         let toucher = std::thread::spawn(move || unsafe { word(heap).read_volatile() });
         assert!(PAUSE_MAPPING.reached());
         let changer = std::thread::spawn(move || copies(&[(heap as u64, (pool + PAGE) as u64, PAGE as u64)]));
+        let said = SLOW.load(Ordering::Relaxed);
         let waited = waits(&changer);
+        assert!(within(|| SLOW.load(Ordering::Relaxed) > said), "a wait that long names itself");
         PAUSE_MAPPING.let_on();
         assert_eq!(changer.join().unwrap(), Some(true));
         assert!(matches!(toucher.join().unwrap(), 90 | 91));
