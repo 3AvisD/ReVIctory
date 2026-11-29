@@ -57,10 +57,13 @@ const FAST: Set = &[
 ];
 const FAST_SOFT: Set =
     &[("VICTORY_INDIRECT_BATCH_WIDE", "1"), ("VICTORY_CLAMP_SCAN", "1"), ("VICTORY_JOIN_SEND", "1")];
+/// The script's `-Cbv` and `-Memory`, which the launcher does not offer.
+#[cfg(test)]
 const CBV: Set = &[("VICTORY_PORT_CBV", "1")];
 const STREAM: Set = &[("VICTORY_TITLE_STREAM_RING", "32"), ("VICTORY_TITLE_TEX_JOB_CAPS", "2")];
 const SOFT: Set =
     &[("VICTORY_SOFT_PAGES", "1"), ("VICTORY_SOFT_TITLE_MAPS", "2"), ("VICTORY_SOFT_WRITE_PAGES", "1")];
+#[cfg(test)]
 const MEMORY: Set = &[("VICTORY_POOL_BLOCK_MB", "32"), ("VICTORY_POOL_EVACUATE", "1")];
 /// Of a diagnostics build, with and without the fast set.
 const DRED: &str = "VICTORY_D3D12_DRED";
@@ -82,8 +85,6 @@ pub(super) struct Choices {
     pub fast: bool,
     pub stream: bool,
     pub soft: bool,
-    pub cbv: bool,
-    pub memory: bool,
     pub log: bool,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
@@ -115,8 +116,6 @@ impl Default for Choices {
             fast: true,
             stream: true,
             soft: true,
-            cbv: false,
-            memory: false,
             log: true,
             prepare: false,
             extra: String::new(),
@@ -157,8 +156,6 @@ impl Choices {
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
-        c.cbv = on("cbv", c.cbv);
-        c.memory = on("memory", c.memory);
         c.log = on("log", c.log);
         c.prepare = on("prepare", c.prepare);
         if let Some(profile) = menu.get("fsr_profile") {
@@ -184,8 +181,6 @@ impl Choices {
             ("fast", bit(self.fast)),
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
-            ("cbv", bit(self.cbv)),
-            ("memory", bit(self.memory)),
             ("log", bit(self.log)),
             ("prepare", bit(self.prepare)),
             ("extra", self.extra.as_str()),
@@ -214,15 +209,11 @@ impl Choices {
         if self.borderless {
             put(BORDERLESS);
         }
-        let fast = self.fast || self.cbv;
-        if fast {
+        if self.fast {
             put(FAST);
             if self.soft {
                 put(FAST_SOFT);
             }
-        }
-        if self.cbv {
-            put(CBV);
         }
         if self.stream {
             put(STREAM);
@@ -230,15 +221,12 @@ impl Choices {
         if self.soft {
             put(SOFT);
         }
-        if self.memory {
-            put(MEMORY);
-        }
         if self.framegen && self.fsr != 0 {
             put(FRAMEGEN);
         }
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
         if diagnostics {
-            set(DRED, if fast { "faults" } else { "light" });
+            set(DRED, if self.fast { "faults" } else { "light" });
         }
         // (Named always, so what the menu saved for a next start does not
         // go before what is chosen here.)
@@ -256,7 +244,7 @@ impl Choices {
     }
 
     pub(super) fn safe(&self) -> bool {
-        !self.fast && !self.stream && !self.soft && !self.cbv
+        !self.fast && !self.stream && !self.soft
     }
 }
 
@@ -317,8 +305,6 @@ mod tests {
             fast: false,
             stream: false,
             soft: false,
-            cbv: true,
-            memory: true,
             log: false,
             prepare: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),

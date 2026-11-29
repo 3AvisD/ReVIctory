@@ -141,7 +141,7 @@ explained at the bottom; `Enter` plays, `Esc` closes.
 |---|---|
 | **Game** | Where the game is. Found by itself if `victory.exe` is in its folder |
 | **Picture** | Upscaler and profile, FSR version, frame generation and which FSR makes it, frame cap, Series X or S, borderless, ray tracing |
-| **Performance** | The fast renderer, larger streaming limits and software page table (all recommended), constant buffers in place, smaller texture blocks, the log |
+| **Performance** | The fast renderer, larger streaming limits and software page table (all recommended), the log |
 | **Safe settings**, **Defaults** | The first thing to try when something is wrong; everything as recommended |
 | **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
 | **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |

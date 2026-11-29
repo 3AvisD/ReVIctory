@@ -64,8 +64,6 @@ enum What {
     Fast,
     Stream,
     Soft,
-    Cbv,
-    Memory,
     Log,
     Prepare,
     Safe,
@@ -106,7 +104,7 @@ const fn button(what: What, label: &'static str, at: [i32; 4], help: &'static st
     Widget { what, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 23] = [
+const WIDGETS: [Widget; 21] = [
     step(What::Fsr, "Upscaler", 206, "AMD's PC upscaler in place of the game's own. Lower profiles free up the graphics card, not the processor."),
     step(What::FsrVersion, "FSR version", 244, "FSR 4 where the graphics card has it, or FSR 3.1. Can also be changed in game (F1)."),
     switch(What::Framegen, "Frame generation", 44, 284, "A frame made between each two of the game's. Needs the FSR upscaler. Can be switched in game (F1)."),
@@ -115,12 +113,10 @@ const WIDGETS: [Widget; 23] = [
     step(What::Console, "Console", 394, "The console the game believes it runs on: it picks its resolution and memory by it."),
     switch(What::Borderless, "Borderless full screen", 44, 434, "The picture over the whole screen, without a window frame."),
     switch(What::RayTracing, "Ray-traced lighting", 44, 464, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
-    switch(What::Fast, "Fast renderer", 488, 206, "The renderer settings measured to save time. Recommended."),
-    switch(What::Stream, "Larger streaming limits", 488, 236, "The game's streaming limits raised from the console's. Recommended."),
-    switch(What::Soft, "Software page table", 488, 266, "Streams through a page table of ours: no freezes while driving. Recommended."),
-    switch(What::Cbv, "Constant buffers in place", 488, 296, "Changes every shader: translate, then warm, before the first start with it."),
-    switch(What::Memory, "Smaller texture blocks", 488, 326, "Less graphics memory for the same textures."),
-    switch(What::Log, "Write a log", 488, 356, "A log of each run in the logs folder."),
+    switch(What::Fast, "Fast renderer", 488, 214, "The renderer settings measured to save time. Recommended."),
+    switch(What::Stream, "Larger streaming limits", 488, 256, "The game's streaming limits raised from the console's. Recommended."),
+    switch(What::Soft, "Software page table", 488, 298, "Streams through a page table of ours: no freezes while driving. Recommended."),
+    switch(What::Log, "Write a log", 488, 340, "A log of each run in the logs folder."),
     button(What::Safe, "Safe settings", [488, 396, 188, 34], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
     button(What::Defaults, "Defaults", [688, 396, 188, 34], "Everything as it is recommended. The game's place stays."),
     switch(What::Prepare, "Translate and warm before playing", 488, 454, "Does both before every start. Quick when there is nothing new."),
@@ -202,8 +198,6 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Fast => &mut c.fast,
         What::Stream => &mut c.stream,
         What::Soft => &mut c.soft,
-        What::Cbv => &mut c.cbv,
-        What::Memory => &mut c.memory,
         What::Log => &mut c.log,
         What::Prepare => &mut c.prepare,
         _ => return None,
@@ -509,7 +503,7 @@ fn act(window: HWND, what: What) {
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
-                (c.fast, c.stream, c.soft, c.cbv) = (false, false, false, false);
+                (c.fast, c.stream, c.soft) = (false, false, false);
             });
             return;
         }
