@@ -235,7 +235,7 @@ fn leave_now(at: usize) -> bool {
         _ => return false,
     }
     #[cfg(test)]
-    PAUSE_LEAVING.pass();
+    PAUSE_LEAVING.pass(at);
     let own = unmap_view(at);
     let mut l = leaving();
     l.views.remove(&at);
@@ -963,7 +963,7 @@ fn map_now(page: usize) -> bool {
     CHANGING.set(false);
     if done {
         #[cfg(test)]
-        PAUSE_MAPPING.pass();
+        PAUSE_MAPPING.pass(page);
         // Ordinary view memory from now on (guarded and asked as such), and
         // writable: the same bytes guarded at other views are looked at
         // again.
@@ -1152,37 +1152,48 @@ pub(super) fn line(secs: f64) -> Option<String> {
     })
 }
 
-/// Tests: a place a thread is held at until it is let on.
+/// Tests: a place at which who comes by with an address of a range is held
+/// until let on. (Of other addresses nobody is: another test's thread that
+/// waits for such a one holds the page lock, and who holds here may need it.)
 #[cfg(test)]
-struct Pause(Mutex<(bool, u64)>, Condvar);
+struct Pause(Mutex<((usize, usize), u64)>, Condvar);
 
 #[cfg(test)]
 impl Pause {
     const fn new() -> Pause {
-        Pause(Mutex::new((false, 0)), Condvar::new())
+        Pause(Mutex::new(((0, 0), 0)), Condvar::new())
     }
-    fn pass(&self) {
-        let mut held = self.0.lock().unwrap();
-        held.1 += 1;
-        self.1.notify_all();
-        while held.0 {
-            held = self.1.wait(held).unwrap();
+    fn lock(&self) -> std::sync::MutexGuard<'_, ((usize, usize), u64)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn pass(&self, at: usize) {
+        let held = |h: &((usize, usize), u64)| (h.0.0..h.0.1).contains(&at);
+        let mut h = self.lock();
+        if held(&h) {
+            h.1 += 1;
+            self.1.notify_all();
+        }
+        while held(&h) {
+            h = self.1.wait(h).unwrap_or_else(|e| e.into_inner());
         }
     }
-    /// Holds whoever comes by from now on, until [`Pause::let_on`] or what
-    /// this returns is dropped (a test that fails holds nobody for good).
-    fn hold(&'static self) -> Held {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = (true, 0);
+    /// Holds whoever comes by with an address of the `n` pages at `at` from
+    /// now on, until [`Pause::let_on`] or what this returns is dropped (a test
+    /// that fails holds nobody for good).
+    fn hold(&'static self, at: usize, n: usize) -> Held {
+        *self.lock() = ((at, at + n * PAGE), 0);
         Held(self)
     }
     /// Until one is held; false after a while.
     fn reached(&self) -> bool {
-        let held = self.0.lock().unwrap();
-        let (held, _) = self.1.wait_timeout_while(held, std::time::Duration::from_secs(10), |h| h.1 == 0).unwrap();
+        let (held, _) = self
+            .1
+            .wait_timeout_while(self.lock(), std::time::Duration::from_secs(10), |h| h.1 == 0)
+            .unwrap_or_else(|e| e.into_inner());
         held.1 != 0
     }
     fn let_on(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 = false;
+        self.lock().0 = (0, 0);
         self.1.notify_all();
     }
 }
@@ -1513,7 +1524,7 @@ mod tests {
         before_kernel_write(cpu + 2 * PAGE + 8, 8);
         assert_eq!(state(cpu + 2 * PAGE), MEM_COMMIT);
         // Unmapped, the thread beside held: gone from every note in the call.
-        let _held = PAUSE_LEAVING.hold();
+        let _held = PAUSE_LEAVING.hold(cpu, 4);
         scatter(cpu, &[0, 0, 0]);
         assert!((0..3).all(|k| mapped_at(cpu + k * PAGE).is_none()));
         assert!(shown_at(&pages[1..2], 0, 8).is_empty() && shown_at(&pages[2..], 0, 8).is_empty());
@@ -1568,7 +1579,7 @@ mod tests {
         scatter(cpu, &pages[..1]);
         // SAFETY: the table shows it.
         assert_eq!(unsafe { word(cpu).read_volatile() }, 70);
-        let _held = PAUSE_LEAVING.hold();
+        let _held = PAUSE_LEAVING.hold(cpu, 4);
         scatter(cpu, &[0]);
         assert!(PAUSE_LEAVING.reached());
         let second = pages[1];
@@ -1606,7 +1617,7 @@ mod tests {
             scatter(cpu, &pages[..1]);
             // SAFETY: the table shows it.
             unsafe { word(cpu).write_volatile(80) };
-            let held = PAUSE_LEAVING.hold();
+            let held = PAUSE_LEAVING.hold(cpu, 4);
             scatter(cpu, &[0]);
             assert!(PAUSE_LEAVING.reached());
             held
@@ -1649,7 +1660,7 @@ mod tests {
             unsafe { word(pool + k * PAGE).write(90 + k as u64) };
         }
         assert_eq!(copies(&[(heap as u64, pool as u64, PAGE as u64)]), Some(true));
-        let _held = PAUSE_MAPPING.hold();
+        let _held = PAUSE_MAPPING.hold(heap, 1);
         // SAFETY: the table shows it.
         let toucher = std::thread::spawn(move || unsafe { word(heap).read_volatile() });
         assert!(PAUSE_MAPPING.reached());
