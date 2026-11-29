@@ -1087,6 +1087,20 @@ fn tell_written(shown: Vec<(usize, usize)>) {
     }
 }
 
+/// [`before_kernel_write`], of memory the kernel is about to read.
+pub(crate) fn before_kernel_read(at: usize, len: usize) {
+    if legacy::on() {
+        return;
+    }
+    soft::before_kernel_read(at, len);
+}
+
+/// Whether `[at, at + len)` is (in part) memory the table of streamed pages
+/// shows: what the kernel meets there has to be mapped for it.
+pub(crate) fn streamed(at: usize, len: usize) -> bool {
+    !legacy::on() && soft::streams(at, len)
+}
+
 /// [`soft::coming_into`], for DirectStorage's page lists.
 pub(crate) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
     soft::coming_into(pages, offset, len)

@@ -149,8 +149,9 @@ thread_local! {
 /// 26 views that left and were unmapped in one call (a page over another), 27
 /// pages DirectStorage wrote straight into ([`writes_pages`]); of
 /// [`victory_gpu::soft_told`]: 28 nanoseconds in telling once more, 29 waiting
-/// for mappings ([`told_mapped`]), 30 marking the pages bytes come into.
-static COUNTS: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
+/// for mappings ([`told_mapped`]), 30 marking the pages bytes come into; 31
+/// pages mapped before a kernel read of them.
+static COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 /// The longest of one call since the line, as 21, 22 and 23 of [`COUNTS`].
 static LONGEST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -1198,6 +1199,19 @@ pub(super) fn freed(base: usize, len: usize) {
 /// The kernel is about to write title memory `[at, at + len)` (a file read):
 /// it does not fault, so the pages of it the table shows are mapped first.
 pub(crate) fn before_kernel_write(at: usize, len: usize) {
+    before_kernel(at, len, 9);
+}
+
+/// The kernel is about to read title memory `[at, at + len)` (a file written, a
+/// datagram sent): as [`before_kernel_write`]. Only a page the title's
+/// processor touched, or the kernel wrote, is mapped by itself: with
+/// `VICTORY_SOFT_TITLE_MAPS=2` any other is not, and the call would fail
+/// (`ERROR_NOACCESS`) where the console's reads the page.
+pub(super) fn before_kernel_read(at: usize, len: usize) {
+    before_kernel(at, len, 31);
+}
+
+fn before_kernel(at: usize, len: usize, counted: usize) {
     if !shows(at, len) {
         return;
     }
@@ -1208,9 +1222,14 @@ pub(crate) fn before_kernel_write(at: usize, len: usize) {
         .collect();
     for page in pages {
         if map_now(page) {
-            count(9, 1);
+            count(counted, 1);
         }
     }
+}
+
+/// Whether the table shows a page of `[at, at + len)`, mapped or not.
+pub(super) fn streams(at: usize, len: usize) -> bool {
+    shows(at, len)
 }
 
 /// Whether what DirectStorage writes to an address goes straight into the
@@ -1676,7 +1695,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     if level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let n: [u64; 31] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let n: [u64; 32] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let [read, written, passed, told_elsewhere, through_other, gpu_only] = victory_gpu::soft_counts();
     let (pages, mapped) = {
         let table = table();
@@ -1686,7 +1705,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     Some(format!(
         "streamed pages in our table (VICTORY_SOFT_PAGES={}) per second: {:.0} pages changed ({:.0} of them the same page again) by {:.1} page-mapping copies and {:.1} maps of the title's; \
          {:.1} pages touched and mapped ({:.1} by the title's code, the rest by ours; {:.2} ms in those faults; the GPU side's handler passed {:.1}; {:.1} could not be mapped), {:.1} so mapped unmapped again, \
-         {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write; our GPU side read {:.0} and wrote {:.0} pages through it \
+         {:.1} views of before taken away, {:.1} handed back to the title's own maps, {:.1} mapped for a kernel write, {:.1} for a kernel read; our GPU side read {:.0} and wrote {:.0} pages through it \
          (reads that found only zeros {:.0}, {:.0} of them of pages never committed); pages in it changed by writes told or done at an address of theirs {:.1}, whose other view (its page pool) was opened for writing {:.1}; {:.1} pages put in it in memory only the GPU uses; now {} pages in it, {} of them mapped",
         level(),
         per(n[0]),
@@ -1702,6 +1721,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
         per(n[7]),
         per(n[8]),
         per(n[9]),
+        per(n[31]),
         per(read),
         per(written),
         per(n[12] + n[13]),
@@ -2428,6 +2448,113 @@ mod tests {
         assert!(read > 0);
         assert_eq!(lost, 0, "of {read}");
         assert!(within(|| (0..N).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// What the title writes to a file from pages nothing has touched is what
+    /// they hold, whichever call it uses, and what it reads from one is there:
+    /// the kernel does not fault them in. (What each did before: failed with
+    /// `ERROR_NOACCESS`, as the first assertion of the host's own says.)
+    #[test]
+    fn the_kernel_reads_and_writes_pages_nothing_touched() {
+        use crate::modules::files;
+        use std::os::windows::io::AsRawHandle;
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        const N: usize = 8;
+        let pages = allocate(N);
+        let cpu = reserve(N);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a save");
+        let mut x = 7u32;
+        let data: Vec<u8> = (0..N * PAGE)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(&[*page], 0, &data[k * PAGE..(k + 1) * PAGE]));
+        }
+        let anew = || {
+            scatter(cpu, &[0; N]);
+            scatter(cpu, &pages);
+            settled();
+            assert!((0..N).all(|k| mapped_at(cpu + k * PAGE) == Some(false)));
+        };
+        let (at, len) = (cpu + 100, 5 * PAGE + 33);
+        let want = &data[100..100 + len];
+        let written = |f: &dyn Fn(*mut c_void) -> i32| {
+            let file = std::fs::File::create(&path).unwrap();
+            let done = f(file.as_raw_handle().cast());
+            drop(file);
+            (done, std::fs::read(&path).unwrap())
+        };
+        let mut n = 0u32;
+        let n_at = &raw mut n as usize;
+        // The host's own.
+        anew();
+        // SAFETY: a file of ours; the pages are the test's.
+        let (done, _) = written(&|file| unsafe {
+            windows_sys::Win32::Storage::FileSystem::WriteFile(file, at as *const u8, len as u32, n_at as *mut u32, std::ptr::null_mut())
+        });
+        assert_eq!(done, 0, "the kernel does not fault them in");
+        // Ours; and as if the pages went after they were mapped.
+        for unmapped in [false, true] {
+            anew();
+            files::tests::unmapped(unmapped);
+            let (done, got) = written(&|file| files::WriteFile(file, at as *const u8, len as u32, n_at as *mut u32, std::ptr::null_mut()));
+            files::tests::unmapped(false);
+            assert!(done != 0 && got == want, "{unmapped}");
+            assert_eq!(n as usize, len);
+        }
+        // The C library's, small and large pieces.
+        for piece in [1usize, 100, len] {
+            anew();
+            let name: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+            let mode: Vec<u16> = "wb".encode_utf16().chain([0]).collect();
+            let file = files::_wfopen(name.as_ptr(), mode.as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(files::fwrite(at as *const u8, piece, len / piece, file), len / piece);
+            files::tests::close(file);
+            assert!(std::fs::read(&path).unwrap() == want[..len / piece * piece], "{piece}");
+        }
+        // Read back into pages nothing touched.
+        std::fs::write(&path, want).unwrap();
+        for page in &pages {
+            assert!(write_physical(&[*page], 0, &vec![0u8; PAGE]));
+        }
+        anew();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_ne!(files::ReadFile(file.as_raw_handle().cast(), at as *mut u8, len as u32, &mut n, std::ptr::null_mut()), 0);
+        // SAFETY: the test's pages.
+        assert!(n as usize == len && unsafe { std::slice::from_raw_parts(at as *const u8, len) } == want);
+        // A socket, sent from and received into such pages.
+        use std::os::windows::io::AsRawSocket;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let one = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (two, _) = listener.accept().unwrap();
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(&[*page], 0, &data[k * PAGE..(k + 1) * PAGE]));
+        }
+        anew();
+        let small = 3000;
+        let sent = crate::modules::net::send(one.as_raw_socket() as usize, (cpu + PAGE - 1000) as *const u8, small, 0);
+        assert_eq!(sent, small);
+        let mut got = 0;
+        while got < small {
+            let n = crate::modules::net::recv(two.as_raw_socket() as usize, (cpu + 4 * PAGE - 1000 + got as usize) as *mut u8, small - got, 0);
+            assert!(n > 0);
+            got += n;
+        }
+        // SAFETY: the test's pages.
+        let there = unsafe { std::slice::from_raw_parts((cpu + 4 * PAGE - 1000) as *const u8, small as usize) };
+        assert!(there == &data[PAGE - 1000..PAGE + 2000]);
+        scatter(cpu, &[0; N]);
+        settled();
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
