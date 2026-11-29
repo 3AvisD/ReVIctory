@@ -81,6 +81,11 @@
 #               of a submission prepared together sent in one call with a full wait between them
 #               (VICTORY_JOIN_SEND=1; the log's "parts of submissions sent in the call" line). The
 #               log's first xmem line says which path runs.
+#               And the title's own maps and its reads into the table
+#               (VICTORY_SOFT_TITLE_MAPS=2, VICTORY_SOFT_WRITE_PAGES=1; docs/xbox-api-notes.md); each is
+#               undone with -More, as -Fast's polls of the title's batch ring are
+#               (VICTORY_TITLE_PUMP_POLL, VICTORY_TITLE_PUMP_WAIT_US, VICTORY_TITLE_POLL_MID):
+#               -More @{VICTORY_SOFT_TITLE_MAPS='0'}
 # -Memory       now the default (play-20261128-014526: 94 % of the budget down to 90 %), kept so
 #               old command lines work; VICTORY_POOL_BLOCK_MB=64 and VICTORY_POOL_EVACUATE=0 undo it.
 #               Sparse blocks whose textures a slot holds are also moved into fuller blocks from 80 %
@@ -205,6 +210,10 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
+    # Its ring polled whether a list is issued or not, its lock tried for 1.5 ms at most, and once more a
+    # frame on the main thread (play-20261128-212138 and 212351: no window with the queue stalled).
+    $settings.VICTORY_TITLE_PUMP_POLL = '1'; $settings.VICTORY_TITLE_PUMP_WAIT_US = '1500'
+    $settings.VICTORY_TITLE_POLL_MID = '1'
     # The end of each submission on a thread of its own (play-20261128-214826 against the A/B turns of
     # 213945 in the same place, standing: 32.1 against 30.8 fps uncapped, the submitting thread 28.0 against 30.0 ms).
     $settings.VICTORY_SEND_STAGE = '1'
@@ -218,7 +227,13 @@ if ($Fast -or $Cbv) {
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
 if ($Stream) { $settings.VICTORY_TITLE_STREAM_RING = '32'; $settings.VICTORY_TITLE_TEX_JOB_CAPS = '2' }
 # The streaming path: 11:55's unless -SoftPages (docs/streaming-paths.md).
-if ($SoftPages) { $settings.VICTORY_SOFT_PAGES = '1' }
+if ($SoftPages) {
+    $settings.VICTORY_SOFT_PAGES = '1'
+    # The title's scattered maps without a system call in its call, pages mapped when touched, and
+    # DirectStorage writing into the pages themselves (play-20261128-212351: the longest call 31 ms
+    # against 266 with TITLE_MAPS=1).
+    $settings.VICTORY_SOFT_TITLE_MAPS = '2'; $settings.VICTORY_SOFT_WRITE_PAGES = '1'
+}
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'
