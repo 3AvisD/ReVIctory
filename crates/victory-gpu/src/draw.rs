@@ -169,6 +169,9 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// While it does so before a bake draw whose textures are known: the
+    /// slots the run is for (`crate::bake`).
+    static PASS_SLOTS: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -447,6 +450,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Which of the parts the list is cut into at its waits
+    /// ([`State::replay`]) records now.
+    part: u32,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1911,6 +1917,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.part = self.part.wrapping_add(1);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2974,7 +2981,16 @@ impl State {
             return;
         };
         let bake = bake && left > 0;
-        if bake && !first && bake_exact() {
+        let aside = textures_aside();
+        // What it samples, if that can be told. (The frame's first draw stands
+        // for the whole pass of the frame: with no thread beside the lists to
+        // ask for it, this one does it.)
+        let picks = match bake && bake_exact() && (aside || !first) {
+            true => self.bake_picks(p, host.count()),
+            false => crate::bake::Picks::All,
+        };
+        let alone = matches!(picks, crate::bake::Picks::These(..));
+        if bake && !alone && !first && bake_exact() {
             let (writes, noted) = host.texture_news();
             if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
                 return;
@@ -2993,7 +3009,6 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
-        let aside = textures_aside();
         if aside && !bake {
             // The frame's first draw: the pass beside the lists is asked for
             // (no list waits for it), and this list takes on a few of the
@@ -3007,7 +3022,7 @@ impl State {
         // its piece and waits until this one is done, the uploads ahead on
         // their way land (within the bake's time) and their slots show them,
         // and this pass serves the rest, its uploads in this list.
-        let _held = (aside && bake).then(|| {
+        let held = (aside && bake).then(|| {
             let held = crate::host::aside::texture_pass_here();
             let until = began + std::time::Duration::from_millis(budget.0);
             let landed = crate::texture::ahead::wait_idle(until);
@@ -3023,14 +3038,56 @@ impl State {
         } else {
             budget
         };
+        let read = match picks {
+            crate::bake::Picks::These(slots, read) => {
+                PASS_SLOTS.set(Some(slots));
+                Some(read)
+            }
+            crate::bake::Picks::Watch(read) => Some(read),
+            crate::bake::Picks::All => None,
+        };
+        if let Some(read) = read {
+            list.defer_host(move || crate::bake::submitted(&read));
+        }
         PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
         crate::texture::BAKING.set(bake && bake_exact());
         self.heap_textures(list, heap, host);
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
+        PASS_SLOTS.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            crate::bake::took(alone, began.elapsed());
         }
+        drop(held);
+        if alone && first {
+            crate::host::aside::texture_pass(std::ptr::from_ref(heap) as usize);
+        }
+    }
+
+    /// The slots a draw of the decoration bake samples, of a heap of `count`
+    /// (`crate::bake`): from the constant buffer and the decorations its pixel
+    /// shader reads through tables.
+    fn bake_picks(&self, p: &HostPipeline, count: u32) -> crate::bake::Picks {
+        let range = |t: &crate::pipeline::Translated, kind: ResourceType, stride: u32| {
+            let mut of = t.used.iter().filter(|u| u.kind == kind && u.root == RootType::Table && u.stride == stride);
+            let u = of.next().filter(|_| of.next().is_none())?;
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)? {
+                View::Constant(address, size) if kind == ResourceType::Cbv => Some((address, u64::from(size))),
+                view if kind == ResourceType::Srv => crate::descriptor::host::buffer_range(&view),
+                _ => None,
+            }
+        };
+        let stage = p.stages.iter().find(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let of = stage.map(|stage| {
+            let t = stage.translated();
+            (range(t, ResourceType::Cbv, 0), range(t, ResourceType::Srv, crate::bake::RECORD))
+        });
+        let (constants, records) = of.unwrap_or_default();
+        crate::bake::picks(constants, records, count)
     }
 
     /// The queue's side of the card accounting line
@@ -3223,10 +3280,16 @@ impl State {
             }
         }
         let baking = crate::texture::BAKING.get();
+        // A bake whose textures are known: those of them that are due, or
+        // would be looked at within the frames a bake looks ahead.
+        let picked = if baking { PASS_SLOTS.take() } else { None };
+        let of_a_bake = picked.is_some();
         // Slots handed back to the lists by the pass beside them, each with
         // what that pass found of it (`HostHeap::handed`).
         let mut handed: Vec<(u32, crate::host::aside::HandedSlot)> = Vec::new();
-        let (mut due, on_time) = if let How::Handed { .. } = how {
+        let (mut due, on_time) = if let Some(slots) = picked {
+            (host.texture_slots_due_of(&slots, frame + BAKE_AHEAD[0]), 0)
+        } else if let How::Handed { .. } = how {
             handed = host.handed.lock().unwrap_or_else(|e| e.into_inner()).take(256);
             // (Served since by another pass, or written again: what the
             // queue holds now is the pass's.)
@@ -3253,7 +3316,7 @@ impl State {
             }
             (due, on_time)
         };
-        if baking {
+        if baking && !of_a_bake {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
@@ -3872,7 +3935,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
-        if baking && served {
+        if baking && served && !of_a_bake {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
         // The slots handed back this list did not get to: the next list's.
@@ -4961,7 +5024,8 @@ impl State {
             let (key, shape) = table_keys(table, n, templates.then_some(&group.cbvs[..]), read);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            let part = self.part;
+            if let Some(known) = self.fresh_tables.get_mut(&key).filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES"))) {
                 let first = known.first;
                 self.table_counts[1] += 1;
                 // This reader had it brought up to date, and nothing in the
@@ -5050,7 +5114,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             if holds && crate::descriptor::host::null_released() {
@@ -5999,12 +6063,38 @@ impl<T: Eq, const N: usize> Eq for Few<T, N> {}
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    /// The part of the list it was made in ([`State::part`]).
+    part: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Since the last frame-rate line: draws and dispatches whose table was made
+/// in a part of their list ahead of a cut.
+pub(crate) static CUT_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// A draw's table was made by a part of its list ahead of a cut: whether it is
+/// made again (`VICTORY_CUT_TABLES`, on; `0`: used as it is, as before).
+///
+/// A list is cut at its waits for memory values into host lists that are
+/// submitted, land and are reset each on its own (`crate::list`). Their dynamic
+/// slots are kept until the last has run, but the constant buffers those show
+/// are in scratch memory of the host list that recorded them
+/// ([`fresh_constant`]), which is another list's as soon as that one has run
+/// and was reset: the pool gives the chunk given back last, so the next list
+/// recorded takes it, and writes its own constants there when it is submitted.
+/// A part behind the cut stands at its wait meanwhile, or is on the card: its
+/// draws read that list's constants. With one frame at a time on the card
+/// little is recorded between the two; with the next frame's lists recorded by
+/// then it is a matter of which comes first. (In the frame of capture-2 no
+/// table is read across a cut; [`CUT_TABLES`] counts them.)
+fn made_before_a_cut(again: bool) -> bool {
+    CUT_TABLES.fetch_add(1, Ordering::Relaxed);
+    again
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

@@ -134,6 +134,16 @@ pub(super) struct Writer {
     copy: bool,
 }
 
+impl Writer {
+    pub(super) fn shadow(&self) -> Option<&Arc<Shadow>> {
+        self.shadow.as_ref()
+    }
+
+    pub(super) fn range(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+}
+
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();
@@ -773,9 +783,12 @@ impl Host {
         let looked = crate::timeline::span("steps on the card: whether in the way");
         blocked_by(&written, runs, false)?;
         let read = copied_read(&copies, runs);
+        let elsewhere = early::read_elsewhere(&line(), runs);
         looked.end();
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
+        } else if elsewhere {
+            Err("what flights put through one host copy is read through another")
         } else {
             self.take_steps(&written, runs)
         };
@@ -797,6 +810,14 @@ impl Host {
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
+        }
+        // What is left to the CPU reads what a copy at its place puts into
+        // title memory only when it lands.
+        if place::steps_wait() && does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            let here: std::collections::HashSet<(usize, usize)> = chosen.iter().map(|&(i, _)| steps[i]).collect();
+            if place::read_by_but(runs, written, |list, i| here.contains(&(std::ptr::from_ref(list) as usize, i))) {
+                return Err("a step left to the CPU reads what a copy at its place writes");
+            }
         }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
@@ -1024,12 +1045,14 @@ pub(super) fn log(frames: f64) {
         if r.iter().any(|&n| n > 0.0) {
             tracing::info!(
                 "what a copy at its place writes, found read on the CPU behind it, per frame (looks, all threads): {:.2} by \
-                 another such copy, {:.2} by a buffer copy, {:.2} by a fill, {:.2} by a texture, {:.2} by a step of ours",
+                 another such copy, {:.2} by a buffer copy, {:.2} by a fill, {:.2} by a texture, {:.2} by a step of ours, {:.2} through another host copy behind a fill that \
+                 goes through it (or with VICTORY_PLACED_OTHERS)",
                 r[0],
                 r[1],
                 r[2],
                 r[3],
-                r[4]
+                r[4],
+                r[5]
             );
         }
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();

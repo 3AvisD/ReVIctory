@@ -1889,6 +1889,11 @@ impl TextureQueue {
         self.slots.get(&index).is_some_and(|w| w.write == write && w.due <= frame)
     }
 
+    /// The write as which slot `index` is here, if it is due by `frame`.
+    fn due_by(&self, index: u32, frame: u64) -> Option<u64> {
+        self.slots.get(&index).filter(|w| w.due <= frame).map(|w| w.write)
+    }
+
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
@@ -3060,6 +3065,12 @@ impl HostHeap {
     /// `frame`: nothing has served it since it was handed out so.
     pub(crate) fn texture_slot_due_as(&self, index: u32, write: u64, frame: u64) -> bool {
         self.textures.of(index).due_as(index, write, frame)
+    }
+
+    /// Of `slots`, those in the queue that are due by `frame`, each with its
+    /// write number.
+    pub(crate) fn texture_slots_due_of(&self, slots: &[u32], frame: u64) -> Vec<(u32, u64)> {
+        slots.iter().filter_map(|&index| Some((index, self.textures.of(index).due_by(index, frame)?))).collect()
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -7998,6 +8009,7 @@ mod tests {
         let due = q.due(1, 10);
         let write = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
         assert!(q.due_as(4, write(4), 1) && !q.due_as(4, write(4), 0));
+        assert_eq!((q.due_by(4, 1), q.due_by(4, 0), q.due_by(400, 9)), (Some(write(4)), None, None));
         q.done(4, write(4));
         assert!(!q.due_as(4, write(4), 1));
         q.later(5, write(5), 1, 16);

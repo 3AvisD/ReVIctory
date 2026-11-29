@@ -193,8 +193,15 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
+///
+/// (Behind a pointer: it is kilobytes, and goes from one vector to the next
+/// on its way through the line of submissions, each grown as it came. The
+/// growing was a fifth of what the submitting thread spent in the heap.)
 #[cfg(windows)]
-pub(crate) struct Detached {
+pub(crate) struct Detached(Box<Taken>);
+
+#[cfg(windows)]
+struct Taken {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
@@ -203,14 +210,14 @@ pub(crate) struct Detached {
 #[cfg(windows)]
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        &self.0.host
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` (64 submissions)
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        self.0._state.tables_done();
     }
 }
 
@@ -278,7 +285,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached(taken)) in lists.into_iter().enumerate() {
+        let Taken { host, _uploads, _state } = *taken;
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -428,21 +436,21 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             .map(|part| {
                 (
                     part.waits,
-                    Detached {
+                    Detached(Box::new(Taken {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: Default::default(),
-                    },
+                    })),
                 )
             })
             .collect();
         pieces.push((
             gate,
-            Detached {
+            Detached(Box::new(Taken {
                 host,
                 _uploads: uploads,
                 _state: state,
-            },
+            })),
         ));
         let mut last = None;
         for (waits, detached) in pieces {
@@ -500,11 +508,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         order.push(taken.len());
         taken.push((
             this,
-            Detached {
+            Detached(Box::new(Taken {
                 host,
                 _uploads: uploads,
                 _state: state,
-            },
+            })),
         ));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)
@@ -858,6 +866,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    crate::bake::copied_into(to as usize, len);
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
     } else {
@@ -1450,6 +1459,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        crate::bake::copied_into(dst as usize, len);
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
             return;

@@ -37,6 +37,8 @@ mod faultbook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod flash;
 #[cfg(windows)]
+mod bake;
+#[cfg(windows)]
 mod cores;
 pub mod descriptor;
 pub mod device;
@@ -131,6 +133,8 @@ mod watchdraw;
 #[cfg(windows)]
 mod texback;
 
+#[cfg(windows)]
+pub use cores::{title_named_processors, title_names_processors};
 #[cfg(windows)]
 pub use host::on_failure;
 
