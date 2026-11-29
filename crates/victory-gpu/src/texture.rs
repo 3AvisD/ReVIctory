@@ -2106,7 +2106,7 @@ pub(crate) fn holds_at(resource: This, address: u64, first: u32) -> HeldThere {
         return HeldThere::Unknown;
     }
     let shown = layout.bytes_from(crate::resource::read_from(layout, first)) as usize;
-    let (size, held) = if shown < size && held_levels() {
+    let (size, held) = if shown < size && moved_levels() {
         let levels = copy.levels.lock().unwrap_or_else(|e| e.into_inner());
         match levels.as_ref().filter(|(of, _)| *of == held).and_then(|(_, parts)| parts.iter().find(|p| p.0 == shown)) {
             Some(&(n, held)) => (n, held),
@@ -2120,10 +2120,10 @@ pub(crate) fn holds_at(resource: This, address: u64, first: u32) -> HeldThere {
 }
 
 /// Whether a texture moved to a place with fewer of its levels is told by
-/// those alone (`VICTORY_HELD_LEVELS`, on; `0`: by all its copy was filled
+/// those alone (`VICTORY_MOVED_LEVELS`, on; `0`: by all its copy was filled
 /// with, as before; A/B-able).
-fn held_levels() -> bool {
-    crate::toggled!("VICTORY_HELD_LEVELS")
+fn moved_levels() -> bool {
+    crate::toggled!("VICTORY_MOVED_LEVELS")
 }
 
 /// [`holds_at`] once `got` bytes of `read` were there.
