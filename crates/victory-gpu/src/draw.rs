@@ -4212,52 +4212,97 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECT_DEPTH, REFLECTED, Role, SKY_PROBE, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, LIGHT_CB, RADIANCE, Role, SKY_PROBE, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
+        if role == Role::SkyProbe {
+            let Some((p, probe)) = entry(ResourceType::Srv, SKY_PROBE).filter(|(p, _)| {
+                p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
+            }) else {
+                once!("no sky probe after CS_RayMiss: another table");
+                return false;
+            };
+            return crate::ambient::after(list, role, &Views {
+                image: probe,
+                depth: probe,
+                size: [p.Width as u32, p.Height],
+                slices: 6,
+                probe: Some(probe),
+                camera: None,
+            });
+        }
         let image = match role {
-            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Resolve { cb: false } => entry(ResourceType::Uav, LIGHT),
+            Role::Resolve { cb: true } => entry(ResourceType::Uav, LIGHT_CB),
             Role::Radiance => entry(ResourceType::Uav, RADIANCE),
             Role::Air => entry(ResourceType::Uav, AIR),
-            Role::Reflect => REFLECTED.iter().find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::Alpha => entry(ResourceType::Uav, ALPHA),
+            Role::Reflect(kind) => kind.slots.iter().find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::SkyProbe => unreachable!(),
         };
         let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Reflect => entry(ResourceType::Srv, REFLECT_DEPTH),
-            Role::Radiance | Role::Air => image,
+            Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
+            Role::Reflect(kind) => entry(ResourceType::Srv, kind.depth),
+            Role::Radiance | Role::Air | Role::Alpha => image,
+            Role::SkyProbe => unreachable!(),
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve { .. } | Role::Reflect(_)) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+            || volume != matches!(role, Role::Air | Role::Alpha)
+        {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
-        // The title's sky probe, for the reflections' sky-lit test: a cube
-        // of R9G9B9E5 (six slices) where the resolve's table has it.
-        let probe = (role == Role::Reflect)
-            .then(|| entry(ResourceType::Srv, SKY_PROBE))
-            .flatten()
-            .filter(|(p, _)| {
-                p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
-            })
-            .map(|(_, handle)| handle);
-        if role == Role::Reflect && probe.is_none() {
-            once!("no sky probe for the reflections' sky-lit test: another table");
+        let camera = role
+            .view_slot()
+            .filter(|_| crate::live::AMBIENT_CAMERA.get())
+            .and_then(|at| self.table_camera(t, at));
+        if role.view_slot().is_some() && crate::live::AMBIENT_CAMERA.get() && camera.is_none() {
+            once!(?role, "no camera constants for the stand-in: using fallback 0.1 m / 0.45");
         }
         crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
-            probe,
+            probe: None,
+            camera,
         })
+    }
+
+    /// Reads `[near, tan_y]` from the title's 288-byte view constants buffer
+    /// SRV at `(slot, offset)` of the bound compute table.
+    fn table_camera(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> Option<[f32; 2]> {
+        t.used.iter().find(|u| {
+            u.kind == ResourceType::Srv
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let (address, len) = match &view {
+            View::Constant(address, size) => (*address, u64::from(*size)),
+            other => crate::descriptor::host::buffer_range(other)?,
+        };
+        if len < 60 {
+            return None;
+        }
+        let mut bytes = [0u8; 60];
+        if !crate::host::read_into(address as *const u8, &mut bytes) {
+            return None;
+        }
+        crate::ambient::camera_from_view(&bytes)
     }
 
     /// The view a shader of the bound pipeline reads through a table, at

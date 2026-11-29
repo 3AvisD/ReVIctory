@@ -132,33 +132,127 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+/// Which surface's reflections a resolve writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReflectTarget {
+    /// Opaque smooth surfaces (`VICTORY_REFLECT_STANDIN`).
+    Opaque,
+    /// Glass and alpha surfaces (`VICTORY_REFLECT_GLASS`).
+    Glass,
+    /// Water surface (`VICTORY_REFLECT_WATER`).
+    Water,
+}
+
+/// Which reflection resolve variant a pipeline is, and where its reflections
+/// image and depth sit in the compute tables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ReflectKind {
+    pub(crate) target: ReflectTarget,
+    /// Candidate `(root parameter, dwords into table)` places for the
+    /// reflections image (the same image twice, the second if the first is not
+    /// read).
+    pub(crate) slots: [(u8, u32); 2],
+    /// Where the surface's depth SRV sits in the compute table.
+    pub(crate) depth: (u8, u32),
+}
+
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
-    /// Resolves the diffuse light.
-    Resolve,
+    /// Resolves the diffuse light (`CS_ScreenProbes_TemporalResolve*`;
+    /// `cb`: checkerboard `_CB` variant, whose diffuse output is at `(1, 184)`
+    /// instead of `(1, 176)`).
+    Resolve { cb: bool },
     /// Keeps the light visible surfaces send out.
     Radiance,
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
-    /// Resolves the reflections of smooth surfaces over time
-    /// (`CS_TemporalResolve2_Opaque_*`, run indirectly): the stand-in for
-    /// the reflections (`VICTORY_REFLECT_STANDIN`, below).
-    Reflect,
+    /// Spatially filters the alpha light froxels (`CS_SpatialFilterAlpha`,
+    /// 32x16x64 R11G11B10F read by glass, smoke, particles, air and water
+    /// volumetrics): bounded indoors by `VICTORY_AMBIENT_ALPHA`.
+    Alpha,
+    /// Samples the title's sky probe cube (`CS_RayMiss`, `SKY_PROBE` at
+    /// `(0, 832)`) and optionally bounds missed reflection rays in-place at
+    /// half-res `(1, 104)` before spatial/temporal denoising using the ray's
+    /// own packed direction (`VICTORY_REFLECT_RAYMISS`).
+    RayMiss,
+    /// Resolves reflections over time (opaque, glass, or water, run
+    /// indirectly): `VICTORY_REFLECT_STANDIN`, `VICTORY_REFLECT_GLASS`, and
+    /// `VICTORY_REFLECT_WATER`.
+    Reflect(ReflectKind),
+    /// Secondary views where screen probes do not run (`CS_ApplyProbeIrradiance`:
+    /// pause menu, wardrobe, mirrors): `VICTORY_AMBIENT_SECONDARY`.
+    Secondary,
+    /// Captures nearby off-screen local lights from the title's uploaded light
+    /// list (`CS_ShadowTileBalanceRTCost`, `(0, 88)` + `(0, 104)` + `(1, 32)`)
+    /// so behind-camera lamps and neon signs contribute to the ambient estimate
+    /// (`VICTORY_AMBIENT_LIGHTS`).
+    Lights,
+    /// Depth-buffer ray march for laser sights after
+    /// `CS_LaserLightShadowRaytracing` (`VICTORY_LASER_DEPTH`).
+    Laser,
+    /// Depth-buffer collision stand-in for GPU particles after
+    /// `CS_CollisionRaytraced` (`VICTORY_PARTICLE_DEPTH`).
+    Particle,
+}
+
+impl Role {
+    pub(crate) const fn is_reflect(self) -> bool {
+        matches!(self, Self::Reflect(_))
+    }
+
+    /// Where the title's 288-byte view constants SRV sits in the compute table
+    /// for roles that reconstruct view-space positions from depth.
+    pub(crate) const fn view_slot(self) -> Option<(u8, u32)> {
+        match self {
+            Self::Resolve { .. } => Some(VIEW_RESOLVE),
+            Self::Reflect(_) => Some(VIEW_REFLECT),
+            Self::RayMiss => Some(VIEW_RAYMISS),
+            Self::Secondary => Some(VIEW_SECONDARY),
+            Self::Lights => Some(VIEW_LIGHTS),
+            Self::Radiance | Self::Air | Self::Alpha | Self::Laser | Self::Particle => None,
+        }
+    }
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
-        Some(Role::Resolve)
+    if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        Some(Role::Resolve { cb: true })
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
+        Some(Role::Resolve { cb: false })
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
+    } else if has(b"CS_RayMiss") && !has(b"CS_RayMiss_Volumetrics") {
+        Some(Role::RayMiss)
+    } else if has(b"CS_ApplyProbeIrradiance") {
+        Some(Role::Secondary)
+    } else if has(b"CS_ShadowTileBalanceRTCost") {
+        Some(Role::Lights)
+    } else if has(b"CS_LaserLightShadowRaytracing") {
+        Some(Role::Laser)
+    } else if has(b"CS_CollisionRaytraced") {
+        Some(Role::Particle)
     } else if has(b"CS_TemporalResolve2_Opaque") {
-        Some(Role::Reflect)
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolve1_Opaque") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolveOpaque") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolve2_Water") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED, depth: WATER_DEPTH }))
+    } else if has(b"CS_TemporalResolve1_Water") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_1, depth: WATER_DEPTH }))
+    } else if has(b"CS_TemporalResolveWater") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_WATER_PLAIN, depth: WATER_DEPTH }))
     } else {
         None
     }
@@ -168,6 +262,9 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Diffuse light output of the checkerboard `_CB` resolve variants (their
+/// `(1, 176)` holds another image).
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
 /// (The depth plane's view: at (0, 464) the title has its stencil's, which
 /// read as depth put every point at the far plane: no normals, creases or
 /// places, until 2026-11-28.)
@@ -175,15 +272,60 @@ pub(crate) const DEPTH: (u8, u32) = (0, 688);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the filtered alpha light froxels
+/// (32x16x64, R11G11B10F; also becomes next frame's history).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the reflections' resolve writes them (R9G9B9E5 as 32-bit integers,
 /// the picture's size; the same image twice, the second if the first is not
 /// read) and where it reads the scene's depth (capture-2, list 218).
 pub(crate) const REFLECTED: [(u8, u32); 2] = [(1, 128), (1, 144)];
+pub(crate) const REFLECTED_1: [(u8, u32); 2] = [(1, 136), (1, 152)];
+pub(crate) const REFLECTED_PLAIN: [(u8, u32); 2] = [(1, 120), (1, 136)];
+pub(crate) const REFLECTED_WATER_PLAIN: [(u8, u32); 2] = [(1, 80), (1, 88)];
 pub(crate) const REFLECT_DEPTH: (u8, u32) = (0, 752);
+/// Where the water reflection resolves read the water surface's depth
+/// (R32_FLOAT, `lower_bound: 395`, capture-2 list 213).
+pub(crate) const WATER_DEPTH: (u8, u32) = (1, 32);
 /// Where the reflections' resolve has the title's sky probe (a cube,
 /// R9G9B9E5; the program for the rays that miss, `CS_RayMiss`, reads it at
 /// the same place of its table): capture-1 of D:, list 189, #3156.
 pub(crate) const SKY_PROBE: (u8, u32) = (0, 832);
+/// Where the title's 288-byte view constants raw buffer SRV sits in table 1.
+pub(crate) const VIEW_RESOLVE: (u8, u32) = (1, 0);
+pub(crate) const VIEW_REFLECT: (u8, u32) = (1, 8);
+/// Fallback `[near, tan_y]` when `VICTORY_AMBIENT_CAMERA` is off or a view's
+/// constants cannot be read.
+pub(crate) const FALLBACK_CAMERA: [f32; 2] = [0.1, 0.45];
+
+/// Extracts `[near, tan_y]` from the title's 288-byte view constants buffer
+/// (words 0, 1: `tan_x`, `tan_y`; word 2: `-near * far / (far - near)`;
+/// words 13, 14: `near`, `far`). Returns `None` if the bytes do not look like
+/// a valid perspective view so callers fall back to [`FALLBACK_CAMERA`].
+pub(crate) fn camera_from_view(bytes: &[u8]) -> Option<[f32; 2]> {
+    if bytes.len() < 60 {
+        return None;
+    }
+    let word = |i: usize| -> Option<f32> { Some(f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().ok()?)) };
+    let tan_x = word(0)?;
+    let tan_y = word(1)?;
+    let proj_a = word(2)?;
+    let near = word(13)?;
+    let far = word(14)?;
+    if ![tan_x, tan_y, proj_a, near, far].into_iter().all(f32::is_finite) {
+        return None;
+    }
+    if !(0.01..10.0).contains(&tan_x) || !(0.01..10.0).contains(&tan_y) {
+        return None;
+    }
+    if !(1e-4..100.0).contains(&near) || far <= near * 2.0 || far >= 1e7 {
+        return None;
+    }
+    let expected_a = -near * far / (far - near);
+    if (proj_a - expected_a).abs() > 0.01 * near {
+        return None;
+    }
+    Some([near, tan_y])
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -235,6 +377,53 @@ const REFLECT_DEFAULT: f32 = 1.0;
 /// menu's level is above 0.
 fn reflect_level() -> f32 {
     if matches!(set(), Set::Estimate(_)) { crate::live::REFLECT_LEVEL.get().max(0.0) } else { 0.0 }
+}
+
+/// The glass reflections' stand-in for the run's start (`VICTORY_REFLECT_GLASS`):
+/// unset: [`REFLECT_DEFAULT`] (1); `on`: 1; `0` or `off`: off; a positive number:
+/// that share.
+pub(crate) fn glass_reflect_at_start() -> f32 {
+    reflect_parse(std::env::var("VICTORY_REFLECT_GLASS").ok().as_deref())
+}
+
+/// The water reflections' stand-in for the run's start (`VICTORY_REFLECT_WATER`):
+/// unset: [`REFLECT_DEFAULT`] (1); `on`: 1; `0` or `off`: off; a positive number:
+/// that share.
+pub(crate) fn water_reflect_at_start() -> f32 {
+    reflect_parse(std::env::var("VICTORY_REFLECT_WATER").ok().as_deref())
+}
+
+fn glass_reflect_level() -> f32 {
+    if matches!(set(), Set::Estimate(_)) { crate::live::REFLECT_GLASS.get().max(0.0) } else { 0.0 }
+}
+
+fn water_reflect_level() -> f32 {
+    if matches!(set(), Set::Estimate(_)) { crate::live::REFLECT_WATER.get().max(0.0) } else { 0.0 }
+}
+
+/// Default upper-bound multiple for the alpha light froxels when
+/// `VICTORY_AMBIENT_ALPHA` is not set (`0` or `off` turns it off).
+const ALPHA_DEFAULT: f32 = 2.0;
+
+/// The alpha froxels' stand-in for the run's start (`VICTORY_AMBIENT_ALPHA`):
+/// upper-bound multiple of the light around (unset or `on`: [`ALPHA_DEFAULT`];
+/// `0` or `off`: off).
+pub(crate) fn alpha_at_start() -> f32 {
+    alpha_parse(std::env::var("VICTORY_AMBIENT_ALPHA").ok().as_deref())
+}
+
+fn alpha_parse(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") | Some("on") => ALPHA_DEFAULT,
+        Some("0") | Some("off") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+    }
+}
+
+/// Whether the alpha froxels' stand-in acts now: the estimate is on and the
+/// menu's bound multiple is above 0.
+fn alpha_limit() -> f32 {
+    if matches!(set(), Set::Estimate(_)) { crate::live::AMBIENT_ALPHA.get().max(0.0) } else { 0.0 }
 }
 
 /// The stand-in's level for the run's start: the estimate's share or the
@@ -326,18 +515,26 @@ mod live {
     /// Everything back to what the run started with (F9, and the menu's
     /// button).
     pub(crate) fn reset() {
-        use crate::live::{AMBIENT_AIR, AMBIENT_JUMP, AMBIENT_RADIUS, AMBIENT_SETTLE_MS};
-        use crate::live::{REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST, REFLECT_SKYLIT};
+        use crate::live::{
+            AMBIENT_AIR, AMBIENT_ALPHA, AMBIENT_CAMERA, AMBIENT_JUMP, AMBIENT_LOCAL_GATE, AMBIENT_RADIUS,
+            AMBIENT_SETTLE_MS,
+        };
+        use crate::live::{REFLECT_GLASS, REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST, REFLECT_SKYLIT, REFLECT_WATER};
         AMBIENT_LEVEL.store(AMBIENT_LEVEL.start());
         AMBIENT_SHADED.store(AMBIENT_SHADED.start());
+        AMBIENT_CAMERA.store(AMBIENT_CAMERA.start());
+        AMBIENT_LOCAL_GATE.store(AMBIENT_LOCAL_GATE.start());
         REFLECT_SKYLIT.store(REFLECT_SKYLIT.start());
         for v in [
             &AMBIENT_STRENGTH,
             &AMBIENT_RADIUS,
             &AMBIENT_AIR,
+            &AMBIENT_ALPHA,
             &AMBIENT_SETTLE_MS,
             &AMBIENT_JUMP,
             &REFLECT_LEVEL,
+            &REFLECT_GLASS,
+            &REFLECT_WATER,
             &REFLECT_MOST,
             &REFLECT_LEAST,
         ] {
@@ -445,6 +642,12 @@ const SOURCE: &str = r#"
 #define PX 160
 #define PY 90
 #define BANDS 8
+// Per-point local title diffuse light in `sky` after the 8 elevation bands:
+// LOCAL_RAW (written by `tally`): float4(local_luma, valid_count, center_z, 0)
+// LOCAL_AT  (written by `sky_share`, depth-aware spatial filter over LOCAL_RAW):
+//   float4(smoothed_luma, valid, 0, 0)
+#define LOCAL_RAW (PX * PY + BANDS)
+#define LOCAL_AT  (LOCAL_RAW + PX * PY)
 // Where in `stats` the title's own light is tallied, in how many octaves,
 // and where its median is.
 #define TALLY 64
@@ -499,9 +702,12 @@ float title_light() {
 // Out of doors, as a share: the title's own light is a fair part of the
 // light the screen shows (the slow mean of the cells), not the black it
 // leaves indoors.
-float outdoors() {
+float outdoors_of(float t) {
     float shown = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
-    return smoothstep(OUT_FROM, OUT_TO, title_light() / shown);
+    return smoothstep(OUT_FROM, OUT_TO, t / shown);
+}
+float outdoors() {
+    return outdoors_of(title_light());
 }
 
 // The title's own light is the sky's, as a share: a fair part of the light
@@ -512,10 +718,13 @@ float outdoors() {
 // capture-1 (D:), whose room counted as out of doors by `outdoors()` and
 // kept the sky in its reflections (glowing blue eyes). 1 when the probe was
 // not read (the test off, or no probe found in the resolve's table).
-float sky_lit() {
+float sky_lit_of(float t) {
     float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
     if (sky_probe.w <= 0.0) return 1.0;
-    return smoothstep(LIT_FROM, LIT_TO, title_light() / max(dot(sky_probe.rgb, LUMA), 1e-6));
+    return smoothstep(LIT_FROM, LIT_TO, t / max(dot(sky_probe.rgb, LUMA), 1e-6));
+}
+float sky_lit() {
+    return sky_lit_of(title_light());
 }
 
 // The garbage of the probes' memory on AMD: magenta.
@@ -726,14 +935,27 @@ RWTexture2D<uint> light : register(u0);
 void tally(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float2 cell = size / float2(PX, PY);
+    float lsum = 0.0, lmax = 0.0, zsum = 0.0;
+    uint valid = 0;
     for (uint k = 0; k < 4; k++) {
         int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
-        if (seen(p, size).z > 900.0) continue;
+        float z = seen(p, size).z;
+        if (z > 900.0) continue;
         float3 c = unpack(light[p]);
         if (garbage(c)) continue;
+        float l = dot(c, LUMA);
+        lsum += l;
+        lmax = max(lmax, l);
+        zsum += z;
+        valid += 1;
         uint ignored;
-        stats.InterlockedAdd(TALLY + 4 * octave(dot(c, LUMA)), 1, ignored);
+        stats.InterlockedAdd(TALLY + 4 * octave(l), 1, ignored);
     }
+    // Keep a robust per-point local title light (dropping the single brightest
+    // sample when 3+ are valid) for the per-place outdoors gate.
+    float local_l = valid >= 3 ? (lsum - lmax) / float(valid - 1) : (valid > 0 ? lsum / float(valid) : 0.0);
+    float local_z = valid > 0 ? zsum / float(valid) : 1000.0;
+    sky[LOCAL_RAW + at.y * PX + at.x] = float4(local_l, float(valid), local_z, 0.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -772,6 +994,84 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
+}
+#endif
+
+#ifdef ALPHA
+RWTexture3D<float3> alpha_light : register(u0);
+// Bound the alpha light froxels (32x16x64, R11G11B10F) after
+// `CS_SpatialFilterAlpha`: without rays every missed froxel gets the sky
+// probe's light, making indoor glass, smoke, particles and haze glow sky-blue.
+// Out of doors (same sky-lit test as `mirror`), near real windows (local sky
+// share from `sky_share`), and zero froxels are left alone.
+[RootSignature(RS)]
+[numthreads(8, 4, 2)]
+void bound_alpha(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    alpha_light.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float3 c = alpha_light[at];
+    float has = dot(c, LUMA);
+    if (has <= 0.0) return;
+
+    // Bilinearly sample the 160x90 diffuse points, sky shares, and local title
+    // light around this froxel's screen column.
+    float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 seen_there = 0;
+    float local_sky = 0;
+    float local_sum = 0, local_w = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 pt = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float bw = (k & 1 ? f.x : 1.0 - f.x) * (k >> 1 ? f.y : 1.0 - f.y);
+        uint q = uint(pt.y * PX + pt.x);
+        uint at0 = q * 3;
+        seen_there += bw * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        local_sky += bw * saturate(sky[q].w);
+        if (probe != 0) {
+            float4 lt = sky[LOCAL_AT + q];
+            if (lt.y > 0.0) {
+                local_sum += bw * lt.x;
+                local_w += bw;
+            }
+        }
+    }
+
+    float clear = 0, counted = 0;
+    for (uint b = 0; b < BANDS; b++) {
+        float4 band = sky[PX * PY + b];
+        clear += max(band.x, 0.0) * band.y;
+        counted += band.y;
+    }
+    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    float lit = sky_lit_of(place_title);
+    float view_open = max(
+        lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)),
+        lit * outdoors_of(place_title)
+    );
+    if (view_open >= 1.0) return;
+
+    // Near the camera (inside the room) follow the slow room mean; further
+    // along the ray blend toward the surface seen in that direction and allow
+    // window light where sky cells sit in that direction.
+    float far = (float(at.z) + 0.5) / float(d);
+    float3 est = lerp(cells[CELLS].rgb, seen_there, far);
+    float est_luma = dot(est, LUMA);
+    float cap = most * max(est_luma, place_title);
+    float open = max(view_open, local_sky * far);
+    float top = lerp(cap, max(has, cap), open);
+    if (has > top) {
+        float scale = top / max(has, 1e-6);
+        float3 clamped = c * scale;
+        // When heavily clamped (sky miss indoors), shift the sky's blue/red
+        // tint toward the room's own ambient hue.
+        if (est_luma > 1e-5) {
+            float3 room_tint = est * (top / est_luma);
+            clamped = lerp(clamped, room_tint, saturate(1.0 - scale));
+        }
+        alpha_light[at] = clamped;
+    }
 }
 #endif
 
@@ -905,6 +1205,24 @@ void sky_share(uint3 at : SV_DispatchThreadID) {
     whole = max(whole, 1e-6);
     share /= whole;
     sky[at.y * PX + at.x] = float4(open / whole - share * toward / whole, share);
+    // Depth-aware spatial smoothing of the local title diffuse light over a
+    // +-4-point (+-64 px) neighborhood so indoor/outdoor boundaries follow real
+    // surfaces without bleeding across doorways or bridge decks.
+    float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
+    float ref_z = raw_here.y > 0.0 ? raw_here.z : p.z;
+    float local_sum = 0.0, local_w = 0.0;
+    for (int dy = -4; dy <= 4; dy += 2) {
+        for (int dx = -4; dx <= 4; dx += 2) {
+            int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
+            float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
+            if (s.y <= 0.0) continue;
+            float dz = abs(s.z - ref_z) / max(ref_z, 0.1);
+            float w = s.y / (0.15 + dz);
+            local_sum += w * s.x;
+            local_w += w;
+        }
+    }
+    sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0 ? float4(local_sum / local_w, 1.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
     // Eight bands of height of the whole view (by the cells' directions
     // from the eye, between the lowest and the highest): the share of each
     // that is sky; for directions the screen does not show.
@@ -931,23 +1249,44 @@ void sky_share(uint3 at : SV_DispatchThreadID) {
     // The light of the sky probe over all directions (`sky_lit`): a mean of
     // PROBE_N samples, none counting for more than eight times their median
     // (the sun's disc, if the probe has it, does not make the sky bright).
-    if (band == BANDS) {
-        float4 found = 0;
-        if (fresh > 0.0) {
-            uint bins[BINS];
-            for (uint o = 0; o < BINS; o++) bins[o] = 0;
-            for (uint i = 0; i < PROBE_N; i++) bins[octave(dot(probe_at(i), LUMA))] += 1;
-            float top = 8.0 * max(quantile(bins, 0.5), 1e-6);
-            float3 sum = 0;
-            for (uint j = 0; j < PROBE_N; j++) {
-                float3 c = probe_at(j);
-                float l = dot(c, LUMA);
-                sum += l > top ? c * (top / l) : c;
-            }
-            found = float4(sum / PROBE_N, 1.0);
+    // Only written here when `fresh > 0` (the frame replayer binds the probe on
+    // `OpaqueReflect`); in live runs `sample_probe` after `CS_RayMiss` writes
+    // `PROBE_AT` (and zeroes it when `VICTORY_REFLECT_SKYLIT` is off).
+    if (band == BANDS && fresh > 0.0) {
+        uint bins[BINS];
+        for (uint o = 0; o < BINS; o++) bins[o] = 0;
+        for (uint i = 0; i < PROBE_N; i++) bins[octave(dot(probe_at(i), LUMA))] += 1;
+        float top = 8.0 * max(quantile(bins, 0.5), 1e-6);
+        float3 sum = 0;
+        for (uint j = 0; j < PROBE_N; j++) {
+            float3 c = probe_at(j);
+            float l = dot(c, LUMA);
+            sum += l > top ? c * (top / l) : c;
         }
-        stats.Store4(PROBE_AT, asuint(found));
+        stats.Store4(PROBE_AT, asuint(float4(sum / PROBE_N, 1.0)));
     }
+}
+
+// Standalone 1-thread sky probe sampler run after `CS_RayMiss` (which binds
+// `SKY_PROBE` at `(0, 832)` in its own table; the reflection resolves do not).
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sample_probe() {
+    float4 found = 0;
+    if (fresh > 0.0) {
+        uint bins[BINS];
+        for (uint o = 0; o < BINS; o++) bins[o] = 0;
+        for (uint i = 0; i < PROBE_N; i++) bins[octave(dot(probe_at(i), LUMA))] += 1;
+        float top = 8.0 * max(quantile(bins, 0.5), 1e-6);
+        float3 sum = 0;
+        for (uint j = 0; j < PROBE_N; j++) {
+            float3 c = probe_at(j);
+            float l = dot(c, LUMA);
+            sum += l > top ? c * (top / l) : c;
+        }
+        found = float4(sum / PROBE_N, 1.0);
+    }
+    stats.Store4(PROBE_AT, asuint(found));
 }
 #endif
 
@@ -972,6 +1311,7 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     around(p, size, c.z, noise_at(p), q, w);
     float4 sr = 0, sg = 0, sb = 0, so = 0;
     float sum = 0;
+    float local_sum = 0, local_w = 0;
     for (int k = 0; k < 4; k++) {
         uint at0 = q[k] * 3;
         sr += w[k] * points[at0];
@@ -979,6 +1319,13 @@ void mirror(uint3 at : SV_DispatchThreadID) {
         sb += w[k] * points[at0 + 2];
         so += w[k] * sky[q[k]];
         sum += w[k];
+        if (probe != 0) {
+            float4 lt = sky[LOCAL_AT + q[k]];
+            if (lt.y > 0.0) {
+                local_sum += w[k] * lt.x;
+                local_w += w[k];
+            }
+        }
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
@@ -1007,21 +1354,33 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     }
     // (constant below 0: not so, for the frame replayer's comparisons: as
     // when looking down at the road, no sky in the view.)
-    // Either only where the title's own light is the sky's (`sky_lit`): a
-    // room with a window that shows sky, or whose lamps its screen traces
-    // find, is not out of doors.
-    float lit = sky_lit();
+    // Either only where this place's title light is the sky's (`sky_lit_of`):
+    // with the local gate on (`probe != 0`), shaded interiors (garages, tunnel
+    // mouths, under bridges) stay bounded even with daylight outside in view.
+    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    float lit = sky_lit_of(place_title);
     if (constant >= 0.0) open = max(open, lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
     // Out of doors by the title's own light too, which does not go when the
     // sky leaves the view (constant -2: not so either, to see what the bound
     // does indoors).
-    if (constant > -1.5) open = max(open, lit * outdoors());
+    if (constant > -1.5) open = max(open, lit * outdoors_of(place_title));
     float3 was = unpack(light[p]);
     float has = dot(was, LUMA);
-    // No less than `most` times the title's own typical light either.
-    float cap = most * max(dot(found, LUMA), title_light());
+    // No less than `most` times this place's title light either.
+    float cap = most * max(dot(found, LUMA), place_title);
     float top = lerp(cap, max(has, cap), open);
-    if (has > top) was *= top / max(has, 1e-6);
+    if (has > top) {
+        float scale = top / max(has, 1e-6);
+        was *= scale;
+        // When heavily clamped (>4x over cap: a daytime sky miss indoors, not
+        // a nearby colored SSR hit), shift the sky's blue tint toward the
+        // directional room color.
+        float fl = dot(found, LUMA);
+        if (fl > 1e-5) {
+            float3 room_tint = found * (top / fl);
+            was = lerp(was, room_tint, smoothstep(0.25, 0.05, scale));
+        }
+    }
     if (air > 0.0) was = max(was, air * found);
     light[p] = pack(was);
 }
@@ -1032,8 +1391,9 @@ void mirror(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
-/// Bytes of the points' sky shares.
-pub(crate) const SKY_BYTES: u64 = (160 * 90 + 8) * 16;
+/// Bytes of the points' sky shares and per-point local title light (raw +
+/// smoothed, `PX * PY * 3 + BANDS` float4s).
+pub(crate) const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1047,7 +1407,9 @@ struct Pass {
     typical: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    alpha: ID3D12PipelineState,
     sky: ID3D12PipelineState,
+    probe: ID3D12PipelineState,
     mirror: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -1138,22 +1500,27 @@ pub(crate) const PROBE_AT: usize = 208;
 /// the most and the least, for a picture of that size.
 #[cfg(test)]
 pub(crate) fn reflect_words(level: f32, most: f32, least: f32, size: [u32; 2]) -> [u32; 15] {
-    reflect_words_gated(level, most, least, size, 1.0, true)
+    reflect_words_gated(level, most, least, size, FALLBACK_CAMERA, 1.0, true, true)
 }
 
-/// The same, and what says the view is out of doors, where the title's
-/// reflections stay: above 0 (always so in a run) sky in the view or the
-/// title's own light; 0 only the title's own light (as when looking down at
-/// the road); below 0 nothing (what the bound does indoors). `skylit`: either
-/// counts only where the title's own light is the sky's (`sky_lit` in the
-/// passes; the sky probe must be bound at root parameter 7).
+/// The same, with the view's camera `[near, tan_y]` and what says the view is
+/// out of doors, where the title's reflections stay: above 0 (always so in a
+/// run) sky in the view or the title's own light; 0 only the title's own light
+/// (as when looking down at the road); below 0 nothing (what the bound does
+/// indoors). `skylit`: either counts only where the title's own light is the
+/// sky's (`sky_lit` in the passes; the sky probe must be bound at root
+/// parameter 7). `local_gate`: evaluate the outdoors/sky-lit gate per place
+/// from the smoothed local title light (`VICTORY_AMBIENT_LOCAL_GATE`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reflect_words_gated(
     level: f32,
     most: f32,
     least: f32,
     size: [u32; 2],
+    camera: [f32; 2],
     outdoors: f32,
     skylit: bool,
+    local_gate: bool,
 ) -> [u32; 15] {
     let mut words = [0u32; 15];
     let gate = if outdoors > 0.0 {
@@ -1163,19 +1530,20 @@ pub(crate) fn reflect_words_gated(
     } else {
         -2.0
     };
-    for (to, v) in words.iter_mut().zip([level, gate, 0.0, 1.0, 0.1, 0.45]) {
+    for (to, v) in words.iter_mut().zip([level, gate, 0.0, 1.0, camera[0], camera[1]]) {
         *to = v.to_bits();
     }
     words[6] = size[0];
     words[7] = size[1];
     words[9] = most.to_bits();
     words[10] = least.to_bits();
+    words[11] = u32::from(local_gate);
     words[13] = if skylit { 1.0f32 } else { 0.0 }.to_bits();
     words
 }
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let (root, [keep, mean, place, gather, tally, typical, raise, air, sky, mirror]) = pipelines(device, [
+    let (root, [keep, mean, place, gather, tally, typical, raise, air, alpha, sky, probe, mirror]) = pipelines(device, [
         ("KEEP", s!("keep")),
         ("KEEP", s!("mean")),
         ("PLACE", s!("place")),
@@ -1184,7 +1552,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         ("TITLE", s!("typical")),
         ("RAISE", s!("raise")),
         ("AIR", s!("clear_air")),
+        ("ALPHA", s!("bound_alpha")),
         ("SKY", s!("sky_share")),
+        ("SKY", s!("sample_probe")),
         ("MIRROR", s!("mirror")),
     ])?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
@@ -1198,7 +1568,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         typical,
         raise,
         air,
+        alpha,
         sky,
+        probe,
         mirror,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -1241,7 +1613,7 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
+    /// The scene's depth, for [`Role::Resolve`] and [`Role::Reflect`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
@@ -1249,6 +1621,9 @@ pub(crate) struct Views {
     /// The title's sky probe, for [`Role::Reflect`] (the sky-lit test,
     /// `VICTORY_REFLECT_SKYLIT`); none: the test is left out.
     pub(crate) probe: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The view's camera `[near, tan_y]` read from the title's view constants
+    /// (`VICTORY_AMBIENT_CAMERA`); none: [`FALLBACK_CAMERA`].
+    pub(crate) camera: Option<[f32; 2]>,
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1264,51 +1639,97 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Set::Estimate(_) => (live::level(), 0.0f32),
         Set::Constant(_) => (0.0, live::level()),
     };
-    // The reflections' stand-in needs the estimate's cells and points even
-    // with the indirect light's turned down.
+    // The reflections' and alpha froxels' stand-ins need the estimate's cells,
+    // points and sky shares even with the indirect light's turned down.
     let reflect = reflect_level();
+    let glass = glass_reflect_level();
+    let water = water_reflect_level();
+    let alpha = alpha_limit();
+    let any_extra = reflect > 0.0 || glass > 0.0 || water > 0.0 || alpha > 0.0;
     let lit = level > 0.0 || constant > 0.0;
     // Turned down to nothing while playing: the title's own output.
     let wanted = match role {
-        Role::Reflect => reflect > 0.0 && GATHERED.load(Ordering::Relaxed),
-        Role::Radiance | Role::Resolve => lit || reflect > 0.0,
+        Role::Reflect(k) => match k.target {
+            ReflectTarget::Opaque => any_extra && GATHERED.load(Ordering::Relaxed),
+            ReflectTarget::Glass => glass > 0.0 && GATHERED.load(Ordering::Relaxed) && SKY_READY.load(Ordering::Relaxed),
+            ReflectTarget::Water => water > 0.0 && GATHERED.load(Ordering::Relaxed) && SKY_READY.load(Ordering::Relaxed),
+        },
+        Role::Radiance | Role::Resolve { .. } => lit || any_extra,
         Role::Air => lit,
+        Role::Alpha => alpha > 0.0 && GATHERED.load(Ordering::Relaxed),
+        Role::SkyProbe => any_extra && views.probe.is_some(),
     };
     if !wanted {
         return false;
     }
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    if !matches!(role, Role::Radiance | Role::SkyProbe) && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    if role == Role::Reflect && views.size != GATHERED_SIZE.lock().map_or([0; 2], |s| *s) {
+    if role.is_reflect() && views.size != GATHERED_SIZE.lock().map_or([0; 2], |s| *s) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(size = ?views.size, "no stand-in for the reflections: another size than the diffuse light's");
         });
         return false;
     }
+    let camera = if crate::live::AMBIENT_CAMERA.get() {
+        views.camera.unwrap_or(FALLBACK_CAMERA)
+    } else {
+        FALLBACK_CAMERA
+    };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 5 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, reflect, "a stand-in for the indirect light");
+            tracing::info!(
+                ?role,
+                size = ?views.size,
+                near = camera[0],
+                tan_y = camera[1],
+                level,
+                constant,
+                reflect,
+                glass,
+                water,
+                alpha,
+                "a stand-in for the indirect light"
+            );
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     list.keep(&pass.stats);
     list.keep(&pass.skies);
-    let words = if role == Role::Reflect {
+    let local_gate = crate::live::AMBIENT_LOCAL_GATE.get();
+    let words = if role == Role::SkyProbe {
+        let mut words = [0u32; 15];
+        words[13] = if crate::live::REFLECT_SKYLIT.get() { 1.0f32 } else { 0.0 }.to_bits();
+        words
+    } else if let Role::Reflect(k) = role {
         use crate::live::{REFLECT_LEAST, REFLECT_MOST, REFLECT_SKYLIT};
+        let share = match k.target {
+            ReflectTarget::Opaque => reflect,
+            ReflectTarget::Glass => glass,
+            ReflectTarget::Water => water,
+        };
         let skylit = REFLECT_SKYLIT.get() && views.probe.is_some();
-        reflect_words_gated(reflect, REFLECT_MOST.get().max(0.0), REFLECT_LEAST.get().max(0.0), views.size, 1.0, skylit)
+        reflect_words_gated(
+            share,
+            REFLECT_MOST.get().max(0.0),
+            REFLECT_LEAST.get().max(0.0),
+            views.size,
+            camera,
+            1.0,
+            skylit,
+            local_gate,
+        )
     } else {
         let [strength, radius] = shade();
-        let floats = [level, constant, strength, radius, 0.1, 0.45];
+        let floats = [level, constant, strength, radius, camera[0], camera[1]];
         let mut words = [0u32; 15];
         for (to, v) in words.iter_mut().zip(floats) {
             *to = v.to_bits();
@@ -1316,9 +1737,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[6] = views.size[0];
         words[7] = views.size[1];
         words[8] = follow(role).to_bits();
-        words[9] = 4.0f32.to_bits();
+        words[9] = if role == Role::Alpha { alpha } else { 4.0f32 }.to_bits();
         words[10] = air().to_bits();
-        words[11] = u32::from(crate::lightprobe::on());
+        words[11] = u32::from(if role == Role::Alpha { local_gate } else { crate::lightprobe::on() });
         words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
         words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
         words[14] = (frame_ms(role) / 1000.0).to_bits();
@@ -1332,6 +1753,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        if role == Role::SkyProbe {
+            l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+            l.SetComputeRootDescriptorTable(7, views.probe.unwrap());
+            l.SetPipelineState(&pass.probe);
+            l.Dispatch(1, 1, 1);
+            uav_barrier(l);
+            return true;
+        }
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1339,7 +1768,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(6, pass.skies.GetGPUVirtualAddress());
         // (Read only with the sky-lit test on, which needs the probe.)
-        if role == Role::Reflect {
+        if role.is_reflect() {
             l.SetComputeRootDescriptorTable(7, views.probe.unwrap_or(views.depth));
         }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
@@ -1349,13 +1778,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         let [w, h] = [views.size[0].div_ceil(8), views.size[1].div_ceil(8)];
         match role {
+            Role::SkyProbe => unreachable!(),
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, w, h, views.slices.div_ceil(2)),
-            Role::Resolve => {
+            Role::Alpha => run(
+                &pass.alpha,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(4),
+                views.slices.div_ceil(2),
+            ),
+            Role::Resolve { .. } => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
@@ -1370,9 +1806,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.raise, w, h, 1);
                 }
             }
-            Role::Reflect => {
-                run(&pass.sky, 20, 45, 1);
-                run(&pass.mirror, w, h, 1);
+            Role::Reflect(k) => {
+                if k.target == ReflectTarget::Opaque {
+                    run(&pass.sky, 20, 45, 1);
+                    SKY_READY.store(true, Ordering::Relaxed);
+                    if reflect > 0.0 {
+                        run(&pass.mirror, w, h, 1);
+                    }
+                } else {
+                    run(&pass.mirror, w, h, 1);
+                }
             }
         }
     }
@@ -1384,6 +1827,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 /// them and the cells' places.
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GATHERED_SIZE: Mutex<[u32; 2]> = Mutex::new([0; 2]);
+/// Whether `sky_share` has run (during opaque reflections' resolve) and
+/// populated `skies` and `stats[PROBE_AT]` for glass/water reflections.
+static SKY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -1401,12 +1847,91 @@ mod tests {
 
     #[test]
     fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve { cb: false }));
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_ReflectiveCaustics.."), Some(Role::Resolve { cb: false }));
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_CB_1234.."), Some(Role::Resolve { cb: true }));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics.."),
+            Some(Role::Resolve { cb: true })
+        );
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_0b922bb7.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_RayMiss_06bb6e72.."), Some(Role::SkyProbe));
+        assert_eq!(role(b"..CS_RayMiss_Volumetrics_47ab71a3.."), None);
+        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_b48d48f8.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
-        assert_eq!(role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped.."), Some(Role::Reflect));
-        assert_eq!(role(b"CS_TemporalResolve2_Water_1234"), None);
+        assert_eq!(
+            role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped.."),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"..CS_TemporalResolve1_Opaque_6547aeeef562cc81.."),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"..CS_TemporalResolve1_Opaque_FrameStatistics_0ffd.."),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"..CS_TemporalResolveOpaque_81c535cf.."),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"..CS_TemporalResolveOpaque2_3c9d.."),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"..CS_TemporalResolveOpaque_FrameStatistics_4031.."),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"CS_TemporalResolve1_Alpha_34992f2b"),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"CS_TemporalResolve2_Water_9a33a94e"),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED, depth: WATER_DEPTH }))
+        );
+        assert_eq!(
+            role(b"CS_TemporalResolve1_Water_cdaa46da"),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_1, depth: WATER_DEPTH }))
+        );
+        assert_eq!(
+            role(b"CS_TemporalResolveWater_441c0b39"),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_WATER_PLAIN, depth: WATER_DEPTH }))
+        );
+        assert_eq!(role(b"CS_TemporalResolveAlpha_0687"), None);
+    }
+
+    #[test]
+    fn camera_constants_validate_and_decode() {
+        let pack_view = |tan_x: f32, tan_y: f32, near: f32, far: f32| {
+            let mut words = [0.0f32; 15];
+            words[0] = tan_x;
+            words[1] = tan_y;
+            words[2] = -near * far / (far - near);
+            words[3] = -far / (far - near);
+            words[13] = near;
+            words[14] = far;
+            let mut bytes = [0u8; 60];
+            for (i, w) in words.into_iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bytes
+        };
+        let play = pack_view(0.820513, 0.461538, 0.05, 10000.0);
+        assert_eq!(camera_from_view(&play), Some([0.05, 0.461538]));
+        let closeup = pack_view(0.328205, 0.184615, 0.15, 10000.0);
+        assert_eq!(camera_from_view(&closeup), Some([0.15, 0.184615]));
+        // Truncated or mismatched projection bytes are rejected.
+        assert_eq!(camera_from_view(&play[..56]), None);
+        let mut bad = play;
+        bad[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+        assert_eq!(camera_from_view(&bad), None);
+        assert_eq!(camera_from_view(&[0u8; 60]), None);
+        let nan = pack_view(f32::NAN, 0.45, 0.05, 10000.0);
+        assert_eq!(camera_from_view(&nan), None);
     }
 
     /// The views the stand-in takes are among those the title's programs
@@ -1454,7 +1979,9 @@ mod tests {
             ("TITLE", s!("typical")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
+            ("ALPHA", s!("bound_alpha")),
             ("SKY", s!("sky_share")),
+            ("SKY", s!("sample_probe")),
             ("MIRROR", s!("mirror")),
         ] {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
@@ -1469,18 +1996,34 @@ mod tests {
     }
 
     #[test]
+    fn alpha_settings() {
+        assert_eq!(alpha_parse(None), ALPHA_DEFAULT);
+        assert_eq!(alpha_parse(Some("")), ALPHA_DEFAULT);
+        assert_eq!(alpha_parse(Some("off")), 0.0);
+        assert_eq!(alpha_parse(Some("0")), 0.0);
+        assert_eq!(alpha_parse(Some("on")), ALPHA_DEFAULT);
+        assert_eq!(alpha_parse(Some("1.5")), 1.5);
+        assert_eq!(alpha_parse(Some("-1")), 0.0);
+    }
+
+    #[test]
     fn reflect_settings() {
         assert_eq!(reflect_parse(None), REFLECT_DEFAULT);
+        assert_eq!(reflect_parse(Some("")), REFLECT_DEFAULT);
         assert_eq!(reflect_parse(Some("on")), 1.0);
         assert_eq!(reflect_parse(Some("0.5")), 0.5);
         assert_eq!(reflect_parse(Some("off")), 0.0);
         assert_eq!(reflect_parse(Some("0")), 0.0);
         let words = reflect_words(0.7, 2.0, 0.25, [2560, 1440]);
         assert_eq!(f32::from_bits(words[0]), 0.7);
+        assert_eq!((f32::from_bits(words[4]), f32::from_bits(words[5])), (0.1, 0.45));
         assert_eq!((words[6], words[7]), (2560, 1440));
         assert_eq!((f32::from_bits(words[9]), f32::from_bits(words[10])), (2.0, 0.25));
+        assert_eq!(words[11], 1);
         assert_eq!(f32::from_bits(words[13]), 1.0);
-        let old = reflect_words_gated(0.7, 2.0, 0.25, [2560, 1440], 1.0, false);
+        let old = reflect_words_gated(0.7, 2.0, 0.25, [2560, 1440], [0.15, 0.1846], 1.0, false, false);
+        assert_eq!((f32::from_bits(old[4]), f32::from_bits(old[5])), (0.15, 0.1846));
+        assert_eq!(old[11], 0);
         assert_eq!(f32::from_bits(old[13]), 0.0);
     }
 

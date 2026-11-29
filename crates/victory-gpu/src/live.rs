@@ -125,6 +125,13 @@ fn ambient_at_start() -> f32 {
     0.0
 }
 
+/// The stand-in reads the camera's near plane and vertical field of view from
+/// each view's constants (`crate::ambient`, `VICTORY_AMBIENT_CAMERA`; on, `0`
+/// or `off`: the fixed 0.1 m and 0.45 as before).
+pub(crate) static AMBIENT_CAMERA: LiveBool = LiveBool::new("VICTORY_AMBIENT_CAMERA", || {
+    std::env::var("VICTORY_AMBIENT_CAMERA").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
+
 /// The creases' shade is on.
 pub(crate) static AMBIENT_SHADED: LiveBool = LiveBool::new("VICTORY_AMBIENT_SHADE on", || true);
 /// The creases' shade: strength and radius in metres (`VICTORY_AMBIENT_SHADE`).
@@ -134,6 +141,20 @@ pub(crate) static AMBIENT_RADIUS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SHADE 
 /// title has; `VICTORY_AMBIENT_AIR`).
 pub(crate) static AMBIENT_AIR: LiveF32 =
     LiveF32::new("VICTORY_AMBIENT_AIR", || env_f32("VICTORY_AMBIENT_AIR").filter(|v| *v > 0.0).unwrap_or(0.0));
+/// The most the alpha light froxels hold indoors (glass, smoke, particles and
+/// haze), as a multiple of the light around (`VICTORY_AMBIENT_ALPHA`, default 2;
+/// `0` or `off`: what the title has).
+pub(crate) static AMBIENT_ALPHA: LiveF32 = LiveF32::new("VICTORY_AMBIENT_ALPHA", alpha_at_start);
+
+#[cfg(windows)]
+fn alpha_at_start() -> f32 {
+    crate::ambient::alpha_at_start()
+}
+
+#[cfg(not(windows))]
+fn alpha_at_start() -> f32 {
+    0.0
+}
 /// How fast the slow mean of the light around follows (time constant in ms;
 /// 0: 0.04 of the way a frame) and the factor of a change taken at once
 /// (`VICTORY_AMBIENT_SETTLE=<ms>,<jump>`).
@@ -145,6 +166,14 @@ pub(crate) static AMBIENT_JUMP: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE j
 /// reflects as a multiple of it (`VICTORY_REFLECT_STANDIN_MOST`, 2) and the
 /// least (`VICTORY_REFLECT_STANDIN_LEAST`, 0).
 pub(crate) static REFLECT_LEVEL: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN", reflect_at_start);
+/// The glass reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_GLASS`,
+/// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
+/// opaque).
+pub(crate) static REFLECT_GLASS: LiveF32 = LiveF32::new("VICTORY_REFLECT_GLASS", glass_reflect_at_start);
+/// The water reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_WATER`,
+/// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
+/// opaque).
+pub(crate) static REFLECT_WATER: LiveF32 = LiveF32::new("VICTORY_REFLECT_WATER", water_reflect_at_start);
 pub(crate) static REFLECT_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_MOST", || {
     env_f32("VICTORY_REFLECT_STANDIN_MOST").filter(|v| *v >= 0.0).unwrap_or(2.0)
 });
@@ -159,6 +188,12 @@ pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 pub(crate) static REFLECT_SKYLIT: LiveBool = LiveBool::new("VICTORY_REFLECT_SKYLIT", || {
     std::env::var("VICTORY_REFLECT_SKYLIT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
 });
+/// Reflections and alpha froxels evaluate the outdoors/sky-lit gate per place
+/// from the smoothed local title diffuse light (`crate::ambient`,
+/// `VICTORY_AMBIENT_LOCAL_GATE`; on, `0` or `off`: whole-view median as before).
+pub(crate) static AMBIENT_LOCAL_GATE: LiveBool = LiveBool::new("VICTORY_AMBIENT_LOCAL_GATE", || {
+    std::env::var("VICTORY_AMBIENT_LOCAL_GATE").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
 
 #[cfg(windows)]
 fn reflect_at_start() -> f32 {
@@ -170,8 +205,31 @@ fn reflect_at_start() -> f32 {
     0.0
 }
 
+#[cfg(windows)]
+fn glass_reflect_at_start() -> f32 {
+    crate::ambient::glass_reflect_at_start()
+}
+
+#[cfg(not(windows))]
+fn glass_reflect_at_start() -> f32 {
+    0.0
+}
+
+#[cfg(windows)]
+fn water_reflect_at_start() -> f32 {
+    crate::ambient::water_reflect_at_start()
+}
+
+#[cfg(not(windows))]
+fn water_reflect_at_start() -> f32 {
+    0.0
+}
+
 fn shade_set() -> [f32; 2] {
-    let mut shade = [1.0, 0.6];
+    // With real camera distances (near 0.05 m in play instead of the old fixed
+    // 0.1 m), 0.3 m in real metres matches the reach 0.6 m had before.
+    let default_radius = if AMBIENT_CAMERA.start() { 0.3 } else { 0.6 };
+    let mut shade = [1.0, default_radius];
     let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
     for (to, v) in shade.iter_mut().zip(set.split(',')) {
         if let Ok(v) = v.trim().parse() {
@@ -308,12 +366,19 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 20] = [
+    static ENTRIES: [Entry; 25] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
             description: "The stand-in for the traced indirect light: the estimate's share, or the constant. 0 leaves the title's own output. F6 / F7 step it.",
             kind: number(&AMBIENT_LEVEL, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Real camera",
+            description: "Read each view's near plane and vertical field of view from the game's view constants. Off: fixed 0.1 m and 0.45 as before.",
+            kind: Kind::Bool(&AMBIENT_CAMERA),
             apply: None,
         },
         Entry {
@@ -346,6 +411,13 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Lighting",
+            label: "Glass & smoke limit",
+            description: "Bounds the alpha light froxels indoors (glass, smoke, particles, haze) to this multiple of the light around, leaving outdoors, windows and zeros alone. 0 keeps the title's.",
+            kind: number(&AMBIENT_ALPHA, 0.0, 8.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
             label: "Light settle time",
             description: "How fast the light around follows when you walk in or out. 0: a fixed share a frame, as before.",
             kind: number(&AMBIENT_SETTLE_MS, 0.0, 5000.0, 0, "ms"),
@@ -367,6 +439,20 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Lighting",
+            label: "Glass reflections",
+            description: "Bounds reflections in glass indoors (windows, windscreens, bottles) using the same estimate and sky-lit test as opaque reflections. 0 keeps the title's.",
+            kind: number(&REFLECT_GLASS, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Water reflections",
+            description: "Bounds sky reflections in covered water (under bridges, piers, indoor pools) using the same estimate and sky-lit test as opaque reflections. 0 keeps the title's.",
+            kind: number(&REFLECT_WATER, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
             label: "Reflection limit",
             description: "The most a surface reflects, as a multiple of the light from the reflected direction. Lower: duller floors indoors.",
             kind: number(&REFLECT_MOST, 0.0, 10.0, 2, "×"),
@@ -384,6 +470,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Reflections: sky-lit test",
             description: "A view keeps the title's sky in its reflections (as out of doors) only where the game's own diffuse light is the sky's. Off: a room whose lamps light the screen, or with a window, may count as out of doors, and smooth surfaces there (eyes, glossy floors) reflect the sky.",
             kind: Kind::Bool(&REFLECT_SKYLIT),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Local outdoors gate",
+            description: "Evaluate the outdoors and sky-lit gate per place from local diffuse light instead of a single whole-view median, so tunnel mouths, open garages and under-bridge water stay bounded while daylight outside stays untouched.",
+            kind: Kind::Bool(&AMBIENT_LOCAL_GATE),
             apply: None,
         },
         Entry {
