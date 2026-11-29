@@ -1665,6 +1665,9 @@ pub(crate) struct HostList {
     /// root signature, a target, viewport and scissor of its own, and the
     /// title's are set again before its next draw (`draw` `State::bind`).
     title_state_lost: std::sync::atomic::AtomicBool,
+    /// It copies the picture before the title's UI composite
+    /// (`crate::framegen`).
+    hudless: std::sync::atomic::AtomicBool,
     /// R2 submission-time preparation attached when this list is submitted
     /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
     /// and M4 timing through `Detached`, `split`, and `Joined`.
@@ -4932,6 +4935,7 @@ impl Host {
             }
             Ok(HostList {
                 title_state_lost: std::sync::atomic::AtomicBool::new(false),
+                hudless: std::sync::atomic::AtomicBool::new(false),
                 prep: Mutex::new(None),
                 allocator,
                 list: rec::Rec::new(list),
@@ -6478,6 +6482,9 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        for _ in runs.iter().filter(|list| list.hudless.load(Ordering::Acquire)) {
+            crate::framegen::submitted_hudless();
+        }
         // R2 / M4: note this submission's turn on the lane, and stop/join any
         // background submission-time prep before reading or detaching its data.
         for list in runs {
@@ -7514,6 +7521,11 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
 
+    /// The list copies the picture before the title's UI composite.
+    pub(crate) fn copies_hudless(&self) {
+        self.hudless.store(true, Ordering::Release);
+    }
+
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
         self.list.as_raw() as usize
@@ -7589,6 +7601,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.hudless.store(false, Ordering::Release);
         if let Some((prep, _)) = self.prep.lock().unwrap_or_else(|e| e.into_inner()).take() {
             prep.finish_for_turn();
         }

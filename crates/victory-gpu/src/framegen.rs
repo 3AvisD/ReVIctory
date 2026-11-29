@@ -1359,6 +1359,15 @@ impl Swap {
         let real_fps = f64::from(self.real) / seconds;
         let share = f64::from(self.generated) / f64::from(self.real.max(1));
         let hudless = f64::from(self.with_hudless) / f64::from(self.generated.max(1));
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        if self.generated > 0 && LINES.fetch_add(1, Relaxed).is_multiple_of(10) {
+            tracing::info!(
+                "FidelityFX frame generation: {} of {} frames generated, {} of them with the HUD-less picture",
+                self.generated,
+                self.real,
+                self.with_hudless
+            );
+        }
         self.rate = (self.generated > 0 || crate::live::FRAMEGEN.get()).then(|| {
             crate::overlay::ui::Generation {
                 presented_fps: measured.unwrap_or(real_fps * (1.0 + share)),
@@ -1576,9 +1585,17 @@ fn is_picture(size: (u32, u32), format: i32, picture: u64, picture_format: i32) 
 /// The title's copy of the HUD-less picture (kept in the common state
 /// between uses), its size and format.
 static HUDLESS: Mutex<Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>> = Mutex::new(None);
-/// Copies taken since the last present, and the title frame of the last.
+/// Lists with a copy submitted since the last present ([`submitted_hudless`]).
 static CAPTURES: AtomicU64 = AtomicU64::new(0);
-static CAPTURED_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A list that copies the HUD-less picture is being submitted. Lists are
+/// translated on several threads ahead of the presents before them: which
+/// frame a copy is of is known only here, on the thread that presents too.
+/// (Counted as it was recorded, the next frame's copy was taken for this
+/// one's, or left out as a second one, and the UI was interpolated.)
+pub(crate) fn submitted_hudless() {
+    CAPTURES.fetch_add(1, Relaxed);
+}
 
 /// Before the title's UI composite on `list`, whose first target is
 /// `resource` (host texture `texture`, in the render target state): copies
@@ -1617,10 +1634,12 @@ pub(crate) fn capture_hudless(
         );
         return;
     }
-    let frame = crate::queue::title_presents() + 1;
-    if CAPTURED_FOR.swap(frame, Relaxed) == frame {
+    // (The first of a list: the title has one composite a frame.)
+    const HUDLESS_COPY: usize = usize::MAX - 0x4a;
+    if !list.first_use(HUDLESS_COPY) {
         return;
     }
+    let frame = crate::queue::title_presents() + 1;
     let mut kept = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
     if kept
         .as_ref()
@@ -1652,7 +1671,7 @@ pub(crate) fn capture_hudless(
         )]);
     }
     crate::list::ensure_state(list, resource, RENDER_TARGET);
-    CAPTURES.fetch_add(1, Relaxed);
+    list.copies_hudless();
     once!(
         info,
         ?size,
