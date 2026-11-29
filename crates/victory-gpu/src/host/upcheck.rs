@@ -1237,7 +1237,10 @@ mod tests {
         host.execute_own(&all);
         settle_now(WHY_SYNC);
         const D: usize = 0x10000;
-        let (mut in_the_air, mut lists) = (0, Vec::new());
+        let (mut in_the_air, mut waits, mut lists) = (0, 0, Vec::new());
+        // Submissions found to read on the CPU what flights may write (a fill,
+        // and behind it what a copy at its place writes).
+        let reads = || super::super::LATE_STATS[16].load(Ordering::Relaxed);
         for round in 0..8u8 {
             title[0..256].fill(2 * round + 1);
             title[256..512].fill(2 * round + 2);
@@ -1246,6 +1249,7 @@ mod tests {
             assert!(ahead.place_copy(start + D, start, 256));
             ahead.close();
             let sent = host.execute_own(&ahead);
+            let before = reads();
             let list = host.new_list().unwrap();
             assert!(list.place_copy(start + D, start + 256, 256));
             // (Half of them of a part of it, behind a copy to other bytes.)
@@ -1255,6 +1259,7 @@ mod tests {
             list.defer_fill_buffer(&buffer, data, (start + D + at) as *const u8, n);
             list.close();
             host.execute_own(&list);
+            waits += reads() - before;
             in_the_air += usize::from(super::super::submissions().1 < sent);
             settle_now(WHY_SYNC);
             // SAFETY: the list's upload memory, filled.
@@ -1264,8 +1269,10 @@ mod tests {
             lists.extend([ahead, list]);
         }
         let on = std::env::var_os("VICTORY_PLACED_THROUGH").is_none_or(|v| v != "0");
-        eprintln!("submitted with the flight before still in the air: {in_the_air} of 8");
-        assert_eq!(in_the_air, if on { 8 } else { 0 });
+        eprintln!("submitted with the flight before still in the air: {in_the_air} of 8; waits for reads: {waits}");
+        assert_eq!(waits, if on { 0 } else { 8 });
+        // (On a machine busy with other things a flight may be over by then.)
+        assert!(if on { in_the_air > 2 } else { in_the_air == 0 }, "{in_the_air} of 8");
     }
 
     /// A copy at its place, read behind it in its list through another host
