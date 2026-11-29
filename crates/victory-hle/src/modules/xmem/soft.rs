@@ -392,11 +392,9 @@ struct Work {
 
 static BESIDE: (Mutex<Work>, Condvar) = (Mutex::new(Work { unmap: VecDeque::new(), map: VecDeque::new() }), Condvar::new());
 
-/// How many threads unmap and map beside the title
-/// (`VICTORY_SOFT_BESIDE_THREADS`, 2; at most 8).
-fn beside_threads() -> usize {
-    std::env::var("VICTORY_SOFT_BESIDE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2usize).clamp(1, 8)
-}
+/// How many threads unmap and map beside the title. More are no faster: an
+/// unmapping takes the longer the more threads unmap at once (`leave_bench`).
+const BESIDE_THREADS: usize = 2;
 
 fn beside(unmap: &[usize], map: &[usize]) {
     if unmap.is_empty() && map.is_empty() {
@@ -404,7 +402,7 @@ fn beside(unmap: &[usize], map: &[usize]) {
     }
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for n in 0..beside_threads() {
+        for n in 0..BESIDE_THREADS {
             let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(|| {
                 loop {
                     let (at, goes) = {
