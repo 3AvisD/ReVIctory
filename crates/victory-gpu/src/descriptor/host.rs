@@ -1173,6 +1173,10 @@ pub(crate) fn neutral_line() -> String {
             FLIP_AWAY.load(Relaxed)
         );
     }
+    #[cfg(feature = "diagnostics")]
+    for slot in super::with_view_heap_of(|title, host| host.neutral_longest(3, crate::host::now_ms(), |index| title.handle(index))).unwrap_or_default() {
+        tracing::info!("a slot gray for long: {slot}");
+    }
     format!(
         "slots showing a gray stand-in now: {now} ({had} of them after having shown a texture), the longest for {longest} ms; \
          since the start: {given} given one ({after} after having shown a texture), {nulls} given a null view instead \
@@ -4179,6 +4183,78 @@ impl HostHeap {
             c[at] += 1;
         }
         c
+    }
+
+    /// Diagnostics: the slots that have shown a gray stand-in the longest, at
+    /// most `most` of those at it for five seconds or more: what each is and
+    /// what the queue has of it. (After [`HostHeap::neutral_census`], which
+    /// forgets those that show something else by now.)
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn neutral_longest(&self, most: usize, now: u64, handle: impl Fn(u32) -> Option<u64>) -> Vec<String> {
+        let own = std::ptr::from_ref(self) as usize;
+        let mut slots: Vec<(u64, u32, bool)> = {
+            let shown = NEUTRAL_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            shown
+                .iter()
+                .filter(|((heap, _), (since, _))| *heap == own && now.saturating_sub(*since) >= 5_000)
+                .map(|(&(_, index), &(since, had))| (since, index, had))
+                .collect()
+        };
+        slots.sort_unstable();
+        slots.truncate(most);
+        slots
+            .into_iter()
+            .map(|(since, index, had)| {
+                let words = handle(index).map(|at| {
+                    // SAFETY: the handle is a descriptor slot in title memory.
+                    unsafe { (at as *const [u32; 3]).read_unaligned() }
+                });
+                let view = handle(index).and_then(super::view);
+                let what = match &view {
+                    Some(View::Placed(false, resource, desc)) => {
+                        let (at, first) = (placed_address(desc), crate::resource::first_mip(desc));
+                        let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(0);
+                        let mapped = if at == 0 { 0 } else { crate::texture::mapped_bytes(at as *const u8, len as usize) };
+                        let copy = crate::resource::placed_known(at, resource).map(|t| crate::resource::copy_covers(t, first));
+                        format!(
+                            "a placed texture at {at:#x}, {}x{}x{} levels {} format {}, from level {first}, {mapped} of {len} bytes mapped, changed at frame {:?}, its copy has the level: {copy:?}",
+                            resource[4],
+                            resource[6],
+                            resource[7] & 0xffff,
+                            resource[7] >> 16,
+                            resource[8],
+                            crate::soft::texture_pages(at as usize, len as usize).1,
+                        )
+                    }
+                    Some(View::Placed(true, ..)) => "an unordered view placed in memory".to_owned(),
+                    Some(View::Shader(0, _)) => "the title's null view".to_owned(),
+                    Some(View::Shader(r, _)) => match crate::resource::buffer_bytes(*r as crate::object::This) {
+                        Some((_, bytes)) => format!("a buffer of {bytes} bytes"),
+                        None => format!(
+                            "a texture object {r:#x}, filled by the title: {}, with a host copy: {}",
+                            crate::resource::title_fills(*r as crate::object::This),
+                            crate::resource::copy_state(*r as crate::object::This).is_some_and(|c| c.0 == 2)
+                        ),
+                    },
+                    Some(_) => "another kind of view".to_owned(),
+                    None => format!("no view of ours: {words:x?}"),
+                };
+                let queue = match self.textures.of(index).slots.get(&index) {
+                    Some(w) => format!(
+                        "in the queue: due at frame {}, written in {}, {} looks, {} bytes of it uploaded, away since {}",
+                        w.due, w.written, w.looks, w.mapped, w.away
+                    ),
+                    None => "not in the queue".to_owned(),
+                };
+                format!(
+                    "slot {index}, {:.1} s{}: {what}; {queue}; a table's at {} (frame {})",
+                    now.saturating_sub(since) as f64 / 1000.0,
+                    if had { ", had shown a texture" } else { "" },
+                    self.tabled_stamp(index),
+                    crate::frame::current()
+                )
+            })
+            .collect()
     }
 
     /// The slots of this heap that show a gray stand-in now: how many, of
@@ -7716,6 +7792,38 @@ mod tests {
         FLIPS.lock().unwrap().push(Flip { after: 0, heap: own, index: 3, handle, key, late: Some(0), asked: 0 });
         assert_eq!(heap.texture_slots_flip(), 0);
         assert!(queued());
+    }
+
+    /// The slots gray for long are named, those at it for a moment are not.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn slots_gray_for_long_are_named() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let slots = [[0u32; 8]; 8];
+        let at = |index: u32| Some(slots[index as usize].as_ptr() as u64);
+        let mut desc = [0u32; 16];
+        (desc[4], desc[5], desc[10], desc[11]) = (2, 5, 0x10000, 0x7ff1);
+        crate::descriptor::record(at(3).unwrap(), View::Placed(false, [3, 0, 0, 0, 64, 0, 32, 0x7_0001, 98, 1, 0, 0x105, 0, 0], desc));
+        heap.queue_texture(3, true, false, 7);
+        let own = std::ptr::from_ref(&heap) as usize;
+        let now = crate::host::now_ms() + 20_000;
+        {
+            let mut shown = NEUTRAL_SHOWN.lock().unwrap();
+            shown.insert((own, 3), (now.saturating_sub(9_000), true));
+            shown.insert((own, 4), (now.saturating_sub(1_000), true));
+            shown.insert((own, 5), (now.saturating_sub(7_000), false));
+        }
+        {
+            let named = heap.neutral_longest(8, now, at);
+            assert_eq!(named.len(), 2, "{named:?}");
+            assert!(named[0].starts_with("slot 3, ") && named[0].contains("at 0x7ff100010000, 64x32x1 levels 7 format 98, from level 2"), "{named:?}");
+            assert!(named[0].contains("had shown a texture") && named[0].contains("in the queue: due at frame 0, written in 7"), "{named:?}");
+            assert!(named[1].starts_with("slot 5, ") && named[1].contains("no view of ours") && named[1].contains("not in the queue"), "{named:?}");
+            assert_eq!(heap.neutral_longest(1, now, at).len(), 1);
+        }
+        NEUTRAL_SHOWN.lock().unwrap().retain(|k, _| k.0 != own);
     }
 
     /// What was given the gray stand-in counts as having shown a texture only
