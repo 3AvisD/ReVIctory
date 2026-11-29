@@ -2308,9 +2308,9 @@ mod tests {
             settled();
             assert!(behind_now(cpu, 8).is_none(), "nothing there");
         }
-        // Off unless asked for.
+        // Off unless asked for (the run's `VICTORY_SOFT_WRITE_PAGES`).
         scatter(cpu, &pages);
-        assert!(behind(cpu, 8).is_none());
+        assert_eq!(behind(cpu, 8).is_some(), writes_pages());
         scatter(cpu, &[0; 4]);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
