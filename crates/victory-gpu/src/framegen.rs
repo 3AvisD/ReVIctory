@@ -844,6 +844,24 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     }
     PREPARE_ID.store(frame, Relaxed);
     list.prepared(frame);
+    if frame.is_multiple_of(60) {
+        tracing::info!(
+            frame,
+            render = ?inputs.render_size,
+            jitter = ?inputs.jitter,
+            motion_scale = ?inputs.motion_scale,
+            frame_time_ms = inputs.frame_time_ms,
+            reset = inputs.reset,
+            near = inputs.near,
+            far = inputs.far,
+            fov = inputs.fov,
+            meters = inputs.meters,
+            v2 = PREPARE_V2.load(Relaxed),
+            depth = ?inputs.depth.description,
+            motion = ?inputs.motion.description,
+            "FidelityFX frame generation: what a prepare pass is given"
+        );
+    }
     once!(info, frame, render = ?inputs.render_size, display = ?screen.size, "FidelityFX frame generation: first prepare pass recorded");
     true
 }
@@ -940,6 +958,20 @@ fn quiet(api: &Api, swap_chain: usize, generator: &mut Generator) {
     let _ = serialized(|| unsafe { (api.configure)(generator.slot(), &mut c.header) });
 }
 
+/// `VICTORY_FRAMEGEN_DEBUG=1`: FFX's own debug view over each generated frame
+/// (its motion vectors, what it holds for uncovered, the pictures it makes the
+/// frame of) and marks where its history began anew.
+fn debug_flags() -> u32 {
+    const RESET_INDICATORS: u32 = 1 << 1;
+    const DEBUG_VIEW: u32 = 1 << 2;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_DEBUG").is_some_and(|v| v == "1")) {
+        RESET_INDICATORS | DEBUG_VIEW
+    } else {
+        0
+    }
+}
+
 fn configuration(
     swap_chain: usize,
     context: *mut c_void,
@@ -957,7 +989,7 @@ fn configuration(
         enabled,
         allow_async: false,
         hudless: Resource::EMPTY,
-        flags: 0,
+        flags: debug_flags(),
         only_generated: false,
         rect,
         frame,
