@@ -462,6 +462,74 @@ static BEFORE: Mutex<std::collections::BTreeMap<u32, (u64, u64, (u64, u64), &'st
     Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(feature = "diagnostics")]
+thread_local! {
+    /// What [`HostHeap::keep_safely`] or [`HostHeap::keep_other`] said last on
+    /// this thread, and of which slot.
+    static KEEP_SAID: std::cell::RefCell<(u32, String)> = const { std::cell::RefCell::new((u32::MAX, String::new())) };
+}
+
+/// For the frame recording: why a slot is kept or not.
+#[cfg(feature = "diagnostics")]
+fn keep_said(index: u32, what: impl FnOnce() -> String) {
+    if crate::flashrec::recording() {
+        let what = what();
+        KEEP_SAID.with(|s| *s.borrow_mut() = (index, what));
+    }
+}
+
+/// A texture's view in a few words: where, its size and levels, the first and
+/// the count shown, its format.
+#[cfg(feature = "diagnostics")]
+fn view_said(key: u64) -> String {
+    match view_at(key as u32, (key >> 32) as u32) {
+        Some(View::Placed(_, r, d)) => format!(
+            "{:#x} {}x{} {}/{} format {} view {:x?}",
+            placed_address(&d),
+            r[4],
+            r[6],
+            r[7] & 0xffff,
+            r[7] >> 16,
+            r[8],
+            &d[..6]
+        ),
+        Some(view) => format!("{view:?}").chars().take(120).collect(),
+        None => "no view".into(),
+    }
+}
+
+/// For the frame recording: slot `index`, which showed the texture of `shown`
+/// and is written with that of `key`, shows the stand-in now, by `by`.
+#[cfg(feature = "diagnostics")]
+fn swapped(index: u32, shown: u64, key: u64, by: &str) {
+    if !crate::flashrec::recording() || !texture_shown(shown) {
+        return;
+    }
+    let of = |key: u64| view_at(key as u32, (key >> 32) as u32);
+    let kin = match (of(shown), of(key)) {
+        (Some(a), Some(b)) => match kin(&a, &b) {
+            Kin::Same => "same",
+            Kin::Moved => "moved",
+            Kin::Sized => "sized",
+            Kin::Other => "other",
+            Kin::None => "none",
+        },
+        _ => "unknown",
+    };
+    let why = KEEP_SAID.with(|s| {
+        let s = s.borrow();
+        if s.0 == index { s.1.clone() } else { "not asked".into() }
+    });
+    crate::flashrec::note(|| {
+        format!(
+            "swap slot {index} {by} {kin} room {} keep [{why}] from {} to {}",
+            u8::from(crate::resource::room_lately()),
+            view_said(shown),
+            view_said(key)
+        )
+    });
+}
+
+#[cfg(feature = "diagnostics")]
 fn note_before(index: u32, was: u64, by: &'static str) {
     if crate::book::on() {
         let entry = (was, crate::host::now_ms(), crate::host::submissions(), by);
@@ -3764,6 +3832,8 @@ impl HostHeap {
             self.put(index);
             self.clear_twin(index);
             self.neutral_given(index, kept.is_some(), true, Gave::Kept);
+            #[cfg(feature = "diagnostics")]
+            swapped(index, shown, key, "no room");
             self.keep(index, kept);
             stale
         };
@@ -3788,7 +3858,10 @@ impl HostHeap {
                 // A refusal is asked again after a while: the new place may
                 // be filled by then.
                 if k.kept || now.saturating_sub(k.at) < REFUSED_MS {
-                    return k.kept && k.intact();
+                    let keeps = k.kept && k.intact();
+                    #[cfg(feature = "diagnostics")]
+                    keep_said(index, || format!("moved: asked before, kept {} intact {}", k.kept, k.intact()));
+                    return keeps;
                 }
             }
         }
@@ -3826,6 +3899,8 @@ impl HostHeap {
             _ => HeldThere::Unknown,
         };
         let kept = there == HeldThere::Same;
+        #[cfg(feature = "diagnostics")]
+        keep_said(index, || format!("moved: alike {alike} blind {blind} its copy {} there {there:?}", current.is_some()));
         if alike && !kept {
             let n = ALIKE_REFUSED[usize::from(current.is_none() || there != HeldThere::Other)].fetch_add(1, Relaxed);
             if n < 16 {
@@ -3899,6 +3974,8 @@ impl HostHeap {
             }
         }
         let refuse = |why: usize| {
+            #[cfg(feature = "diagnostics")]
+            keep_said(index, || format!("other: refused, {why}"));
             OTHER_COUNTS[why].fetch_add(1, Relaxed);
             let entry = SafeKeep { shown, new, handle, copy: None, kept: false, at: now, until: None };
             SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
@@ -4004,6 +4081,8 @@ impl HostHeap {
             self.put(index);
             self.clear_twin(index);
             self.neutral_given(index, kept.is_some(), true, Gave::Kept);
+            #[cfg(feature = "diagnostics")]
+            swapped(index, shown, key, "kept copy changed");
             self.keep(index, kept);
             stale
         };
@@ -4061,6 +4140,8 @@ impl HostHeap {
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Upload);
+                #[cfg(feature = "diagnostics")]
+                swapped(index, shown, key, "upload");
                 self.keep(index, kept);
             }
             stale
@@ -4180,6 +4261,10 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                #[cfg(feature = "diagnostics")]
+                if f.late.is_some() && was == 0 {
+                    crate::flashrec::note(|| format!("shown slot {} {}", f.index, view_said(f.key)));
+                }
                 FLIPS_MADE.fetch_add(1, Relaxed);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
@@ -4457,6 +4542,8 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.neutral_given(index, stand.is_some(), true, Gave::Gone);
+        #[cfg(feature = "diagnostics")]
+        swapped(index, key, 0, "gone");
         self.keep(index, stand);
     }
 
@@ -5448,6 +5535,8 @@ impl HostHeap {
                     self.put(index);
                     self.clear_twin(index);
                     self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Lists);
+                    #[cfg(feature = "diagnostics")]
+                    swapped(index, shown, key, "lists");
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
@@ -5506,6 +5595,8 @@ impl HostHeap {
             if !made {
                 if standin {
                     self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
+                    #[cfg(feature = "diagnostics")]
+                    swapped(index, shown, key, "written");
                 }
                 self.keep(index, stand);
             }
