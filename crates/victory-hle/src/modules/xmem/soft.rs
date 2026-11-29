@@ -282,6 +282,15 @@ fn settle(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
+/// Tests that ask the system what is at an address: until nothing is left to
+/// be unmapped beside the title.
+#[cfg(test)]
+pub(super) fn settled() {
+    while LEAVES.load(Ordering::Acquire) != 0 {
+        std::thread::yield_now();
+    }
+}
+
 /// What the threads beside the title are to do.
 #[derive(Clone, Copy)]
 enum Beside {
@@ -1423,6 +1432,15 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
+    /// With the table off the title's maps take the path of 11:55
+    /// (`super::legacy`), and nothing is noted of its reservations.
+    fn off() -> bool {
+        if level() == 0 {
+            eprintln!("skipped: the table of streamed pages is off (VICTORY_SOFT_PAGES=1 runs it)");
+        }
+        level() == 0
+    }
+
     /// The title's scattered maps, done beside it as `level` says, for as long
     /// as this lives (on this thread).
     struct Aside;
@@ -1465,6 +1483,9 @@ mod tests {
     /// once and unmapped beside the title; a copy takes a page from there.
     #[test]
     fn scattered_maps_are_made_when_touched() {
+        if off() {
+            return;
+        }
         let _alone = alone();
         let _aside = Aside::of(2);
         let pages = allocate(3);
@@ -1512,6 +1533,9 @@ mod tests {
     /// Done beside the title: mapped with nobody touching them.
     #[test]
     fn scattered_maps_are_made_beside_the_title() {
+        if off() {
+            return;
+        }
         let _alone = alone();
         let _aside = Aside::of(1);
         let pages = allocate(4);
@@ -1531,6 +1555,9 @@ mod tests {
     /// there. So does a map of another page over one that is mapped.
     #[test]
     fn a_scattered_map_waits_for_the_view_it_replaces() {
+        if off() {
+            return;
+        }
         let _alone = alone();
         let _aside = Aside::of(2);
         let pages = allocate(2);
@@ -1567,8 +1594,7 @@ mod tests {
     /// freed reservation has none left.
     #[test]
     fn what_maps_or_frees_there_waits_for_the_view_that_goes() {
-        if level() == 0 {
-            eprintln!("skipped: the table of streamed pages is off (VICTORY_SOFT_PAGES=1 runs it)");
+        if off() {
             return;
         }
         let _alone = alone();
@@ -1646,6 +1672,9 @@ mod tests {
     /// a page is what it wrote into that page, always.
     #[test]
     fn what_the_title_reads_is_the_page_it_mapped() {
+        if off() {
+            return;
+        }
         let _alone = alone();
         const N: usize = 24;
         let pages = allocate(N);
