@@ -469,7 +469,14 @@ fn load(path: &Path) -> Result<Api, String> {
         offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
         "FidelityFX: frame generation versions the SDK offers this adapter"
     );
-    let provider = choose(&offered).map(|at| offered[at].clone());
+    // (`VICTORY_FRAMEGEN_VERSION=4`, to try: the card's own FSR 4 generation,
+    // where the SDK offers it.)
+    let four = std::env::var_os("VICTORY_FRAMEGEN_VERSION").is_some_and(|v| v == "4");
+    let newest = offered.iter().position(|(_, name)| name.starts_with("4.")).filter(|_| four);
+    let provider = newest.or_else(|| choose(&offered)).map(|at| offered[at].clone());
+    if newest.is_some() {
+        PREPARE_V2.store(true, Relaxed);
+    }
     if provider.is_none() {
         tracing::warn!(
             "FidelityFX: no FSR 3.1 frame generation offered; the DLL's default is used, without the camera position it may want (the upscaler's dispatch has none)"
