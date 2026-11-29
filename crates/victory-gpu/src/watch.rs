@@ -195,7 +195,7 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
     }
     let known = published(start, end);
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !j.ahead.holds(first, last) && !local_ahead_holds(first, last) {
         return Some(false);
     }
     if ranged == 0 || !quick_clean() {
@@ -1474,6 +1474,9 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len != 0 {
+        note_our_write(at, len);
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1497,6 +1500,416 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.notes.note(other / PAGE, WHOLE, now);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// R2: submission-time asking and our-write invalidation tracking.
+
+/// Buckets for [`DIRECT_WRITE_BUCKET`] and [`ANY_WRITE_BUCKET`]: 256 KiB per
+/// bucket (`NEWEST_SHIFT`), 16 GiB of address space before two places share
+/// one (sharing only makes the check more conservative).
+const OUR_WRITE_BUCKETS: usize = 1 << 16;
+
+/// Monotonic generation for our own writes to title memory (landings, title
+/// copies, read-backs, kernel reads, remaps).
+static OUR_WRITE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Generation bumped when a step may write anywhere in title memory (`Step::Run`).
+static OUR_WRITE_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Number of direct writes of ours currently in flight (`OurWriteGuard` / `KernelWrite`).
+static OUR_WRITES_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Per 256 KiB bucket: latest generation of a direct write of ours (one that
+/// sets kernel write-watch bits or changes mappings without noting the journal).
+static DIRECT_WRITE_BUCKET: [std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; OUR_WRITE_BUCKETS];
+/// Per 256 KiB bucket: latest generation of any write of ours, including
+/// `landed_beside` (which notes the journal, so early asks need not re-ask the
+/// kernel, while early fills and texture refreshes must re-read title memory).
+static ANY_WRITE_BUCKET: [std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; OUR_WRITE_BUCKETS];
+
+fn bump_write_buckets(table: &[std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS], first: usize, last: usize, epoch: u64) {
+    if first >= last {
+        return;
+    }
+    let (a, b) = (first >> NEWEST_SHIFT, (last - 1) >> NEWEST_SHIFT);
+    if b - a >= OUR_WRITE_BUCKETS {
+        OUR_WRITE_GLOBAL.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+        return;
+    }
+    for bucket in a..=b {
+        table[bucket & (OUR_WRITE_BUCKETS - 1)].fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn buckets_clean(
+    table: &[std::sync::atomic::AtomicU64; OUR_WRITE_BUCKETS],
+    first: usize,
+    last: usize,
+    gen_before: u64,
+) -> bool {
+    if first >= last {
+        return true;
+    }
+    if OUR_WRITE_GLOBAL.load(std::sync::atomic::Ordering::Acquire) > gen_before {
+        return false;
+    }
+    if OUR_WRITES_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return false;
+    }
+    let (a, b) = (first >> NEWEST_SHIFT, (last - 1) >> NEWEST_SHIFT);
+    if b - a >= NEWEST_MOST {
+        return false;
+    }
+    (a..=b).all(|bucket| table[bucket & (OUR_WRITE_BUCKETS - 1)].load(std::sync::atomic::Ordering::Acquire) <= gen_before)
+}
+
+/// Snapshot of our-write generation before an early asking or early copy begins.
+pub(crate) fn our_write_gen() -> u64 {
+    OUR_WRITE_NEXT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// RAII guard held around a direct write of ours into title memory `[at, at + len)`.
+/// While held, `OUR_WRITES_ACTIVE > 0`; on drop (after the bytes are in title
+/// memory), bumps both `DIRECT_WRITE_BUCKET` and `ANY_WRITE_BUCKET` for the
+/// range and any aliases so any earlier early-ask/fill/texture covering it is
+/// re-checked at the submission's turn.
+pub(crate) struct OurWriteGuard {
+    at: usize,
+    len: usize,
+}
+
+impl Drop for OurWriteGuard {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        note_our_write(self.at, self.len);
+        OUR_WRITES_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Begins a direct write of ours into title memory `[at, at + len)`.
+pub(crate) fn our_write_guard(at: usize, len: usize) -> OurWriteGuard {
+    if len != 0 {
+        OUR_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    OurWriteGuard { at, len }
+}
+
+/// Notes that our own code directly wrote or remapped `[at, at + len)`.
+pub(crate) fn note_our_write(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    bump_write_buckets(&DIRECT_WRITE_BUCKET, first, last, epoch);
+    bump_write_buckets(&ANY_WRITE_BUCKET, first, last, epoch);
+    for (_, others) in elsewhere(at, len) {
+        for other in others {
+            let p = other / PAGE;
+            bump_write_buckets(&DIRECT_WRITE_BUCKET, p, p + 1, epoch);
+            bump_write_buckets(&ANY_WRITE_BUCKET, p, p + 1, epoch);
+        }
+    }
+}
+
+/// Notes that `landed_beside` wrote `spans` (and their aliases) via another
+/// view: `JOURNAL.notes` already has those pages, so only `ANY_WRITE_BUCKET`
+/// is bumped (invalidating early fills and early texture refreshes without
+/// forcing a kernel `GetWriteWatch` re-ask).
+fn note_beside_write(spans: &[(usize, usize)], aliases: &[(usize, Vec<usize>)]) {
+    if spans.is_empty() {
+        return;
+    }
+    let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+        bump_write_buckets(&ANY_WRITE_BUCKET, first, last, epoch);
+    }
+    for (_, others) in aliases {
+        for &other in others {
+            let p = other / PAGE;
+            bump_write_buckets(&ANY_WRITE_BUCKET, p, p + 1, epoch);
+        }
+    }
+}
+
+/// Notes a write of ours whose destination range is unknown (e.g. `Step::Run`):
+/// invalidates every earlier early ask, fill, and texture refresh.
+pub(crate) fn note_global_our_write() {
+    let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    OUR_WRITE_GLOBAL.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Whether no direct write of ours (landing, title copy, remap, kernel read)
+/// touched 64 KiB pages `[first, last)` after `gen_before`, nor is any direct
+/// write currently in flight.
+pub(crate) fn our_direct_writes_clean(first: usize, last: usize, gen_before: u64) -> bool {
+    buckets_clean(&DIRECT_WRITE_BUCKET, first, last, gen_before)
+}
+
+/// Whether no write of ours (including `landed_beside`) touched byte range
+/// `[start, end)` after `gen_before`, nor is any direct write in flight.
+pub(crate) fn our_any_writes_clean(start: usize, end: usize, gen_before: u64) -> bool {
+    if start >= end {
+        return true;
+    }
+    buckets_clean(&ANY_WRITE_BUCKET, start / PAGE, end.div_ceil(PAGE), gen_before)
+}
+
+thread_local! {
+    /// Per-thread ahead-asked page ranges for R2 early-copy workers: checked
+    /// alongside `JOURNAL.ahead` so early copies answer from `JOURNAL.notes`
+    /// without touching the lane's `JOURNAL.ahead` / `JOURNAL.kept`.
+    static LOCAL_AHEAD: std::cell::RefCell<Option<Ahead>> = const { std::cell::RefCell::new(None) };
+}
+
+fn local_ahead_holds(first: usize, last: usize) -> bool {
+    LOCAL_AHEAD.with(|cell| cell.borrow().as_ref().is_some_and(|ahead| ahead.holds(first, last)))
+}
+
+/// Runs `f` with `covered` (sorted, merged 64 KiB page ranges from an
+/// [`EarlyAsk`]) installed in this thread's `LOCAL_AHEAD`.
+pub(crate) fn with_local_ahead<R>(covered: &[(usize, usize)], f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Ahead>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL_AHEAD.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let mut ahead = Ahead::new();
+    ahead.set(covered.to_vec());
+    let prev = LOCAL_AHEAD.with(|cell| cell.borrow_mut().replace(ahead));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Result of asking the kernel write watch at submission time (R2).
+pub(crate) struct EarlyAsk {
+    /// Journal asking number under which dirty pages were noted.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) asked_at: u64,
+    /// Snapshot of [`our_write_gen`] captured before any `GetWriteWatch` call.
+    pub(crate) our_write_gen: u64,
+    /// Sorted, merged 64 KiB page ranges `(first, last)` asked from the kernel.
+    pub(crate) covered: Vec<(usize, usize)>,
+    /// Number of kernel-asked ranges covered.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) asked_ranges: u64,
+    /// Number of 64 KiB pages found written during the early ask.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) written_pages: u64,
+}
+
+impl EarlyAsk {
+    /// Whether `covered` holds 64 KiB page range `[first, last)`.
+    pub(crate) fn holds(&self, first: usize, last: usize) -> bool {
+        let i = self.covered.partition_point(|r| r.0 <= first);
+        i > 0 && self.covered[i - 1].1 >= last
+    }
+}
+
+/// Merges overlapping or adjacent `(first, last)` page ranges in sorted order.
+fn merge_page_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match out.last_mut() {
+            Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
+/// Whether `[start, end)` is skipped by kernel write-watch askings (empty,
+/// already published by guards, known view memory, or GPU-only).
+pub(crate) fn skipped_by_kernel(start: usize, end: usize) -> bool {
+    start >= end || published(start, end) || refused_as_view(start, end) || gpu_only(start, end)
+}
+
+/// Asks the kernel write watch about `ranges` (byte spans `(start, end)`)
+/// ahead of a submission's turn on the lane (R2). Never acquires
+/// `Asking::hold_all()` and never touches `JOURNAL.ahead` / `JOURNAL.kept`.
+/// Notes every dirty page into `JOURNAL.notes` under a fresh monotonic asking
+/// number so no write is ever lost for any earlier or later submission.
+/// Checks `stop` between kernel runs so it yields promptly if the lane reaches
+/// this submission.
+pub(crate) fn ask_early_ranges(ranges: &[(usize, usize)], stop: &std::sync::atomic::AtomicBool) -> EarlyAsk {
+    let gen_before = our_write_gen();
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        if start < end && !published(start, end) && !refused_as_view(start, end) && !gpu_only(start, end) {
+            pieces.push((start / PAGE, end.div_ceil(PAGE)));
+        }
+    }
+    if pieces.is_empty() {
+        return EarlyAsk {
+            asked_at: 0,
+            our_write_gen: gen_before,
+            covered: Vec::new(),
+            asked_ranges: 0,
+            written_pages: 0,
+        };
+    }
+    pieces.sort_unstable();
+    let gap = ahead_gap();
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= AHEAD_MAX {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push(i..k);
+        i = k;
+    }
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    let mut written: Vec<(usize, u16)> = Vec::new();
+    for run in runs {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let slice = &pieces[run];
+        let run_first = slice[0].0;
+        let run_last = slice.iter().map(|p| p.1).max().unwrap_or(run_first);
+        let _hold = Asking::hold(run_first, run_last);
+        if slice.len() >= 2 {
+            let before = asked.len();
+            ask_run(slice, &mut asked, &mut written);
+            // Any individual piece not covered by `ask_run` (e.g., a split left
+            // a single piece alone) is asked here too so it joins `covered`.
+            let mut covered_now = Ahead::new();
+            covered_now.set(asked[before..].to_vec());
+            let mut singles: Vec<(usize, usize)> = slice
+                .iter()
+                .copied()
+                .filter(|&(f, l)| !covered_now.holds(f, l))
+                .collect();
+            singles = not_in_another(singles);
+            for (f, l) in singles {
+                if let Some(pages) = kernel_written(f, l) {
+                    written.extend(pages);
+                    asked.push((f, l));
+                }
+            }
+        } else {
+            let (f, l) = slice[0];
+            if let Some(pages) = kernel_written(f, l) {
+                written.extend(pages);
+                asked.push((f, l));
+            }
+        }
+    }
+    note_hot(&written);
+    let written_pages = written.len() as u64;
+    let asked_at = if port_journal() {
+        note_shared(&written)
+    } else {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for (page, parts) in written {
+            j.notes.note(page, parts, now);
+        }
+        now
+    };
+    let covered = merge_page_ranges(asked);
+    let asked_ranges = covered.len() as u64;
+    EarlyAsk { asked_at, our_write_gen: gen_before, covered, asked_ranges, written_pages }
+}
+
+/// Counts from [`install_early_and_ask`].
+#[derive(Default, Clone, Copy)]
+pub(crate) struct EarlyInstallStats {
+    pub(crate) reused_ranges: u64,
+    pub(crate) missing_ranges: u64,
+    pub(crate) check_diffs: u64,
+    pub(crate) check_pages: u64,
+}
+
+/// On the lane, installs `valid_covered` (64 KiB page ranges already asked at
+/// submit and verified free of intervening our-writes and wait-floor advances)
+/// and asks the kernel only for `missing_ranges` (byte spans).
+///
+/// With `check == true`, re-asks every range in `valid_covered` from the
+/// kernel at the turn, counts and logs any pages found written between submit
+/// and the turn, and notes them into the journal so check mode is lossless.
+pub(crate) fn install_early_and_ask(
+    valid_covered: &[(usize, usize)],
+    missing_ranges: &[(usize, usize)],
+    check: bool,
+) -> EarlyInstallStats {
+    if !once() {
+        return EarlyInstallStats::default();
+    }
+    let mut stats = EarlyInstallStats {
+        reused_ranges: valid_covered.len() as u64,
+        missing_ranges: missing_ranges.len() as u64,
+        ..Default::default()
+    };
+    ask_once_end();
+    let mut all_covered: Vec<(usize, usize)> = valid_covered.to_vec();
+    let mut extra_written: Vec<(usize, u16)> = Vec::new();
+    if check && !valid_covered.is_empty() {
+        for &(first, last) in valid_covered {
+            let _hold = Asking::hold(first, last);
+            if let Some(pages) = kernel_written(first, last)
+                && !pages.is_empty()
+            {
+                stats.check_diffs += 1;
+                stats.check_pages += pages.len() as u64;
+                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    tracing::warn!(
+                        range = format_args!("{:#x}..{:#x}", first * PAGE, last * PAGE),
+                        pages = pages.len(),
+                        first_page = format_args!("{:#x}", pages[0].0 * PAGE),
+                        "R2 check mode: pages written between submit-time ask and turn"
+                    );
+                }
+                extra_written.extend(pages);
+            }
+        }
+    }
+    if !missing_ranges.is_empty() {
+        let _all = Asking::hold_all();
+        ask_ahead_held(missing_ranges, true);
+        ask_rest(missing_ranges, true);
+        let mut j = journal_mut();
+        let newly = j.ahead.take();
+        all_covered.extend(newly);
+        let all_covered = merge_page_ranges(all_covered);
+        let now = next_asking();
+        for (page, parts) in extra_written {
+            j.notes.note(page, parts, now);
+        }
+        j.ahead_asked = now;
+        j.kept = !all_covered.is_empty();
+        j.ahead.set(all_covered);
+        return stats;
+    }
+    let all_covered = merge_page_ranges(all_covered);
+    if !extra_written.is_empty() && port_journal() {
+        let _ = note_shared(&extra_written);
+        extra_written.clear();
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    for (page, parts) in extra_written {
+        j.notes.note(page, parts, now);
+    }
+    j.ahead_asked = now;
+    j.kept = !all_covered.is_empty();
+    j.ahead.set(all_covered);
+    stats
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1591,6 +2004,9 @@ fn writes_of_views(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    if local_ahead_holds(first, last) {
+        return Some(fresh());
+    }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
         #[cfg(feature = "diagnostics")]
@@ -1611,6 +2027,9 @@ fn writes_of_views(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<
     let _range = Asking::hold(first, last);
     if let Some(known) = ahead(&journal()) {
         return Some(known);
+    }
+    if local_ahead_holds(first, last) {
+        return Some(fresh());
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
@@ -1706,7 +2125,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !j.ahead.holds(first, last) && !local_ahead_holds(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3290,6 +3709,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
     }
+    note_beside_write(spans, &elsewhere);
     for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
         crate::descriptor::host::remapped(other, BLOCK);
     }
@@ -4453,6 +4873,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         // bit nor claim, and is only to spare it the second.)
         KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner()).push((first, last));
         KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        OUR_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         in_flight(Step::WriteNoted);
     }
@@ -4496,11 +4917,13 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        note_our_write(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         let mut kernel = KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = kernel.iter().position(|&r| r == (self.0, self.1)) {
             kernel.swap_remove(i);
             KERNEL_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
+        OUR_WRITES_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -4555,6 +4978,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    note_our_write(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     // The runtime's table's pages there and at other addresses of the same
@@ -4896,6 +5320,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    note_our_write(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4906,6 +5331,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    note_our_write(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -4931,6 +5357,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if len != 0 {
+        note_our_write(at, len);
+    } else {
+        note_global_our_write();
+    }
     gpu_only_freed(at, len);
     // Title memory in place there (`crate::inplace`): let go first, so the
     // heap on its pages does not refuse the call. (Asked of Windows only
@@ -8041,5 +8472,130 @@ mod kernel_write_tests {
             let g = guards_shared();
             assert!(!g.held.contains(at / BLOCK) && !published(at, at + BLOCK), "{how}: still taken for a hole");
         }
+    }
+
+    /// R2 early-ask records dirty pages into `JOURNAL.notes` without clobbering
+    /// `JOURNAL.ahead` / `JOURNAL.kept`, and `with_local_ahead` answers from
+    /// the journal with zero extra kernel calls.
+    #[test]
+    fn r2_early_ask_records_dirty_pages_and_local_ahead_answers_from_journal() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_test_at_a_time();
+        let len = 4 * PAGE;
+        // SAFETY: allocates a private write-watched region for this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: write to page 1 of our own allocation.
+        unsafe { ((base + PAGE + 16) as *mut u64).write_volatile(0x1234_5678) };
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let early = ask_early_ranges(&[(base, base + len)], &stop);
+        assert!(early.holds(base / PAGE, (base + len) / PAGE));
+        assert!(early.asked_ranges >= 1);
+        assert!(early.written_pages >= 1);
+        assert!(!journal().kept, "early ask must not clobber the lane's JOURNAL.kept");
+
+        with_local_ahead(&early.covered, || {
+            let (now, notes) = writes(base, base + len, true).expect("answered via LOCAL_AHEAD");
+            assert!(now >= early.asked_at);
+            assert!(
+                notes.iter().any(|&(p, w)| p == base / PAGE + 1 && w >= early.asked_at),
+                "page 1 must be present in journal notes"
+            );
+        });
+
+        // SAFETY: frees our own test allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// R2 check mode (`install_early_and_ask(..., check = true)`) detects and
+    /// counts pages written between submit-time early ask and the lane turn,
+    /// and notes them into the journal so check mode is lossless.
+    #[test]
+    fn r2_install_early_check_mode_catches_writes_between_submit_and_turn() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_test_at_a_time();
+        let len = 4 * PAGE;
+        // SAFETY: private write-watched allocation for this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: initial write to page 0 before submit-time ask.
+        unsafe { ((base + 32) as *mut u64).write_volatile(1) };
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let early = ask_early_ranges(&[(base, base + len)], &stop);
+        assert!(early.holds(base / PAGE, (base + len) / PAGE));
+
+        // Clean case: no writes between early ask and turn -> 0 diffs.
+        let clean_stats = install_early_and_ask(&early.covered, &[], true);
+        assert_eq!(clean_stats.check_diffs, 0);
+        assert_eq!(clean_stats.check_pages, 0);
+        ask_once_end();
+
+        // Rogue write to page 2 between submit-time ask and turn -> caught!
+        let early2 = ask_early_ranges(&[(base, base + len)], &stop);
+        // SAFETY: write to page 2 after submit-time ask.
+        unsafe { ((base + 2 * PAGE + 64) as *mut u64).write_volatile(2) };
+        let diff_stats = install_early_and_ask(&early2.covered, &[], true);
+        assert_eq!(diff_stats.check_diffs, 1);
+        assert!(diff_stats.check_pages >= 1);
+        // Verify page 2 was noted in journal (lossless check mode).
+        let (_, notes) = writes(base, base + len, true).unwrap();
+        assert!(notes.iter().any(|&(p, _)| p == base / PAGE + 2));
+        ask_once_end();
+
+        // SAFETY: frees our test allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// R2 our-write invalidation rules:
+    /// - `OurWriteGuard` invalidates while active and marks direct+any buckets on drop.
+    /// - `note_beside_write` invalidates `ANY_WRITE_BUCKET` (fills/textures) without
+    ///   forcing a kernel re-ask on `DIRECT_WRITE_BUCKET` (journal already updated).
+    /// - `note_global_our_write` invalidates everything from earlier generations.
+    #[test]
+    fn r2_our_write_guard_and_beside_invalidation_rules() {
+        let _one = crate::watch::one_test_at_a_time();
+        let addr_a = 0x1000_0000usize;
+        let addr_b = 0x2000_0000usize;
+        let addr_c = 0x3000_0000usize;
+
+        let gen0 = our_write_gen();
+        assert!(our_direct_writes_clean(addr_a / PAGE, addr_a / PAGE + 1, gen0));
+        assert!(our_any_writes_clean(addr_a, addr_a + PAGE, gen0));
+
+        {
+            let _guard = our_write_guard(addr_a, PAGE);
+            // Active direct write conservatively reports not-clean everywhere.
+            assert!(!our_direct_writes_clean(addr_a / PAGE, addr_a / PAGE + 1, gen0));
+            assert!(!our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen0));
+            assert!(!our_any_writes_clean(addr_b, addr_b + PAGE, gen0));
+        }
+
+        // After drop: addr_a is dirty, distant addr_b is clean again.
+        assert!(!our_direct_writes_clean(addr_a / PAGE, addr_a / PAGE + 1, gen0));
+        assert!(!our_any_writes_clean(addr_a, addr_a + PAGE, gen0));
+        assert!(our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen0));
+        assert!(our_any_writes_clean(addr_b, addr_b + PAGE, gen0));
+
+        // Beside landing only bumps ANY_WRITE_BUCKET, not DIRECT_WRITE_BUCKET.
+        let gen1 = our_write_gen();
+        note_beside_write(&[(addr_c, PAGE)], &[]);
+        assert!(our_direct_writes_clean(addr_c / PAGE, addr_c / PAGE + 1, gen1));
+        assert!(!our_any_writes_clean(addr_c, addr_c + PAGE, gen1));
+        assert!(our_any_writes_clean(addr_b, addr_b + PAGE, gen1));
+
+        // Global write (`Step::Run`) invalidates all earlier generations.
+        let gen2 = our_write_gen();
+        assert!(our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen2));
+        note_global_our_write();
+        assert!(!our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen2));
+        assert!(!our_any_writes_clean(addr_b, addr_b + PAGE, gen2));
     }
 }

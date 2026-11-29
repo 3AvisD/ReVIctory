@@ -1662,6 +1662,18 @@ pub(crate) struct HostList {
     /// root signature, a target, viewport and scissor of its own, and the
     /// title's are set again before its next draw (`draw` `State::bind`).
     title_state_lost: std::sync::atomic::AtomicBool,
+    /// R2 submission-time preparation attached when this list is submitted
+    /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
+    /// and M4 timing through `Detached`, `split`, and `Joined`.
+    prep: Mutex<Option<(std::sync::Arc<prep::SubmissionPrep>, usize)>>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if let Some((prep, _)) = self.prep.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            prep.finish_for_turn();
+        }
+    }
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2671,6 +2683,9 @@ struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Active-flight guards acquired by `card_dirty` so R2 early-prep does not
+    /// mutate `card.staging` while this submission uploads from it.
+    _flight_guards: Vec<crate::shadow::FlightGuard>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
@@ -3112,6 +3127,8 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Active-flight guards on every `Shadow` used by this submission (R2).
+    flight_guards: Vec<crate::shadow::FlightGuard>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -3128,6 +3145,8 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Released automatically when this flight lands and is dropped (R2).
+    _flight_guards: Vec<crate::shadow::FlightGuard>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3265,6 +3284,48 @@ fn flying() -> bool {
     let line = line();
     // (With the relay: also while flights are being landed.)
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+}
+
+/// Snapshot of title-memory ranges that flights currently in the air may write
+/// (used by R2 early-prep workers to avoid copying over unlanded flight writes).
+pub(super) fn flying_written_snapshot() -> Vec<(usize, usize)> {
+    if !late() {
+        return Vec::new();
+    }
+    line().written.clone()
+}
+
+/// Acquires active-flight holds (`Shadow::acquire_flight`) on every distinct
+/// `Shadow` refreshed or written by `runs` so R2 early-prep workers cannot
+/// mutate those copies while this submission prepares or runs on the card.
+fn acquire_flight_guards(
+    runs: &[&HostList],
+    whole: Option<&[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)]>,
+) -> Vec<crate::shadow::FlightGuard> {
+    let mut seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
+    let mut guards = Vec::new();
+    if let Some(whole) = whole {
+        guards.reserve(whole.len());
+        for &(shadow, _, _) in whole {
+            if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                guards.push(shadow.acquire_flight());
+            }
+        }
+    }
+    for list in runs {
+        for step in &list.deferred().copies {
+            let shadow = match step {
+                Step::Refresh(shadow, ..) if whole.is_none() => shadow,
+                Step::GpuWrite(shadow, ..) => shadow,
+                Step::Placed(p) => &p.shadow,
+                _ => continue,
+            };
+            if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                guards.push(shadow.acquire_flight());
+            }
+        }
+    }
+    guards
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -4346,6 +4407,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
+    prep::line(frames);
     crate::picked::log(frames);
     crate::bake::log();
     #[cfg(feature = "diagnostics")]
@@ -4384,6 +4446,7 @@ mod joints;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+pub(crate) mod prep;
 pub(crate) mod preludes;
 pub(crate) mod rec;
 mod send;
@@ -4600,9 +4663,13 @@ fn read_backs_now(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
+        let (from, to) = back.range();
+        let _write_guard = crate::watch::our_write_guard(from, to.saturating_sub(from));
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+        let span = if *rows == 0 { 0 } else { (*rows - 1) * pitch + row };
+        let _write_guard = crate::watch::our_write_guard(*at, span);
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -4852,6 +4919,7 @@ impl Host {
             }
             Ok(HostList {
                 title_state_lost: std::sync::atomic::AtomicBool::new(false),
+                prep: Mutex::new(None),
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
@@ -5033,7 +5101,7 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let (mut dirty, card_guards) = crate::shadow::card_dirty(sent_as);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
@@ -5200,6 +5268,7 @@ impl Host {
             ranges: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _flight_guards: card_guards,
             lists: used,
             sent_as,
             looks,
@@ -5763,6 +5832,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
+                    let _write_guard = crate::watch::our_write_guard(at, bytes);
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -6050,6 +6120,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                _flight_guards: sent.flight_guards,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6119,6 +6190,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                _flight_guards: sent.flight_guards,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6274,7 +6346,10 @@ impl Host {
                         }
                         landed.push((flight.lists, flight.order));
                     }
-                    Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
+                    Late::Write(at, what, bytes) => {
+                        let _write_guard = crate::watch::our_write_guard(at, bytes);
+                        what.write(at as *mut u8, bytes);
+                    }
                     Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
                 }
             }
@@ -6389,6 +6464,14 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // R2 / M4: note this submission's turn on the lane, and stop/join any
+        // background submission-time prep before reading or detaching its data.
+        for list in runs {
+            if let Some((prep, _)) = list.prep() {
+                prep.note_turn();
+                prep.finish_for_turn();
+            }
+        }
         // What the heap pass found for these lists, among their steps before
         // anything looks at them ([`coming_at_submit`]).
         for list in runs {
@@ -6404,9 +6487,14 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // Reuse any `ListFront`s already folded at submission+translated time (R2).
+        let mut pre_folded: Vec<Option<ListFront>> = runs
+            .iter()
+            .map(|list| list.prep().and_then(|(p, _)| p.take_front(list)))
+            .collect();
         // The lists folded per copy on the threads beside meanwhile
-        // ([`plan_ahead`]).
-        let mut plan = plan_ahead().then(|| Plan::start(runs));
+        // ([`plan_ahead`]), skipped if R2 already folded all of them.
+        let mut plan = (plan_ahead() && !pre_folded.iter().all(Option::is_some)).then(|| Plan::start(runs));
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -6512,15 +6600,33 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        // The lists' folds made beside ([`plan_ahead`]), our own list's here.
+        // The lists' folds made beside ([`plan_ahead`] or R2 [`prep`]), our own list's here.
         let mut folded: Option<Vec<ListFront>> = None;
+        let mut turn_prep: Option<prep::TurnPrep> = None;
+        let flight_guards: Vec<crate::shadow::FlightGuard>;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            if let Some(plan) = plan.as_mut() {
+            if pre_folded.iter().any(Option::is_some) {
+                let textures = wide_textures();
+                let ours = usize::from(own.is_some());
+                let mut out = Vec::with_capacity(runs.len());
+                for (n, list) in runs.iter().enumerate() {
+                    let reused = n.checked_sub(ours).and_then(|k| pre_folded.get_mut(k)?.take());
+                    out.push(reused.unwrap_or_else(|| list_front(&list.deferred().copies, textures)));
+                }
+                folded = Some(out);
+                drop(plan.take());
+            } else if let Some(plan) = plan.as_mut() {
                 folded = Some(plan.take(runs));
+            } else if prep::on() {
+                let textures = wide_textures();
+                folded = Some(runs.iter().map(|list| list_front(&list.deferred().copies, textures)).collect());
             }
             let whole = folded.as_deref().map(join_whole);
+            // Hold every `Shadow` touched by this submission so R2 early-prep
+            // workers cannot mutate them while this submission prepares or flies.
+            flight_guards = acquire_flight_guards(runs, whole.as_deref());
             #[cfg(feature = "diagnostics")]
             if let (Some(fronts), Some(whole)) = (folded.as_deref(), whole.as_deref()) {
                 note_ask_cover(fronts, whole);
@@ -6551,7 +6657,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            if let (Some(fronts), Some(whole_ref)) = (folded.as_deref(), whole.as_deref()) {
+                let air_now = flying_written_snapshot();
+                turn_prep = prep::TurnPrep::apply_for_turn(runs, fronts, whole_ref, &air_now);
+            }
+            if turn_prep.is_none() {
+                crate::watch::ask_once(&ranges);
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -6574,17 +6686,35 @@ impl Host {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, whole.as_deref(), stale, &ranges);
                 settled += settling.elapsed();
+                // Flights just landed into title memory: re-refresh textures
+                // and fills on the lane rather than reusing pre-landing copies.
+                if let Some(tp) = &mut turn_prep {
+                    tp.valid_textures.clear();
+                    tp.valid_fills.clear();
+                }
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
-            let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_STALE);
-            settled += settling.elapsed();
+        } else {
+            flight_guards = acquire_flight_guards(runs, None);
+            if behind && !stale_under_flights(runs).is_empty() {
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                settled += settling.elapsed();
+            }
         }
         #[cfg(feature = "diagnostics")]
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
         batch.unlanded = early::Unlanded::begin(&air);
+        // Mark validated early-refreshed textures as already done for this turn
+        // before `refresh_front` schedules texture refreshes.
+        if let Some(tp) = &turn_prep {
+            for &staging_ptr in &tp.valid_textures {
+                if batch.textures.insert(staging_ptr) {
+                    prep::stat_add(prep::S_TEXTURES_SKIPPED, 1);
+                }
+            }
+        }
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             let folded = folded.or_else(|| plan.as_mut().map(|plan| plan.take(runs)));
@@ -6593,9 +6723,10 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let valid_fills = turn_prep.as_ref().map(|tp| &tp.valid_fills);
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let uploads = list.run_deferred(&mut batch, &air, valid_fills, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let preluding = std::time::Instant::now();
@@ -6769,6 +6900,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                flight_guards,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -6921,6 +7053,7 @@ impl Host {
             // may be what tells the title that they are there.
             read_backs(list);
             for &(at, what, bytes) in &list.deferred().writes {
+                let _write_guard = crate::watch::our_write_guard(at, bytes);
                 what.write(at as *mut u8, bytes);
             }
         }
@@ -6935,6 +7068,7 @@ impl Host {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
         working(was_working);
+        drop(flight_guards);
         None
     }
 
@@ -7352,6 +7486,22 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
 
+    /// Stable identity of this host list across moves into `Detached` (R2).
+    pub(crate) fn id(&self) -> usize {
+        self.list.as_raw() as usize
+    }
+
+    /// Attaches an R2 `SubmissionPrep` (and this list's cut part index) to this
+    /// host list (`queue::behind`).
+    pub(crate) fn set_prep(&self, prep: std::sync::Arc<prep::SubmissionPrep>, part: usize) {
+        *self.prep.lock().unwrap_or_else(|e| e.into_inner()) = Some((prep, part));
+    }
+
+    /// Returns this list's attached R2 `SubmissionPrep` and part index, if any.
+    pub(crate) fn prep(&self) -> Option<(std::sync::Arc<prep::SubmissionPrep>, usize)> {
+        self.prep.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The refreshes that were still to come are put among the steps.
     fn take_coming(&self) {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
@@ -7379,6 +7529,9 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        if let Some((prep, _)) = self.prep.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            prep.finish_for_turn();
+        }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8555,6 +8708,7 @@ impl HostList {
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
+        valid_fills: Option<&std::collections::HashSet<(usize, usize)>>,
         taken: impl Fn(usize) -> bool,
     ) -> Vec<(crate::texture::PreludeUpload, bool)> {
         self.take_coming();
@@ -8617,6 +8771,13 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    if !batch.title_wrote_since_turn
+                        && valid_fills.is_some_and(|vf| vf.contains(&(self.id(), i)))
+                        && !touches(air, src, src + len)
+                    {
+                        prep::stat_add(prep::S_FILLS_SKIPPED, 1);
+                        continue;
+                    }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -8676,6 +8837,7 @@ impl HostList {
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
+                        crate::watch::note_global_our_write();
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -9111,6 +9273,9 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// Set once a title-writing step (`Step::Copy` / `Step::Placed` / `Step::Run`)
+    /// executes during this turn so subsequent early fills are not skipped (R2).
+    title_wrote_since_turn: bool,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -9819,6 +9984,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.title_wrote_since_turn = true;
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -10217,10 +10383,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
-    if title_dst {
+    let _write_guard = if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
-    }
+        Some(crate::watch::our_write_guard(dst as usize, len))
+    } else {
+        None
+    };
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     let since = crate::watch::changes();
@@ -10487,6 +10656,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     if len == 0 {
         return;
     }
+    let _write_guard = crate::watch::our_write_guard(dst as usize, len);
     // Pages the runtime shows through its table (`crate::soft`): written
     // there (a page it does not show any more is left alone, as one that
     // is not mapped); the others as before.

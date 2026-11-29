@@ -376,6 +376,37 @@ pub(crate) fn cut_list(this: This) -> bool {
     !list.earlier.is_empty() || !list.gate.is_empty()
 }
 
+/// Visits every closed [`crate::host::HostList`] of `lists` in submission
+/// order without detaching them, pairing each with its part index (`0` for the
+/// front part before any internal memory-value wait, `>= 1` for parts behind a
+/// wait). Used by R2 submission-time planning (`crate::host::prep`).
+#[cfg(windows)]
+pub(crate) fn for_each_host_part(lists: &[This], mut f: impl FnMut(&crate::host::HostList, usize)) {
+    let mut part = 0usize;
+    let mut seen: Vec<This> = Vec::with_capacity(lists.len());
+    for &this in lists {
+        if this.is_null() || seen.contains(&this) {
+            continue;
+        }
+        seen.push(this);
+        // SAFETY: one of our lists, closed and translated (`Recording::done`),
+        // not yet detached (`SubmissionPrep::before_unfold` serializes detach).
+        let list = unsafe { &*this.cast::<List>() };
+        for earlier in &list.earlier {
+            if !earlier.waits.is_empty() {
+                part += 1;
+            }
+            f(&earlier.host, part);
+        }
+        if !list.gate.is_empty() {
+            part += 1;
+        }
+        if let Some(host) = &list.host {
+            f(host, part);
+        }
+    }
+}
+
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.

@@ -136,6 +136,10 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// R2 submission prep: called when `queue` passes a wait that may have
+    /// been met by the CPU in memory (`raises() == true`), bumping that
+    /// queue's wait floor so earlier submit-time asks on `queue` are re-asked.
+    fn prep_wait_passed(_queue: usize) {}
     /// What the line stands at while this is the first entry of its queue
     /// and nothing is free to run, for [`STOOD`]: one of the `STOOD_*`
     /// numbers.
@@ -235,6 +239,15 @@ impl<W: Work> Lane<W> {
         let number = state.next;
         state.next += 1;
         state.items.push_back(Entry { number, queue, what, mark });
+    }
+
+    /// Whether `queue` currently has a wait (fence or memory value) queued in
+    /// the line ahead of a newly arriving submission.
+    pub(super) fn has_wait(&self, queue: usize) -> bool {
+        self.lock()
+            .items
+            .iter()
+            .any(|e| e.queue == queue && e.what.ask().is_some() && !e.what.folded())
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -460,6 +473,7 @@ impl<W: Work> Lane<W> {
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(theirs_queue, later);
+                        W::prep_wait_passed(theirs_queue);
                     }
                 }
                 Err(what) => {
@@ -547,6 +561,7 @@ impl<W: Work> Lane<W> {
             // before it was met, which is now at the latest.
             let later = W::mark_later();
             self.lock().raise(entry.queue, later);
+            W::prep_wait_passed(entry.queue);
         }
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
@@ -594,6 +609,7 @@ impl<W: Work> Lane<W> {
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
+                        W::prep_wait_passed(queue);
                     }
                 }
                 Err(what) if what.borrows() => {
@@ -604,6 +620,7 @@ impl<W: Work> Lane<W> {
                             if waits {
                                 let later = W::mark_later();
                                 self.lock().raise(queue, later);
+                                W::prep_wait_passed(queue);
                             }
                         }
                         Err(what) => {
@@ -647,8 +664,8 @@ enum Job {
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the parts of it are known when they are; carries its R2 / M4 prep handle.
+    Lists(usize, Recordings, std::sync::Arc<crate::host::prep::SubmissionPrep>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -680,7 +697,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -690,11 +707,12 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, prep) = self else {
             return vec![self];
         };
+        prep.before_unfold();
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let jobs = jobs_of(queue as This, &lists, Some(prep));
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -720,8 +738,8 @@ impl Work for Job {
     }
 
     fn raises(&self) -> bool {
-        // (Without the switch no mark is taken: the memory is not read.)
-        if !crate::port_journal::on() {
+        // (Without either switch no mark/floor is checked: the memory is not read.)
+        if !crate::port_journal::on() && !crate::host::prep::on() {
             return true;
         }
         match self {
@@ -732,6 +750,10 @@ impl Work for Job {
 
     fn marked(&mut self, mark: u64) {
         crate::port_journal::set_mark(mark);
+    }
+
+    fn prep_wait_passed(queue: usize) {
+        crate::host::prep::raise_queue_floor(queue);
     }
 
     fn stands(&self) -> usize {
@@ -1213,22 +1235,51 @@ pub(super) fn drain() {
     STATS[DRAINS].fetch_add(1, Relaxed);
 }
 
+/// Monotonic submission sequence for R2 prep FIFO ordering.
+static PREP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    let seq = PREP_SEQ.fetch_add(1, Relaxed);
+    let behind_wait = LANE.has_wait(queue);
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
             return;
         }
+        let claimable = recordings.iter().all(|r| r.claim_prep());
+        let prep = crate::host::prep::SubmissionPrep::for_recordings(
+            seq,
+            queue,
+            claimable.then(|| recordings.clone()),
+            behind_wait,
+        );
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(recordings.len()));
+        for r in recordings.iter() {
+            let left = left.clone();
+            let prep = prep.clone();
+            r.on_done(move || {
+                if left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    prep.mark_ready();
+                }
+            });
+        }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, prep)]);
         room(before + 1);
         return;
     }
-    let jobs = jobs_of(this, lists);
+    let jobs = jobs_of(this, lists, None);
+    // Attach R2 / M4 prep to the un-waited front `Job::Run` (if any).
+    if let Some(Job::Run(_, taken, _)) = jobs.first() {
+        let prep = crate::host::prep::SubmissionPrep::for_detached(seq, queue, taken, behind_wait);
+        for d in taken {
+            d.host().set_prep(prep.clone(), 0);
+        }
+    }
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
@@ -1249,7 +1300,7 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` is in the line.
-fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+fn jobs_of(this: This, lists: &[This], prep: Option<std::sync::Arc<crate::host::prep::SubmissionPrep>>) -> Vec<Job> {
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
@@ -1269,12 +1320,26 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
         )
     });
     let mut jobs: Vec<Job> = Vec::new();
+    let mut part_idx = 0usize;
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
+        if let Some(prep) = &prep {
+            for d in &taken {
+                d.host().set_prep(prep.clone(), part_idx);
+            }
+        }
         jobs.push(Job::Run(queue, taken, order));
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+            if !waits.is_empty() {
+                part_idx += 1;
+            }
+            if let Some(prep) = &prep {
+                for d in &taken {
+                    d.host().set_prep(prep.clone(), part_idx);
+                }
+            }
             jobs.extend(waits.into_iter().map(Job::Value));
             jobs.push(Job::Run(queue, taken, order));
         }
@@ -1516,6 +1581,9 @@ mod tests {
             };
             MARKS.with(|m| m.borrow_mut().push((name, mark)));
         }
+        fn prep_wait_passed(queue: usize) {
+            PREP_FLOORS.with(|p| p.borrow_mut().push(queue));
+        }
     }
 
     thread_local! {
@@ -1525,6 +1593,8 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Queues that passed a `raises()` wait (`Work::prep_wait_passed`).
+        static PREP_FLOORS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
         /// [`Work::borrow_on`] in a test, and what the line said of the
         /// waits that ended a taking along and of the borrowings.
         static BORROW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1795,5 +1865,31 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// R2 wait-floor and `has_wait`: a queued wait is visible per queue, and
+    /// passing a `raises()` wait notifies `prep_wait_passed` for that queue alone.
+    #[test]
+    fn r2_wait_floor_raises_per_queue_and_has_wait_tracks_queued_waits() {
+        PREP_FLOORS.take();
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        assert!(!lane.has_wait(1));
+        lane.push(1, [T::Wait(f, 1), run("behind_wait")]);
+        lane.push(2, [run("other_queue")]);
+        assert!(lane.has_wait(1));
+        assert!(!lane.has_wait(2));
+        look(&lane);
+        assert!(lane.has_wait(1), "wait is still unmet");
+        assert!(PREP_FLOORS.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["other_queue"]);
+
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert!(!lane.has_wait(1));
+        assert_eq!(PREP_FLOORS.take(), [1]);
+        assert_eq!(*log.lock().unwrap(), ["other_queue", "behind_wait"]);
     }
 }

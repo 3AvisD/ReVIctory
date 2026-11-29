@@ -113,6 +113,42 @@ pub(crate) struct Shadow {
     /// title, and what shaders write is not snapshotted, compared, fetched
     /// or put back (as for a copy in place).
     gpu_only: bool,
+    /// R2 early-copy vs active-flight coordination:
+    /// - `0`: idle (no active flight or lane submission holds it, and no early
+    ///   prep worker is copying into it).
+    /// - `> 0`: count of active flights / lane submissions holding this copy.
+    /// - `-1`: an R2 early-prep worker holds exclusive early-copy access.
+    early_state: std::sync::atomic::AtomicI32,
+}
+
+/// Waiter synchronization for the rare case where the lane needs a `Shadow`
+/// whose `early_state == -1` (an R2 early-prep worker is mid-copy).
+static EARLY_WAIT: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+static EARLY_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Exclusive early-copy hold on a `Shadow` (`early_state == -1`): released on
+/// drop, waking any lane submission waiting to acquire a [`FlightGuard`].
+pub(crate) struct EarlyLock(Arc<Shadow>);
+
+impl Drop for EarlyLock {
+    fn drop(&mut self) {
+        self.0.early_state.store(0, Ordering::SeqCst);
+        if EARLY_WAITERS.load(Ordering::SeqCst) > 0 {
+            let _g = EARLY_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+            EARLY_WAIT.1.notify_all();
+        }
+    }
+}
+
+/// Active-flight / lane hold on a `Shadow` (`early_state > 0`): prevents R2
+/// early-prep workers from mutating `self.data` while the lane or an in-flight
+/// GPU submission reads or writes this copy. Released automatically on drop.
+pub(crate) struct FlightGuard(Arc<Shadow>);
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.0.early_state.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -671,13 +707,24 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, Vec<FlightGuard>) {
     let mut out = Vec::new();
+    let mut guards = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
+        };
+        let touched = shadow.card.as_ref().is_some_and(|c| c.touched.load(Ordering::Acquire));
+        if !touched {
+            return true;
+        }
+        // If an R2 early-prep worker is currently copying into this card shadow
+        // (and this submission itself did not acquire a FlightGuard on it, so it
+        // does not use it), leave it touched for the next submission.
+        let Some(guard) = shadow.try_acquire_flight_now() else {
+            return true;
         };
         let ranges = shadow
             .card
@@ -696,10 +743,11 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));
+            guards.push(guard);
         }
         true
     });
-    out
+    (out, guards)
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -2726,6 +2774,7 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let _write_guard = crate::watch::our_write_guard(at, title.len());
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -3878,6 +3927,66 @@ impl Shadow {
             place: None,
             place_tells: false,
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
+            early_state: std::sync::atomic::AtomicI32::new(0),
+        }
+    }
+
+    /// Non-blocking attempt by an R2 early-prep worker to acquire exclusive
+    /// early-copy ownership (`early_state: 0 -> -1`). Returns `None` if any
+    /// flight or lane submission holds this copy, if shader writes are pending,
+    /// if another early-prep worker is copying it, or if the copy needs no
+    /// CPU refresh (`in_place` / `gpu_only`).
+    pub(crate) fn try_early_lock(self: &Arc<Self>) -> Option<EarlyLock> {
+        if self.place.is_some() || self.gpu_only || self.writes_pending() {
+            return None;
+        }
+        self.early_state
+            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| EarlyLock(self.clone()))
+    }
+
+    /// Acquires an active-flight / lane hold (`early_state >= 0 -> +1`). If an
+    /// R2 early-prep worker is currently mid-copy (`-1`), waits for it to
+    /// finish (at which point the copy is already up to date).
+    pub(crate) fn acquire_flight(self: &Arc<Self>) -> FlightGuard {
+        loop {
+            let state = self.early_state.load(Ordering::Acquire);
+            if state >= 0 {
+                if self
+                    .early_state
+                    .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return FlightGuard(self.clone());
+                }
+                continue;
+            }
+            EARLY_WAITERS.fetch_add(1, Ordering::SeqCst);
+            let mut g = EARLY_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+            while self.early_state.load(Ordering::SeqCst) < 0 {
+                g = EARLY_WAIT.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(g);
+            EARLY_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Non-blocking [`Shadow::acquire_flight`], returning `None` if an R2
+    /// early-prep worker currently holds exclusive early-copy access.
+    pub(crate) fn try_acquire_flight_now(self: &Arc<Self>) -> Option<FlightGuard> {
+        loop {
+            let state = self.early_state.load(Ordering::Acquire);
+            if state < 0 {
+                return None;
+            }
+            if self
+                .early_state
+                .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(FlightGuard(self.clone()));
+            }
         }
     }
 
