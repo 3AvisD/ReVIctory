@@ -132,6 +132,14 @@ over-limit mark never seen. The memory behind it is the title's own heaps
 4,722 MB on Series S), which a higher limit could run past. Leave it; on the Series S profile,
 check the probe for the over-limit mark before considering it.
 
+Lowering it is another matter: the card holds copies of what the pool holds, and at 3.0 GB of
+levels they do not fit beside the targets on a card with 11 GB for this process. A lower limit
+has the title itself choose what to hold. `VICTORY_TITLE_TEX_POOL_MB=<mb>` (1024-6236, off)
+changes the two immediates after comparing the function (`stream_limits.rs`). A level past the
+limit is not taken and sets the over-limit mark (+0x98d26d0), which +0x9da980 (the texture
+manager's frame begin) reads: with it the cut-off at +0x16700 of the manager stays 0xffff, without
+it it is the one at +0x16702. Not followed further, so what the title drops first is not known.
+
 ## 6. Ring in-flight budget 512 MB (not binding)
 
 `vic_StreamRingReserveBudget` (+0x4f2a440): `cmp rdx, 20000000h` at +0x4f2a483. Run 10:38: at most

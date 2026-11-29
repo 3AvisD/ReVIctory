@@ -2074,6 +2074,15 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // Into the pages behind the address, if they are the table of streamed
+        // pages' and mapped nowhere there (`VICTORY_SOFT_WRITE_PAGES`).
+        if let Some(behind) = super::xmem::pages_behind(request.destination as usize, len) {
+            match behind.write(&mut fill) {
+                Some(filled) if filled.is_err() || behind.still() => return filled,
+                Some(_) => {}
+                None => tracing::warn!(len, "dstorage: a destination's pages could not be written; written at its address"),
+            }
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2084,6 +2093,8 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::title_memory_landed(request.destination as usize, len);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
@@ -2126,6 +2137,7 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let _coming = victory_gpu::title_memory_coming(&super::xmem::shown_at(pages, offset, len));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {

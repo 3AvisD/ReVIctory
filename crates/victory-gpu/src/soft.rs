@@ -18,7 +18,7 @@
 //! mapped (once mapped by a fault it is ordinary view memory again, guarded
 //! and asked about as such).
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// The page of the runtime's table and of the guards (`crate::watch`).
@@ -623,7 +623,133 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
         COUNTS[5].fetch_add(len.div_ceil(PAGE) as u64, Ordering::Relaxed);
     }
     let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).collect();
+    #[cfg(feature = "diagnostics")]
+    crate::late::mapped(at, len);
     note(&pages, Seen::Done);
+}
+
+/// The pages whose views leave ([`title_memory_leaving`]), and how many.
+static LEAVING: Bits = Bits::new();
+static LEAVES: AtomicUsize = AtomicUsize::new(0);
+
+/// The title unmapped the page at `at`, and the view that is still there is
+/// to be unmapped beside it (`leaves`), or is gone now. Told with the change of
+/// mapping held (`crate::watch::title_memory_remapping`) when it begins, and
+/// once the view is gone, under nothing, when it ends.
+///
+/// What it is for: the promise to readers in place
+/// (`crate::watch::title_memory_reading`). The system goes on saying that the
+/// page is there, so who asks it would read what may go under it; what asks
+/// before reading in place asks this first ([`leaving`]). A reader that asked
+/// before the page began to leave was waited for then.
+pub fn title_memory_leaving(at: usize, leaves: bool) {
+    if LEAVING.get(at / PAGE) == leaves {
+        return;
+    }
+    if leaves {
+        LEAVES.fetch_add(1, Ordering::SeqCst);
+    }
+    LEAVING.set(at / PAGE, leaves);
+    if !leaves {
+        LEAVES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a view of `[start, end)` leaves ([`title_memory_leaving`]). To be
+/// asked before the system is.
+pub(crate) fn leaving(start: usize, end: usize) -> bool {
+    LEAVES.load(Ordering::SeqCst) != 0 && LEAVING.any_in(start / PAGE, end.div_ceil(PAGE))
+}
+
+/// Whether all of `[at, at + len)` is there to be read in place, for as long
+/// as [`crate::title_memory_reading`] is held. (What the table shows alone is
+/// found committed, through the table: read in place, it would fault.)
+pub fn title_memory_there(at: usize, len: usize) -> bool {
+    crate::texture::committed(at as *const u8, len) && !any(at, at.saturating_add(len))
+}
+
+/// The pages bytes are coming into ([`title_memory_coming`]), each with how
+/// many writes are under way, and their bits.
+static COMING: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static COMING_BITS: Bits = Bits::new();
+
+/// Bytes are being written into title memory until this goes
+/// ([`title_memory_coming`]).
+pub struct Coming(Vec<(usize, usize)>);
+
+/// The runtime is about to write the bytes of the ranges `ranges` (address,
+/// bytes: every address that shows them) through a view of its own, which no
+/// guard sees, and tells of them once they are there. Until what this returns
+/// is dropped (after that telling) a copy read there is not known to be what is
+/// there ([`unchanged_since`]): it may hold half of them, and the telling comes
+/// after it was read, which says nothing to who asks in between.
+pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
+    let ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .collect();
+    let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+    for &(first, last) in &ranges {
+        for page in first..last {
+            *coming.entry(page).or_default() += 1;
+            COMING_BITS.set(page, true);
+        }
+    }
+    Coming(ranges)
+}
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &self.0 {
+            for page in first..last {
+                if let Some(n) = coming.get_mut(&page) {
+                    *n -= 1;
+                    if *n == 0 {
+                        coming.remove(&page);
+                        COMING_BITS.set(page, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether bytes are coming into a page of `[start, end)`.
+pub(crate) fn coming(start: usize, end: usize) -> bool {
+    COMING_BITS.any_in(start / PAGE, end.div_ceil(PAGE))
+}
+
+/// Since the start: uploads of textures that read their memory while bytes
+/// were coming into pages of it, and looks of the texture pass that waited for
+/// that (`VICTORY_COMING_WAITS`).
+pub(crate) static COMING_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// An upload reads `[at, at + len)`: counted if bytes are coming there.
+pub(crate) fn read_coming(at: usize, len: usize) {
+    if coming(at, at.saturating_add(len)) {
+        let n = COMING_READ[0].fetch_add(1, Ordering::Relaxed);
+        if n < 24 {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                bytes = len,
+                "a texture read for its upload while bytes were coming into pages of its memory (VICTORY_COMING_WAITS)"
+            );
+        }
+    }
+}
+
+/// Whether the texture pass leaves a texture whose memory bytes are coming into
+/// for a later look, half a second at most, as one not all mapped
+/// (`VICTORY_COMING_WAITS=1`; off).
+pub(crate) fn coming_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_COMING_WAITS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COMING_WAITS"))
 }
 
 /// A fault had the runtime map `[at, at + len)` (whole pages), a view of
@@ -646,6 +772,18 @@ pub fn title_memory_soft_mapped(at: usize, len: usize, section: usize, offset: u
     crate::watch::soft_page_mapped(at, len);
     unstamp(at, len);
     view_opened(at, len);
+}
+
+/// The runtime has told all there is to tell of `[at, at + len)` (whole pages),
+/// which the table shows since a moment ago ([`title_memory_soft`]): which
+/// physical pages they are, last ([`crate::title_memory_view`]). Changed once
+/// more. Who read them in between could read the new page and yet not know
+/// where else it is seen, and guarded nothing there: a write of the title's
+/// through a view it has open of that page would have told nobody of what a
+/// texture filled once holds (by the recheck alone, up to some seconds later).
+pub fn title_memory_soft_shown(at: usize, len: usize) {
+    let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).filter(|&page| SOFT.get(page)).collect();
+    note(&pages, Seen::Done);
 }
 
 /// Bytes of title memory `[at, at + len)` were written and are there (the
@@ -693,6 +831,27 @@ pub(crate) fn texture_pages(at: usize, len: usize) -> (usize, Option<u64>) {
         .map(|(_, &frame)| frame)
         .max();
     (shown, newest)
+}
+
+/// Whether the table shows every page of `[at, at + len)`, none of them
+/// waits to be looked at ([`PENDING`]), and none was changed since the
+/// asking `asked` ([`crate::watch::next_asking`]) was numbered: what was read
+/// there with that number taken before is what is there. False of memory the
+/// table does not show (nothing here tells of its changes).
+pub(crate) fn unchanged_since(at: usize, len: usize, asked: u64) -> bool {
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    if asked == 0 || len == 0 || !all(at, at.saturating_add(len)) || WAITING.any_in(first, last) || COMING_BITS.any_in(first, last) {
+        return false;
+    }
+    if newest_in(first, last).is_some_and(|newest| newest <= asked) {
+        return true;
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut pages = 0;
+    stamps.range(first..last).all(|(_, &stamp)| {
+        pages += 1;
+        stamp <= asked
+    }) && pages == last - first
 }
 
 /// Whether a page of `[start, end)` is shown by the table.
@@ -868,6 +1027,23 @@ pub(crate) fn each_frame() {
         return;
     }
     look_again();
+}
+
+/// For the runtime's tests: the number of an asking made now, to read `[at,
+/// at + len)` after it as an upload does ([`guard_for_upload`]), with what a
+/// frame's look at the table's pages does ([`each_frame`]) first if `look`.
+pub fn title_memory_asking(at: usize, len: usize, look: bool) -> u64 {
+    if look {
+        look_again();
+    }
+    let asked = crate::watch::next_asking();
+    guard_for_upload(at, at.saturating_add(len));
+    asked
+}
+
+/// For the runtime's tests: [`unchanged_since`].
+pub fn title_memory_unchanged(at: usize, len: usize, asked: u64) -> bool {
+    unchanged_since(at, len, asked)
 }
 
 /// [`each_frame`]'s work, whatever the frame.
@@ -2429,7 +2605,13 @@ mod tests {
                 .expect("the table's")
                 .0;
             TOLD.lock().unwrap().retain(|&p| p != page);
+            // What was read from here on is known to be there (a texture
+            // filled now is shown at the write of its view) ...
+            let read_at = crate::watch::next_asking();
+            assert!(unchanged_since(heap, PAGE, read_at), "{what}: nothing changed yet");
             change();
+            // ... and not any more, before anyone looks again.
+            assert!(!unchanged_since(heap, PAGE, read_at), "{what}: what was read before is not what is there");
             look_again();
             let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
             assert!(

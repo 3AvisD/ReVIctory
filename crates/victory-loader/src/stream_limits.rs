@@ -1,7 +1,8 @@
-//! Two limits of the title's texture streaming that were sized for the
-//! console, raised at load (each off without its switch):
-//! the batch ring's 16 batches (`VICTORY_TITLE_STREAM_RING=<n>`) and the
-//! per-frame caps of a texture level job list (`VICTORY_TITLE_TEX_JOB_CAPS=<x>`).
+//! Limits of the title's texture streaming that were sized for the console,
+//! changed at load (each off without its switch): the batch ring's 16 batches
+//! (`VICTORY_TITLE_STREAM_RING=<n>`) and the per-frame caps of a texture level
+//! job list (`VICTORY_TITLE_TEX_JOB_CAPS=<x>`), raised; and the limit of its
+//! texture level pool (`VICTORY_TITLE_TEX_POOL_MB=<mb>`), lowered.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
@@ -43,6 +44,25 @@
 //!   screens are multiplied by `x`. Kept at 4 or less so a list (at most
 //!   `x` x 64 MB of pages) stays well inside the ring's in-flight budget of
 //!   512 MB (+0x4f2a440), which a list must fit in to be issued at all.
+//!
+//! - **The texture level pool's limit.** +0x2479690 (`vic_InitStreamingBudgets`)
+//!   sets the bytes of levels the title holds at most: 6,236 MB, or 3,977 MB
+//!   on a Series S (+0x9c3e060). A level that would pass it is not taken and
+//!   the over-limit mark is set (+0x98d26d0, by +0x221c0c0 and +0x14c640),
+//!   which the texture manager asks about as it begins its frame (+0x9da980):
+//!   with the mark it takes another cut-off for what it looks at than
+//!   without. What it then does was not followed.
+//!
+//!   The title holds some 3 GB of levels (3,036 MB, peak 3,474, of 6,236 in
+//!   play-20261128-164643-fast-softpages), and a card with 11 GB for this
+//!   process has 3 to 3.5 GB left for their copies: the layer then lets copies
+//!   go by age, where the title knows what it looks at.
+//!
+//!   `VICTORY_TITLE_TEX_POOL_MB=<mb>` (1,024 to 6,236): the limit. What could
+//!   break: textures that stay at few levels, or whose levels are taken and
+//!   let go over and over at the limit; and what else reads the limit
+//!   (+0x19f4df0, +0xc17f40) was not followed. Never raised: the memory behind
+//!   it is the title's own heaps.
 //!
 //! Each place's bytes (the whole function prefix) are compared before
 //! anything is written; another build of the title is left alone and said so.
@@ -116,6 +136,48 @@ pub const CAPS: Window = Window {
 
 /// The three caps' globals (image offsets): pages, changes, new textures.
 pub const CAPS_GLOBALS: [usize; 3] = [0x9c3_e1c8, 0x9c3_e1c4, 0x9c3_e1c0];
+
+/// +0x2479690 up to the store of the pool's limit: `sub rsp, 28h ; call (is it
+/// a Series S) ; test al, al ; mov .. ; mov r11, 185c00000h ; cmovnz .. ; mov
+/// r9d, 0f8900000h ; .. ; cmovnz r11, r9 ; .. ; mov [limit], r11`.
+pub const POOL: Window = Window {
+    at: 0x247_9690,
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0xba, 0xbf, 0xfd, 0x84, 0xc0, 0xb8, 0x00, 0x00, 0x50, 0x40, 0xb9, 0x00, 0x00, 0xf0,
+        0x73, 0xba, 0x00, 0x00, 0x60, 0x0f, 0x41, 0xb9, 0x00, 0x00, 0x00, 0x01, 0x41, 0xba, 0x00, 0x00, 0x00, 0x04, 0x41, 0xb8,
+        0x00, 0x00, 0x80, 0x0c, 0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00, 0x48, 0x0f, 0x45, 0xc8, 0xb8, 0x00,
+        0x00, 0x00, 0x06, 0x4d, 0x0f, 0x45, 0xd1, 0x41, 0xb9, 0x00, 0x00, 0x90, 0xf8, 0x48, 0x0f, 0x45, 0xd0, 0xb8, 0x00, 0x00,
+        0x40, 0x06, 0x4d, 0x0f, 0x45, 0xd9, 0x4c, 0x0f, 0x45, 0xc0, 0x45, 0x31, 0xc9, 0x48, 0x89, 0x15, 0xf4, 0x8f, 0x45, 0x07,
+        0x4c, 0x89, 0x15, 0x0d, 0x90, 0x45, 0x07, 0x48, 0xc7, 0x05, 0x0a, 0x90, 0x45, 0x07, 0x00, 0x00, 0x80, 0x00, 0x48, 0x89,
+        0x0d, 0xd3, 0x8f, 0x45, 0x07, 0x48, 0xc7, 0x05, 0xe0, 0x8f, 0x45, 0x07, 0x00, 0x00, 0x00, 0x05, 0x48, 0x89, 0x05, 0xe1,
+        0x8f, 0x45, 0x07, 0x4c, 0x89, 0x15, 0xf2, 0x8f, 0x45, 0x07, 0x48, 0xc7, 0x05, 0xef, 0x8f, 0x45, 0x07, 0x00, 0x00, 0x10,
+        0x00, 0x4c, 0x89, 0x1d, 0x28, 0x49, 0x7c, 0x07,
+    ],
+    fields: &[
+        // mov r11, 185c00000h: the limit, its low and its high half.
+        Field { at: 0x2e, width: 4, original: 0x85c0_0000 },
+        Field { at: 0x32, width: 4, original: 0x1 },
+        // mov r9d, 0f8900000h: a Series S's.
+        Field { at: 0x45, width: 4, original: 0xf890_0000 },
+    ],
+};
+
+/// The limit's global (image offset).
+pub const POOL_LIMIT: usize = 0x9c3_e060;
+
+/// `VICTORY_TITLE_TEX_POOL_MB=<mb>`, 1,024 to the title's own 6,236. `None`
+/// otherwise.
+pub fn parse_pool(spec: &str) -> Option<u32> {
+    spec.trim().parse::<u32>().ok().filter(|mb| (1_024..=6_236).contains(mb))
+}
+
+/// The pool's fields for `mb` MB: the limit's halves, and a Series S's limit,
+/// which is never raised.
+pub fn pool_values(mb: u32) -> [u32; 3] {
+    let bytes = u64::from(mb) << 20;
+    let small = u64::from(POOL.fields[2].original).min(bytes);
+    [bytes as u32, (bytes >> 32) as u32, small as u32]
+}
 
 /// `VICTORY_TITLE_STREAM_RING=<n>`, 16 to 64 batches. `None` otherwise.
 pub fn parse_ring(spec: &str) -> Option<u32> {
@@ -235,6 +297,21 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             }
         }
     }
+    if let Ok(spec) = std::env::var("VICTORY_TITLE_TEX_POOL_MB") {
+        match parse_pool(&spec) {
+            None => eprintln!("VIctory: VICTORY_TITLE_TEX_POOL_MB={spec}: expected 1024 to 6236 (MB)"),
+            Some(6_236) => {}
+            Some(mb) => {
+                // SAFETY: as the caller says.
+                let done = unsafe { apply(base, size, &POOL, &pool_values(mb)) };
+                log("texture level pool limit", POOL.at, done);
+                if done == Patched::Done {
+                    println!("texture streaming: the title holds at most {mb} MB of texture levels (its own 6236)");
+                    tracing::info!(mb, "texture streaming: the title's texture level pool made smaller (VICTORY_TITLE_TEX_POOL_MB)");
+                }
+            }
+        }
+    }
     if let Ok(spec) = std::env::var("VICTORY_TITLE_TEX_JOB_CAPS") {
         match parse_caps(&spec) {
             None => eprintln!("VIctory: VICTORY_TITLE_TEX_JOB_CAPS={spec}: expected 1 to 4 (times the title's caps)"),
@@ -258,6 +335,63 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pools_limit_is_only_lowered() {
+        assert_eq!(parse_pool("2600"), Some(2_600));
+        assert_eq!(parse_pool(" 6236 "), Some(6_236));
+        assert_eq!(parse_pool("6237"), None);
+        assert_eq!(parse_pool("1023"), None);
+        assert_eq!(parse_pool("-1"), None);
+        // The title's own value is what the bytes have.
+        assert_eq!(pool_values(6_236), [0x85c0_0000, 1, 0xf890_0000]);
+        assert_eq!(originals(&POOL), pool_values(6_236));
+        assert_eq!(pool_values(2_600), [2_600 << 20, 0, 2_600 << 20]);
+        assert_eq!(pool_values(4_096), [0, 1, 0xf890_0000]);
+        // mov r11, imm64 ; mov r9d, imm32 ; the store that ends the window.
+        assert_eq!(&POOL.bytes[0x2c..0x2e], &[0x49, 0xbb]);
+        assert_eq!(&POOL.bytes[0x43..0x45], &[0x41, 0xb9]);
+        let end = POOL.bytes.len();
+        assert_eq!(&POOL.bytes[end - 7..end - 4], &[0x4c, 0x89, 0x1d]);
+        assert_eq!(target(&POOL, end - 4, end), POOL_LIMIT as i64);
+        let changed = with_values(&POOL, &pool_values(2_600)).unwrap();
+        let differ: Vec<usize> = (0..changed.len()).filter(|&i| changed[i] != POOL.bytes[i]).collect();
+        assert!(differ.iter().all(|i| (0x2e..0x36).contains(i) || (0x45..0x49).contains(i)), "{differ:?}");
+    }
+
+    /// The patched prefix itself, run in a fake image: the call answers as
+    /// the console it is, and the limit the code stores is the one asked for.
+    #[cfg(windows)]
+    #[test]
+    fn the_pools_limit_is_stored_by_the_titles_code() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // The code's globals lie 0x7450000 to 0x77c0000 past it, the call
+        // before it: an image of that span, committed where it is touched.
+        const SPAN: usize = 0xa00_0000;
+        const CALLED: usize = 0x7_5140;
+        for (series_s, mb, want) in [(0u8, 2_600, 2_600u64 << 20), (0, 5_000, 5_000 << 20), (1, 2_600, 2_600 << 20), (1, 5_000, 0xf890_0000)] {
+            // SAFETY: fresh memory of our own, written and run inside it.
+            unsafe {
+                let image = VirtualAlloc(std::ptr::null(), SPAN, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+                assert!(!image.is_null());
+                for at in [CALLED, POOL.at, 0x98d_2000, 0x9c3_e000] {
+                    let page = image.add(at & !0xfff);
+                    assert!(!VirtualAlloc(page.cast(), 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                }
+                // mov al, imm8 ; ret.
+                std::ptr::copy_nonoverlapping([0xb0, series_s, 0xc3].as_ptr(), image.add(CALLED), 3);
+                std::ptr::copy_nonoverlapping(POOL.bytes.as_ptr(), image.add(POOL.at), POOL.bytes.len());
+                // add rsp, 28h ; ret.
+                std::ptr::copy_nonoverlapping([0x48, 0x83, 0xc4, 0x28, 0xc3].as_ptr(), image.add(POOL.at + POOL.bytes.len()), 5);
+                assert_eq!(apply(image as usize, SPAN, &POOL, &pool_values(mb)), Patched::Done);
+                let f: extern "system" fn() = std::mem::transmute(image.add(POOL.at));
+                f();
+                assert_eq!(image.add(POOL_LIMIT).cast::<u64>().read_unaligned(), want, "{series_s} {mb}");
+                assert_eq!(apply(image as usize, SPAN, &POOL, &pool_values(mb)), Patched::Differs, "already patched");
+                VirtualFree(image.cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
 
     /// `rel32`/`disp32` at `bytes[at..at + 4]`, from the end of the
     /// instruction ending at `end` of `window`, as an image offset.

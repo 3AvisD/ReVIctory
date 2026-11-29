@@ -4865,6 +4865,9 @@ pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
+/// (Found so by `crate::texture::committed`, or by the record of the views:
+/// what the title has unmapped and a thread of ours is still to unmap, the
+/// system alone says is there, `crate::soft::title_memory_leaving`.)
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
