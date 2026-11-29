@@ -1160,8 +1160,9 @@ fn coming(slices: &[Option<Slice>], within: usize, len: usize) -> Option<victory
 }
 
 /// [`coming`], of a page list's bytes.
+/// Nothing with the table off: the streaming path of 11:55 told nothing so.
 pub(super) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
-    if !victory_gpu::soft_told() {
+    if level() == 0 || !victory_gpu::soft_told() {
         return None;
     }
     let began = std::time::Instant::now();

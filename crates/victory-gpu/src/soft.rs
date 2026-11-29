@@ -254,7 +254,7 @@ static STAMPS: RwLock<std::collections::BTreeMap<usize, u64>> =
     RwLock::new(std::collections::BTreeMap::new());
 
 /// The frame of each table page's last stamp (diagnostics: the texture
-/// pass's warning of a texture changed after its upload says it,
+/// pass's warning of a texture found changed since its upload says it,
 /// `crate::draw`).
 static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
     RwLock::new(std::collections::BTreeMap::new());

@@ -11034,7 +11034,7 @@ impl Meter {
                     let [same, changed] = [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED[i].load(Ordering::Relaxed));
                     tracing::info!(
                         "textures picked by index looked at again after their upload, since the start: {same} found as they were, \
-                         {changed} changed with nothing to tell of it (uploaded again); {unsteady} slots found changed kept on being \
+                         {changed} found changed since their upload (looked at and uploaded again); {unsteady} slots found changed kept on being \
                          looked at (VICTORY_RECHECK_ALWAYS); {past} looks at the schedule's last step or past it, {past_changed} of \
                          them found the texture changed"
                     );
