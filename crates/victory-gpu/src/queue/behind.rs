@@ -72,6 +72,10 @@ pub(super) trait Work: Send {
     {
         vec![self]
     }
+    /// Told just before [`Work::unfold`], with the line's lock not held: what
+    /// this stands for is let go of by whoever looks at it ahead of its turn
+    /// (`crate::host::prep`), which may take until that is done.
+    fn before_unfold(&self) {}
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
@@ -567,6 +571,7 @@ impl<W: Work> Lane<W> {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
+            entry.what.before_unfold();
             let mut state = self.lock();
             state.running = None;
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
@@ -590,6 +595,9 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                if free {
+                    next.what.before_unfold();
+                }
                 let mut state = self.lock();
                 if free {
                     Self::unfold(&mut state, at, next);
@@ -710,7 +718,6 @@ impl Work for Job {
         let Job::Lists(queue, recordings, prep) = self else {
             return vec![self];
         };
-        prep.before_unfold();
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists, Some(prep));
         // It stood for one submission not begun.
@@ -719,6 +726,12 @@ impl Work for Job {
         QUEUED.fetch_sub(1, Relaxed);
         STATS[RUNS].fetch_add(runs, Relaxed);
         jobs
+    }
+
+    fn before_unfold(&self) {
+        if let Job::Lists(_, _, prep) = self {
+            prep.before_unfold();
+        }
     }
 
     fn settle(ask: &Ask) {
@@ -1487,6 +1500,8 @@ mod tests {
         /// A wait for a memory value: met in a group that has a part of that
         /// name (it writes it); free to go alone otherwise.
         Value(&'static str),
+        /// Stands for a group of that name; the line it is in.
+        Folded(&'static str, Log, Arc<Lane<T>>),
     }
 
     impl Work for T {
@@ -1504,7 +1519,22 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..))
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Folded(..))
+        }
+        fn unfold(self) -> Vec<T> {
+            match self {
+                T::Folded(name, log, _) => vec![T::Group(vec![name], log, Vec::new())],
+                other => vec![other],
+            }
+        }
+        fn before_unfold(&self) {
+            if let T::Folded(name, log, lane) = self {
+                let free = lane.state.try_lock().is_ok();
+                log.lock().unwrap().push(format!("{name} {}", if free { "free" } else { "under the line's lock" }));
+            }
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1541,7 +1571,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
-                T::Value(_) => {}
+                T::Value(_) | T::Folded(..) => {}
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1600,6 +1630,19 @@ mod tests {
         static BORROW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static SEEN: std::cell::RefCell<Vec<(usize, Option<(usize, usize)>)>> = const { std::cell::RefCell::new(Vec::new()) };
         static DONE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What is prepared ahead is waited for before its parts take its place,
+    /// alone in the line or behind a submission that takes it along, and not
+    /// under the line's lock: what that waits for may wait for a thread that
+    /// wants it.
+    #[test]
+    fn who_waits_for_a_folded_one_does_not_hold_the_line() {
+        let log: Log = Default::default();
+        let lane = Arc::new(Lane::new());
+        lane.push(1, [T::Folded("a", log.clone(), lane.clone()), T::Folded("b", log.clone(), lane.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["a free", "b free", "a+b"]);
     }
 
     /// A wait for a memory value that ends a taking along: the line finds
