@@ -229,6 +229,7 @@ fn leaving() -> std::sync::MutexGuard<'static, Leaving> {
 }
 
 /// Unmaps the leaving view at `at` if nobody has: whether this thread did.
+/// With the change of mapping held.
 fn leave_now(at: usize) -> bool {
     match leaving().views.get_mut(&at) {
         Some(begun) if !*begun => *begun = true,
@@ -248,9 +249,34 @@ fn leave_now(at: usize) -> bool {
     true
 }
 
+/// Calls of the title's that wait for the change of mapping.
+static TITLE_WANTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The leaving view at `at` unmapped by a thread beside the title: under the
+/// change of mapping ([`victory_gpu::title_memory_remapping`]), as every
+/// unmapping is, for what it promises to readers in place: memory they found
+/// mapped while they hold [`victory_gpu::title_memory_reading`] stays so. The
+/// call that unmapped it has returned by now, so a reader may have begun after
+/// it and have found the old view there still (asked of the system, which
+/// knows nothing of what leaves). It waits behind the title's calls that want
+/// the change: such a call finds those in its way that asked before it, one
+/// for each of the threads at most.
+fn leave_beside(at: usize) {
+    #[cfg(test)]
+    PAUSE_BESIDE.pass(at);
+    while TITLE_WANTS.load(Ordering::Acquire) != 0 {
+        std::thread::yield_now();
+    }
+    // (Not marked begun before this is held: [`settle`]'s callers hold it and
+    // would wait for this thread, which waited for them.)
+    let _changing = victory_gpu::title_memory_remapping();
+    leave_now(at);
+}
+
 /// No view leaves `[base, base + len)` any more: those still to be unmapped
 /// there are, by this thread or by the one that does it now. And every
-/// placeholder left so, anywhere, is noted. With [`super::PHYSICAL`] held.
+/// placeholder left so, anywhere, is noted. With [`super::PHYSICAL`] and the
+/// GPU side's change of mapping held.
 fn settle(physical: &mut Physical, base: usize, len: usize) {
     if LEAVES.load(Ordering::Acquire) != 0 && len != 0 {
         let (first, end) = (base - base % PAGE, base.saturating_add(len));
@@ -325,9 +351,7 @@ fn beside(work: &[Beside]) {
                                 count(17, 1);
                             }
                         }
-                        Beside::Unmap(at) => {
-                            leave_now(at);
-                        }
+                        Beside::Unmap(at) => leave_beside(at),
                     }
                 }
             });
@@ -358,7 +382,9 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     let _costed = super::Costed::begin(Some(wanted.len()));
     let _busy = super::Busy::begin();
     let mut physical = super::physical();
+    TITLE_WANTS.fetch_add(1, Ordering::AcqRel);
     let changing = victory_gpu::title_memory_remapping();
+    TITLE_WANTS.fetch_sub(1, Ordering::AcqRel);
     let work = apply_aside(&mut physical, slices);
     drop(changing);
     drop(physical);
@@ -1212,6 +1238,9 @@ impl Drop for Held {
 static PAUSE_MAPPING: Pause = Pause::new();
 #[cfg(test)]
 static PAUSE_LEAVING: Pause = Pause::new();
+/// Before a thread beside the title asks for the change of mapping.
+#[cfg(test)]
+static PAUSE_BESIDE: Pause = Pause::new();
 
 #[cfg(test)]
 mod tests {
@@ -1599,6 +1628,94 @@ mod tests {
         assert_eq!(unsafe { word(cpu).read_volatile() }, 70);
         scatter(cpu, &[0]);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A reader in place that began after the title's unmapping returned, and
+    /// before its view was unmapped beside it, keeps what it found mapped until
+    /// it is done (`victory_gpu::title_memory_reading`'s promise).
+    #[test]
+    fn a_reader_in_place_keeps_the_view_that_leaves() {
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(1);
+        let cpu = reserve(1);
+        assert!(write_physical(&pages, 0, &61u64.to_le_bytes()));
+        scatter(cpu, &pages);
+        // SAFETY: the table shows it.
+        assert_eq!(unsafe { word(cpu).read_volatile() }, 61);
+        let held = PAUSE_BESIDE.hold(cpu, 1);
+        scatter(cpu, &[0]);
+        assert!(PAUSE_BESIDE.reached());
+        let reading = victory_gpu::title_memory_reading();
+        assert_eq!(state(cpu), MEM_COMMIT, "still there as the system has it");
+        drop(held);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(state(cpu), MEM_COMMIT, "unmapped under a reader");
+        // SAFETY: mapped, and nothing unmaps it while the reader reads.
+        assert_eq!(unsafe { word(cpu).read_volatile() }, 61);
+        drop(reading);
+        assert!(within(|| state(cpu) == MEM_RESERVE));
+        assert!(within(|| !leaving().views.contains_key(&cpu)));
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// Readers in place that ask the system what is there and read it, beside a
+    /// title that maps and unmaps: none meets an unmapping. (With the
+    /// views unmapped under nothing ([`leave_beside`] without the change of
+    /// mapping) some 800 of 360,000 did.)
+    #[test]
+    fn readers_in_place_meet_no_unmapping() {
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        const N: usize = 8;
+        let pages = allocate(N);
+        let cpu = reserve(N);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let (mut read, mut lost) = (0u64, 0u64);
+                    while !stop.load(Ordering::Relaxed) {
+                        for k in 0..N {
+                            let reading = victory_gpu::title_memory_reading();
+                            if state(cpu + k * PAGE) != MEM_COMMIT {
+                                continue;
+                            }
+                            for _ in 0..40 {
+                                std::hint::spin_loop();
+                            }
+                            // (Asked again in place of a read: a lost page
+                            // would end the test program.)
+                            if state(cpu + k * PAGE) == MEM_COMMIT { read += 1 } else { lost += 1 }
+                            drop(reading);
+                        }
+                    }
+                    (read, lost)
+                })
+            })
+            .collect();
+        let _aside = Aside::of(1);
+        let began = std::time::Instant::now();
+        while began.elapsed().as_millis() < 800 {
+            scatter(cpu, &pages);
+            for k in 0..N {
+                // SAFETY: the table shows it, or it is mapped.
+                unsafe { word(cpu + k * PAGE).read_volatile() };
+            }
+            scatter(cpu, &[0; N]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let (read, lost) = readers.into_iter().map(|r| r.join().unwrap()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        assert!(read > 0);
+        assert_eq!(lost, 0, "of {read}");
+        assert!(within(|| (0..N).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
     /// Every other way of mapping there waits for the old view too, and a
