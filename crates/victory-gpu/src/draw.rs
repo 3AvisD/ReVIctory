@@ -3604,6 +3604,15 @@ impl State {
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
+                // Not read while bytes come into it ([`crate::soft::coming_waits`]).
+                if crate::soft::coming_waits() && !baking && crate::soft::coming(address as usize, (address + len) as usize) {
+                    let since = host.texture_slot_since(index).map_or(0, |(since, ..)| since);
+                    if waits_whole(0, len, since, crate::host::now_ms(), 500) {
+                        crate::soft::COMING_READ[1].fetch_add(1, Ordering::Relaxed);
+                        host.texture_slot_later(index, write, frame, 4);
+                        continue;
+                    }
+                }
                 if mapped < len {
                     // Not shown before all its levels are there
                     // ([`whole_levels_ms`]).

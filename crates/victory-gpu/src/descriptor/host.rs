@@ -1187,17 +1187,19 @@ pub(crate) fn neutral_line() -> String {
          a full card from a host copy there already (VICTORY_FULL_KNOWN_COPY={}) (textures made small on a full \
          card: the residency line, VICTORY_FULL_SMALL_KB={}); slots that went on showing the same texture until its \
          new copy came (VICTORY_KEEP_MOVED={}): kept {} (both places alike) and {} (the new place holds what the copy \
-         was filled from), refused {} (other bytes), {} (nothing readable), {} (zeros), {} (what the copy holds not \
+         was filled from), refused though both were alike {} (the copy holds other bytes) and {} (not known), refused {} (other bytes), {} (nothing readable), {} (zeros), {} (what the copy holds not \
          known), {} given the stand-in as their old copy changed; of the slots given the stand-in for want of room, \
          {} had a texture of the same description elsewhere, {} of another size, {} another; null views given: \
          {} integer, {} multisampled, {} no description (VICTORY_DEFAULT_STANDIN={}), {} of data formats \
          (VICTORY_STANDIN_PICTURES={}), {} other ({}); slots that \
          went on showing another texture until the new one was shown (VICTORY_KEEP_OTHER={}): {} kept, refused {} \
          (another dimension or format) and {} (the copy's fills not told), {} given the stand-in after {} ms; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}; \
-         slots written with a texture's view and no table's: {} showed it at once as the card had it whole \
+         slots written with another view of the texture they show, once its memory had changed: {}, of {} asked {} had a copy with \
+         other bytes (VICTORY_SAME_CHECKED={}); slots written with a texture's view and no table's: {} showed it at once as the card had it whole \
          (VICTORY_SHOW_KNOWN={}), left for the pass: {} as the card had no copy with those levels, {} as its upload had \
          not run, {} as its memory had changed or nothing told; looks that found a texture's levels not all mapped and \
-         waited for them (VICTORY_WHOLE_LEVELS_MS={}): {}; submissions that waited for uploads on their way \
+         waited for them (VICTORY_WHOLE_LEVELS_MS={}): {}; textures read for their upload while bytes came into their memory: {}, \
+         looks that waited for those (VICTORY_COMING_WAITS={}): {}; submissions that waited for uploads on their way \
          (VICTORY_TEXTURES_LAND_US={}): {}, {} ms in all, {} had all of them by then",
         u8::from(neutral_kinds()),
         u8::from(keep_shown_full()),
@@ -1211,6 +1213,8 @@ pub(crate) fn neutral_line() -> String {
         u8::from(keep_moved()),
         SAFE_COUNTS[0].load(Relaxed),
         SAFE_COUNTS[1].load(Relaxed),
+        ALIKE_REFUSED[0].load(Relaxed),
+        ALIKE_REFUSED[1].load(Relaxed),
         SAFE_COUNTS[2].load(Relaxed),
         SAFE_COUNTS[3].load(Relaxed),
         SAFE_COUNTS[4].load(Relaxed),
@@ -1234,6 +1238,10 @@ pub(crate) fn neutral_line() -> String {
         OTHER_COUNTS[3].load(Relaxed),
         keep_other_ms(),
         u8::from(standin_opaque()),
+        SAME_CHANGED[0].load(Relaxed),
+        SAME_CHANGED[1].load(Relaxed),
+        SAME_CHANGED[2].load(Relaxed),
+        u8::from(same_checked()),
         SHOWN_KNOWN[0].load(Relaxed),
         u8::from(show_known()),
         SHOWN_KNOWN[1].load(Relaxed),
@@ -1241,6 +1249,9 @@ pub(crate) fn neutral_line() -> String {
         SHOWN_KNOWN[3].load(Relaxed),
         crate::draw::whole_levels_ms(),
         crate::draw::WHOLE_WAITS.load(Relaxed),
+        crate::soft::COMING_READ[0].load(Relaxed),
+        u8::from(crate::soft::coming_waits()),
+        crate::soft::COMING_READ[1].load(Relaxed),
         crate::texture::ahead::land_us(),
         crate::texture::ahead::LANDED_FOR[0].load(Relaxed),
         crate::texture::ahead::LANDED_FOR[1].load(Relaxed) / 1000,
@@ -1288,6 +1299,68 @@ fn keeps_shown(kin: Kin) -> bool {
 /// more, it shows the stand-in until the new one is made.
 fn keep_moved() -> bool {
     crate::toggled!("VICTORY_KEEP_MOVED")
+}
+
+/// See [`HostHeap::keep_safely`].
+fn keep_moved_held() -> bool {
+    crate::toggled!("VICTORY_KEEP_MOVED_HELD")
+}
+
+/// Whether a slot that shows a texture, and is written with another view of
+/// it once its memory changed, is asked whether what it shows is still what is
+/// there, and shows the stand-in if not (`VICTORY_SAME_CHECKED=1`; off: it
+/// shows what it showed, until the texture pass comes to it). Of the memory of
+/// the levels its copy holds, so that a larger level arriving asks nothing.
+fn same_checked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SAME_CHECKED_IN_TEST.get() {
+        return on;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SAME_CHECKED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SAME_CHECKED"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAME_CHECKED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the start, slots written with another view of the texture they show
+/// whose memory had changed ([`same_checked`]): all, those asked (one in eight
+/// in diagnostics builds, each with the switch), those of them whose copy
+/// holds other bytes than are there.
+static SAME_CHANGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the copy of the texture that `view` places holds other bytes than
+/// lie there now: asked of a slot that shows that texture and whose memory
+/// changed. Without the switch one in eight is asked, for the count alone.
+fn holds_other(view: &View) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = SAME_CHANGED[0].fetch_add(1, Relaxed);
+    if !same_checked() && (cfg!(not(feature = "diagnostics")) || !n.is_multiple_of(8)) {
+        return false;
+    }
+    let View::Placed(false, resource, desc) = view else { return false };
+    let at = placed_address(desc);
+    SAME_CHANGED[1].fetch_add(1, Relaxed);
+    let Some(texture) = crate::resource::texture_at(at, resource) else { return false };
+    if crate::texture::holds_at(texture, at) != crate::texture::HeldThere::Other {
+        return false;
+    }
+    let n = SAME_CHANGED[2].fetch_add(1, Relaxed);
+    if n < 32 {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            bytes = crate::resource::placed_bytes(resource),
+            first = crate::resource::first_mip(desc),
+            "a slot written with another view of the texture it shows: its copy holds other bytes than are there now (VICTORY_SAME_CHECKED)"
+        );
+    }
+    same_checked()
 }
 
 /// Whether a slot that shows a texture and is written with a view of
@@ -1371,6 +1444,11 @@ static SAFE_KEPT: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u3
 /// copy was filled from is not known; and kept slots that stopped keeping
 /// because their copy changed.
 static SAFE_COUNTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the start, slots [`HostHeap::keep_safely`] refused though both places
+/// were alike: as their copy holds other bytes, and as it is not known what it
+/// holds (an older copy than the texture's, or one whose fills are not told).
+static ALIKE_REFUSED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// How long a refusal of [`keep_moved`] stands before the slot is asked
 /// about again (ms).
@@ -3729,9 +3807,13 @@ impl HostHeap {
         let current = texture
             .and_then(crate::resource::made_copy)
             .filter(|c| windows::core::Interface::as_raw(&c.texture) == shows);
-        // Both places alike (the old one still holds it); else the new
-        // place holds what the copy was filled from (the old one may be
-        // unmapped by now: with soft pages a move remaps its pages).
+        // The new place holds what the copy was filled from (the old one may
+        // be unmapped by now: with soft pages a move remaps its pages). That
+        // both places are alike says nothing of the copy: both may hold
+        // another texture by now, which it was not filled from; and of a slot
+        // that shows an older copy than the texture's nothing is known at all.
+        // Both were kept, with the wrong picture until the new copy came: 28
+        // to 737 slots a run were (`VICTORY_KEEP_MOVED_HELD=0`: as before).
         let read = |at: u64, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
         let alike = crate::resource::placed_bytes(resource).and_then(|bytes| same_content(read, a, b, bytes)) == Some(true);
         // A copy whose fills are not told by a digest (levels on demand, a
@@ -3739,11 +3821,24 @@ impl HostHeap {
         let blind = current.as_ref().is_some_and(|c| c.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         let there = match (alike, texture, &current) {
             _ if blind => HeldThere::Unknown,
-            (true, ..) => HeldThere::Same,
-            (false, Some(texture), Some(_)) => crate::texture::holds_at(texture, b),
+            (true, ..) if !keep_moved_held() => HeldThere::Same,
+            (_, Some(texture), Some(_)) => crate::texture::holds_at(texture, b),
             _ => HeldThere::Unknown,
         };
         let kept = there == HeldThere::Same;
+        if alike && !kept {
+            let n = ALIKE_REFUSED[usize::from(current.is_none() || there != HeldThere::Other)].fetch_add(1, Relaxed);
+            if n < 16 {
+                tracing::info!(
+                    slot = index,
+                    from = format_args!("{a:#x}"),
+                    to = format_args!("{b:#x}"),
+                    shows_its_copy = current.is_some(),
+                    ?there,
+                    "a texture moved, both places alike, and the copy the slot shows is not told to hold that (VICTORY_KEEP_MOVED_HELD)"
+                );
+            }
+        }
         let counted = match there {
             HeldThere::Same if alike => 0,
             HeldThere::Same => 1,
@@ -5273,7 +5368,9 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle, matches!(view, View::Unordered(..)));
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some()) && !self.known_now(index, &view);
+            let waits = !for_draw && (view.is_buffer() || waiting.is_some());
+            let known = if waits { self.known_now(index, &view) } else { None };
+            let later = waits && known != Some(crate::resource::There::Yes);
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5286,7 +5383,8 @@ impl HostHeap {
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
                 let kin = kin(&old, &view);
-                if kin == Kin::Same {
+                let another = kin == Kin::Same && known == Some(crate::resource::There::Changed) && holds_other(&view);
+                if kin == Kin::Same && !another {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
@@ -5295,7 +5393,7 @@ impl HostHeap {
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
-                if is_texture_view(&old) {
+                if is_texture_view(&old) && !another {
                     // The same texture moved: kept, room or not, while its
                     // copy stays as it is ([`keep_moved`]).
                     let kept = match kin {
@@ -5421,13 +5519,14 @@ impl HostHeap {
     /// Whether slot `index`, written with `view`, can show it now
     /// ([`show_known`]). Not a slot of a table draws read lately: the draw
     /// that reads it makes it.
-    fn known_now(&self, index: u32, view: &View) -> bool {
+    /// `None`: not asked.
+    fn known_now(&self, index: u32, view: &View) -> Option<crate::resource::There> {
         let View::Placed(false, resource, desc) = view else {
-            return false;
+            return None;
         };
         let address = placed_address(desc);
         if resource[0] == 1 || address == 0 || self.sampler || !show_known() || self.tabled_lately(index, crate::frame::current()) {
-            return false;
+            return None;
         }
         let found = crate::resource::there_now(address, resource, crate::resource::first_mip(desc));
         SHOWN_KNOWN[found as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5435,7 +5534,7 @@ impl HostHeap {
         if found == crate::resource::There::NoCopy {
             crate::resource::no_copy_why(address, resource, crate::resource::first_mip(desc));
         }
-        found == crate::resource::There::Yes
+        Some(found)
     }
 
     /// Whether slot `index` is made from the record `words` and stays so, as
@@ -7654,7 +7753,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let heap = HostHeap::new(false, 16).unwrap();
-        let mut slots = [[0u32; 8]; 8];
+        let mut slots = [[0u32; 8]; 16];
         let mut written = 0u32;
         // What slot after slot shows once written with a view from `first`:
         // the texture, or the stand-in.
@@ -7687,8 +7786,97 @@ mod tests {
         assert!(!shows(2));
         copy.read_again(crate::watch::next_asking());
         assert!(shows(2));
+        // Bytes coming into it, told once they are there: what was read of it
+        // is not known to be what is there, however often it is read.
+        let one = crate::soft::title_memory_coming(&[(at + 100, 8)]);
+        let two = crate::soft::title_memory_coming(&[(at, len), (at + 200, 1)]);
+        assert!(!shows(2));
+        copy.read_again(crate::watch::next_asking());
+        drop(one);
+        assert!(!shows(2));
+        drop(two);
+        assert!(shows(2));
         crate::soft::title_memory_soft(at, len, false);
         assert!(!shows(2), "not the table's: nothing tells of its changes");
+    }
+
+    /// A slot that shows a texture and is written with a view of the same
+    /// texture elsewhere goes on showing its copy only if that holds what the
+    /// new place does: not if both places hold another texture by now, which
+    /// the copy was not filled from.
+    #[test]
+    fn a_moved_texture_is_kept_for_what_its_copy_holds() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_test_at_a_time();
+        if host().is_none() || !show_known() || !wait_standin() || !crate::resource::held_only() || !keep_moved() {
+            return;
+        }
+        let resource = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
+        let len = bytes.next_multiple_of(64 << 10);
+        // SAFETY: memory of our own that stays: place a and place b.
+        let a = unsafe { VirtualAlloc(std::ptr::null(), 2 * len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let b = a + len;
+        let fill = |at: usize, seed: usize| {
+            // SAFETY: `len` bytes of it.
+            let to = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) };
+            to.iter_mut().enumerate().for_each(|(i, byte)| *byte = ((i * 7 + seed * 31) % 251) as u8 + 1);
+        };
+        crate::soft::title_memory_soft(a, 2 * len, true);
+        fill(a, 1);
+        let texture = crate::resource::texture_at(a as u64, &resource).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let began = std::time::Instant::now();
+        while crate::pool::begun_before(&copy.texture).is_some() && began.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // SAFETY: as above.
+        let held = crate::texture::digest(unsafe { std::slice::from_raw_parts(a as *const u8, bytes) });
+        *copy.holds.lock().unwrap() = Some((0, held));
+        copy.filled_by(crate::watch::next_asking(), 0);
+        let heap = HostHeap::new(false, 16).unwrap();
+        let mut slots = [[0u32; 8]; 8];
+        let mut write = |index: u32, at: usize, first: u32| {
+            let handle = slots[index as usize].as_mut_ptr() as u64;
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (98, 4, 5768, first, 9 - first);
+            (desc[10], desc[11]) = (at as u32, (at as u64 >> 32) as u32);
+            crate::descriptor::record(handle, View::Placed(false, resource, desc));
+            heap.mirror(index, handle, false);
+        };
+        let shows = |index: u32| heap.kept_in(index).is_some_and(|k| k.as_raw() == copy.texture.as_raw());
+        for index in 0..5 {
+            write(index, a, 0);
+            assert!(shows(index));
+        }
+        // Moved: the new place holds it, the old one too, or not any more.
+        fill(b, 1);
+        write(0, b, 0);
+        assert!(shows(0), "the same texture, at both places");
+        fill(a, 3);
+        write(1, b, 0);
+        assert!(shows(1), "the same texture, at the new place");
+        // Another texture there, and at both places: what the slot shows is
+        // neither's.
+        fill(b, 2);
+        write(2, b, 0);
+        assert!(!shows(2), "another texture");
+        fill(a, 2);
+        write(3, b, 0);
+        assert!(!shows(3), "another texture, at both places");
+        // The same place, viewed from another level, with another texture in
+        // it by now: kept, unless it is asked.
+        crate::soft::title_memory_soft(a, len, true);
+        SAME_CHECKED_IN_TEST.set(Some(false));
+        write(4, a, 1);
+        assert!(shows(4), "as before");
+        SAME_CHECKED_IN_TEST.set(Some(true));
+        write(4, a, 2);
+        assert!(!shows(4), "asked, and it is another");
+        SAME_CHECKED_IN_TEST.set(None);
+        crate::soft::title_memory_soft(a, 2 * len, false);
     }
 
     /// A copy made again without the levels the title let go of

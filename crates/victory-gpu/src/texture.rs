@@ -1496,6 +1496,7 @@ impl Staging {
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         self.began.store(crate::watch::next_asking(), std::sync::atomic::Ordering::Relaxed);
+        crate::soft::read_coming(start, size);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;

@@ -591,10 +591,15 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     for (at, n) in runs(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0)) {
         victory_gpu::title_memory_remapped(at, n * PAGE);
     }
+    let shown = runs(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0));
     for (at, _, new) in changed {
         if let Some(new) = new {
             victory_gpu::title_memory_view(at, PAGE, new.section.handle as usize, (new.index * PAGE) as u64);
         }
+    }
+    for (at, n) in shown {
+        told_mapped(at, n);
+        victory_gpu::title_memory_soft_shown(at, n * PAGE);
     }
     (unmap, map)
 }
@@ -905,6 +910,11 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
     }
     count(0, changed.len() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`).
+    let shown: Vec<(usize, usize)> = runs({
+        let mut at: Vec<usize> = changed.iter().filter(|c| c.2.is_some()).map(|c| c.0).collect();
+        at.sort_unstable();
+        at.into_iter()
+    });
     for (at, old, new) in changed {
         {
             let mut shown = super::shown_mut();
@@ -925,6 +935,10 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                 (new.index * PAGE) as u64,
             );
         }
+    }
+    for (at, n) in shown {
+        told_mapped(at, n);
+        victory_gpu::title_memory_soft_shown(at, n * PAGE);
     }
 }
 
@@ -1051,6 +1065,7 @@ fn writes_pages() -> bool {
 
 /// The pages behind a destination ([`behind`]), held.
 pub(crate) struct Behind {
+    at: usize,
     slices: Vec<Slice>,
     within: usize,
     len: usize,
@@ -1073,15 +1088,45 @@ fn behind_now(at: usize, len: usize) -> Option<Behind> {
     for page in (first..end).step_by(PAGE) {
         slices.push(table.get(&page).filter(|e| !e.mapped && !e.busy)?.slice.clone());
     }
-    Some(Behind { slices, within: at - first, len })
+    Some(Behind { at, slices, within: at - first, len })
 }
 
 impl Behind {
+    /// Whether the address shows the same pages still (mapped there by now or
+    /// not): what was written is where the title looks for it. (By its protocol
+    /// it leaves a destination alone until the request is done; said aloud and
+    /// written again at the address if not, as for a page list that changes.)
+    pub(crate) fn still(&self) -> bool {
+        let first = self.at - self.within;
+        let table = table();
+        let same = self
+            .slices
+            .iter()
+            .enumerate()
+            .all(|(k, slice)| table.get(&(first + k * PAGE)).is_some_and(|e| shows_page(&e.slice) == shows_page(slice)));
+        drop(table);
+        if !same {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{:#x}", self.at),
+                    len = self.len,
+                    "dstorage: what an address shows changed while the pages behind it were written; written at the address too"
+                );
+            }
+        }
+        same
+    }
+
     /// Runs `fill` on the bytes, in place if the pages are consecutive ones,
     /// else on a buffer that is copied into them; tells who looks at the
     /// addresses that show them. `None`: the host failed (nothing was told).
     pub(crate) fn write<E>(&self, fill: impl FnOnce(&mut [u8]) -> Result<usize, E>) -> Option<Result<(), E>> {
         let runs = super::runs_of(self.slices.iter());
+        let slices: Vec<Option<Slice>> = self.slices.iter().cloned().map(Some).collect();
+        let _coming = victory_gpu::title_memory_coming(&super::shown_of(&slices, self.within, self.len));
         let filled = match super::window_of(&runs, self.within, self.len) {
             Some(mut window) => fill(window.bytes()).map(drop),
             None => {
@@ -1097,10 +1142,35 @@ impl Behind {
                 }
             }
         };
-        let slices: Vec<Option<Slice>> = self.slices.iter().cloned().map(Some).collect();
         super::tell_written(super::shown_of(&slices, self.within, self.len));
         count(27, self.slices.len() as u64);
         Some(filled)
+    }
+}
+
+/// Threads in [`map_now`] that have marked their entry.
+static MAPPING_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The pages the table shows at `[at, at + n * PAGE)` are mapped nowhere by a
+/// thread that has not told of it ([`map_now`]): a view that is there untold,
+/// when a page is shown at one more address, is written with nobody knowing
+/// that it is seen there too.
+fn told_mapped(at: usize, n: usize) {
+    while MAPPING_NOW.load(Ordering::SeqCst) != 0 {
+        let slices: Vec<Slice> =
+            table().range(at..at + n * PAGE).map(|(_, e)| e.slice.clone()).collect();
+        let others: Vec<usize> = {
+            let shown = super::SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            slices.iter().flat_map(|s| shown.at(s)).map(|s| s.0).collect()
+        };
+        let busy = {
+            let table = table();
+            others.iter().any(|at| table.get(at).is_some_and(|e| e.busy))
+        };
+        if !busy {
+            return;
+        }
+        std::thread::yield_now();
     }
 }
 
@@ -1123,11 +1193,18 @@ fn map_now(page: usize) -> bool {
         }
         if !e.busy {
             e.busy = true;
+            MAPPING_NOW.fetch_add(1, Ordering::SeqCst);
             break (e.slice.clone(), e.own);
         }
         drop(table);
         std::thread::yield_now();
     };
+    // From the moment the view is there any thread of the title's may write it,
+    // with no fault, and the GPU side is told of the view only after: until it
+    // is, what was read of the page at its other addresses is not known to be
+    // what is there.
+    let shown: Vec<(usize, usize)> = super::shown_of(&[Some(slice.clone())], 0, PAGE);
+    let coming = victory_gpu::title_memory_coming(&shown);
     // A cut and a map, retried once: another thread may be cutting the same
     // placeholder.
     CHANGING.set(true);
@@ -1141,6 +1218,7 @@ fn map_now(page: usize) -> bool {
         // again.
         victory_gpu::title_memory_soft_mapped(page, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
     }
+    drop(coming);
     let mut table = table_mut();
     if let Some(e) = table.get_mut(&page) {
         e.busy = false;
@@ -1149,6 +1227,8 @@ fn map_now(page: usize) -> bool {
             e.own = true;
         }
     }
+    drop(table);
+    MAPPING_NOW.fetch_sub(1, Ordering::SeqCst);
     done
 }
 
@@ -1793,6 +1873,19 @@ mod tests {
             let failed = behind_now(cpu, 8).expect("not touched").write(|_| Err(5));
             assert_eq!(failed, Some(Err(5)));
             assert_eq!(super::super::TOLD.take(), [(cpu, 8)]);
+            // The address shows other pages by the end of it: told, so that
+            // it is written again there. Mapped meanwhile: it is the same.
+            let held = behind_now(cpu, 8).expect("not touched");
+            assert!(held.still());
+            // SAFETY: the table shows it.
+            unsafe { word(cpu).read_volatile() };
+            assert!(held.still(), "mapped, the same page");
+            scatter(cpu, &[pages[order[1]]]);
+            assert!(!held.still(), "another page");
+            scatter(cpu, &[0]);
+            assert!(!held.still(), "nothing");
+            scatter(cpu, &[pages[order[0]]]);
+            assert!(held.still());
             scatter(cpu, &[0; 4]);
             settled();
             assert!(behind_now(cpu, 8).is_none(), "nothing there");
@@ -2153,6 +2246,132 @@ mod tests {
             assert!(readers.into_iter().map(|r| r.join().unwrap()).sum::<u64>() > 0 && rounds > 50, "{rounds}");
             scatter(cpu, &[0; N]);
             assert!(within(|| (0..N).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
+        }
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// What the copies of title memory and the texture pass go by: a page of
+    /// the table read with an asking's number, and not changed since as they
+    /// are told, holds what was read. While the title maps and unmaps pages at
+    /// its processor's addresses, writes them there (the first touch maps them,
+    /// the later ones meet guards), has DirectStorage write into them, and views
+    /// them at the GPU's; with readers beside it all the while.
+    #[test]
+    fn what_is_not_told_changed_is_what_was_read() {
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        const N: usize = 6;
+        let pages = allocate(N);
+        let (cpu, gpu) = (reserve(N), reserve(N));
+        for level in [1u8, 2] {
+            let _aside = Aside::of(level);
+            for page in &pages {
+                assert!(write_physical(&[*page], 0, &0u64.to_le_bytes()));
+            }
+            // By the GPU's address: the newest read of each reader.
+            let read: std::sync::Arc<[Mutex<[Option<(u64, u64)>; N]>; 2]> = std::sync::Arc::new([const { Mutex::new([None; N]) }; 2]);
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let readers: Vec<_> = (0..2)
+                .map(|r| {
+                    let (read, stop) = (read.clone(), stop.clone());
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            for k in 0..N {
+                                let asked = victory_gpu::title_memory_asking(gpu + k * PAGE, PAGE, r == 1 && k == 0);
+                                let seen = through_table(gpu + k * PAGE);
+                                read[r].lock().unwrap()[k] = seen.map(|v| (asked, v));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as usize
+            };
+            // What each address shows (an index of `pages`), what each page holds.
+            let (mut at_cpu, mut at_gpu, mut holds) = ([None; N], [None; N], [0u64; N]);
+            let (mut rounds, mut known, mut changed) = (0u64, 0u64, 0u64);
+            let mut ops: Vec<(usize, usize, usize, Option<usize>, Option<bool>)> = Vec::new();
+            let began = std::time::Instant::now();
+            while began.elapsed().as_millis() < 1200 {
+                rounds += 1;
+                let (k, p) = (next() % N, next() % N);
+                let op = next() % 8;
+                ops.push((op, k, p, at_cpu[k], mapped_at(cpu + k * PAGE)));
+                match op {
+                    0 => {
+                        scatter(cpu + k * PAGE, &[pages[p]]);
+                        at_cpu[k] = Some(p);
+                    }
+                    1 => {
+                        scatter(cpu + k * PAGE, &[0]);
+                        at_cpu[k] = None;
+                    }
+                    2 | 3 => {
+                        if let Some(p) = at_cpu[k] {
+                            // SAFETY: the table shows it, or it is mapped.
+                            let seen = unsafe { word(cpu + k * PAGE).read_volatile() };
+                            assert_eq!(seen, holds[p], "round {rounds}");
+                            holds[p] = next() as u64 | 1;
+                            // SAFETY: as above.
+                            unsafe { word(cpu + k * PAGE).write_volatile(holds[p]) };
+                        }
+                    }
+                    4 | 5 => {
+                        if let Some(p) = at_cpu[k]
+                            && let Some(behind) = behind_now(cpu + k * PAGE, 8)
+                        {
+                            holds[p] = next() as u64 | 1;
+                            let done = behind.write(|out: &mut [u8]| {
+                                out.copy_from_slice(&holds[p].to_le_bytes());
+                                std::thread::yield_now();
+                                Ok::<usize, ()>(8)
+                            });
+                            assert_eq!(done, Some(Ok(())));
+                        }
+                    }
+                    6 => {
+                        let from = (0..N).find(|&j| at_cpu[j] == Some(p));
+                        if let Some(j) = from {
+                            let (to, from) = ((gpu + k * PAGE) as u64, (cpu + j * PAGE) as u64);
+                            assert_eq!(copies(&[(to, from, PAGE as u64)]), Some(true));
+                            at_gpu[k] = Some(p);
+                        }
+                    }
+                    _ => {
+                        assert!(write_physical(&pages[p..p + 1], 0, &(next() as u64 | 1).to_le_bytes()) || rounds == 0);
+                        holds[p] = u64::from_le_bytes(super::super::page_window(&pages[p..p + 1], 0, 8).unwrap().bytes().try_into().unwrap());
+                        super::super::pages_written(&pages[p..p + 1], 0, 8);
+                    }
+                }
+                for k in 0..N {
+                    let Some(p) = at_gpu[k] else { continue };
+                    for reader in read.iter() {
+                        let Some((asked, value)) = reader.lock().unwrap()[k] else { continue };
+                        if !victory_gpu::title_memory_unchanged(gpu + k * PAGE, PAGE, asked) {
+                            changed += 1;
+                            continue;
+                        }
+                        known += 1;
+                        assert_eq!(value, holds[p], "level {level}, round {rounds}: read at {asked} and said to be what is there: {k} shows {p}; cpu {at_cpu:?} gpu {at_gpu:?}; {:?}", &ops[ops.len().saturating_sub(12)..]);
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            println!("level {level}: {rounds} rounds, {known} reads known to hold, {changed} not");
+            assert!(known > 100 && changed > 100, "{known} {changed}");
+            scatter(cpu, &[0; N]);
+            assert_eq!(copies(&[(gpu as u64, 0, (N * PAGE) as u64)]), Some(true));
+            settled();
         }
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }

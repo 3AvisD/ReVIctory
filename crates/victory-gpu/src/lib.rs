@@ -171,8 +171,8 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use soft::{
-    SoftHooks, soft_counts, soft_pages_level, title_memory_leaving, title_memory_soft, title_memory_soft_mapped, title_memory_there,
-    use_soft_pages,
+    Coming, SoftHooks, soft_counts, soft_pages_level, title_memory_asking, title_memory_coming, title_memory_leaving, title_memory_soft,
+    title_memory_soft_mapped, title_memory_soft_shown, title_memory_there, title_memory_unchanged, use_soft_pages,
 };
 /// DirectStorage's bytes are at an address the title sees them at (counts,
 /// diagnostics builds: `late`).

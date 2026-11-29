@@ -2077,10 +2077,11 @@ fn into_destination(
         // Into the pages behind the address, if they are the table of streamed
         // pages' and mapped nowhere there (`VICTORY_SOFT_WRITE_PAGES`).
         if let Some(behind) = super::xmem::pages_behind(request.destination as usize, len) {
-            if let Some(filled) = behind.write(&mut fill) {
-                return filled;
+            match behind.write(&mut fill) {
+                Some(filled) if filled.is_err() || behind.still() => return filled,
+                Some(_) => {}
+                None => tracing::warn!(len, "dstorage: a destination's pages could not be written; written at its address"),
             }
-            tracing::warn!(len, "dstorage: a destination's pages could not be written; written at its address");
         }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -2136,6 +2137,7 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let _coming = victory_gpu::title_memory_coming(&super::xmem::shown_at(pages, offset, len));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
