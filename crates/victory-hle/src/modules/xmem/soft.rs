@@ -1232,6 +1232,106 @@ fn map_now(page: usize) -> bool {
     done
 }
 
+thread_local! {
+    /// The page this thread touched and had mapped last.
+    static LAST_FAULT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// By thread, since the line: faults that mapped a page, nanoseconds in them,
+/// the longest, those of the page after the one before.
+static BY_THREAD: Mutex<BTreeMap<u32, [u64; 4]>> = Mutex::new(BTreeMap::new());
+
+/// How many pages after one a thread touched, the one after the page it touched
+/// before, are mapped ahead beside it (`VICTORY_SOFT_AHEAD`, 0; at most 64).
+fn ahead() -> usize {
+    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(n) = AHEAD_IN_TEST.get() {
+        return n;
+    }
+    *AHEAD.get_or_init(|| std::env::var("VICTORY_SOFT_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0usize).min(64))
+}
+
+#[cfg(test)]
+thread_local! {
+    static AHEAD_IN_TEST: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// This thread touched `page` and had it mapped, in `ns`; `after`: the page
+/// after the one before.
+fn touched(page: usize, ns: u64, after: bool) {
+    // SAFETY: a plain query.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    {
+        let mut all = BY_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+        let n = all.entry(thread).or_default();
+        n[0] += 1;
+        n[1] += ns;
+        n[2] = n[2].max(ns);
+        n[3] += u64::from(after);
+    }
+    let n = ahead();
+    if n == 0 || !after {
+        return;
+    }
+    let next: Vec<usize> = {
+        let table = table();
+        table
+            .range(page + PAGE..page + (n + 1) * PAGE)
+            .filter(|(_, e)| !e.mapped && !e.busy)
+            .map(|(&at, _)| at)
+            .collect()
+    };
+    beside(&[], &next);
+}
+
+/// The threads that took most of the faults since the line: their names, how
+/// many, milliseconds, the longest, how many of the page after the one before.
+fn by_thread(secs: f64) -> String {
+    let mut all: Vec<(u32, [u64; 4])> =
+        std::mem::take(&mut *BY_THREAD.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+    all.sort_unstable_by_key(|t| std::cmp::Reverse(t.1[1]));
+    let threads = all.len();
+    let some: Vec<String> = all
+        .into_iter()
+        .take(6)
+        .map(|(id, [n, ns, most, after])| {
+            format!(
+                "{id} {:?} {:.1} ({:.2} ms, the longest {:.2} ms, {:.0}% the page after the one before)",
+                thread_name(id),
+                n as f64 / secs,
+                ns as f64 / 1e6 / secs,
+                most as f64 / 1e6,
+                after as f64 * 100.0 / n.max(1) as f64
+            )
+        })
+        .collect();
+    if some.is_empty() { "none".to_owned() } else { format!("{} of {threads} threads: {}", some.len(), some.join(", ")) }
+}
+
+/// The name the title (or we) gave the thread, if one.
+fn thread_name(id: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle of our own, closed again; the text Windows gives is
+    // zero-terminated and freed as it asks.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if thread.is_null() {
+            return String::new();
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let mut name = String::new();
+        if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+            let len = (0..256).take_while(|&i| *text.add(i) != 0).count();
+            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+        }
+        CloseHandle(thread);
+        name
+    }
+}
+
 /// A processor access to `at` faulted: maps the page the table shows there,
 /// if it does and nothing is mapped there yet. Called first by the GPU
 /// side's exception handler.
@@ -1249,7 +1349,10 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
     let done = map_now(page);
     if done {
         count(4, 1);
-        count(5, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        count(5, ns);
+        let after = LAST_FAULT.replace(page) + PAGE == page;
+        touched(page, ns, after);
         let title = title_offset(pc);
         if title.is_some() {
             count(11, 1);
@@ -1390,7 +1493,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
              {:.1} of them mapped beside it; {:.1} views left to be unmapped beside it, {:.1} of them unmapped in its call after all; {:.1} maps where the old view was still to go; \
              at most {} unmappings and {} mappings to do beside it; {:.1} of those maps of the page the old view shows, the views left {:.1} ms before on average; {:.1} pages over another; \
              per second the calls waited {:.2} ms for the page lock (one at most {:.2}), {:.2} ms for the change of mapping (at most {:.2}), {:.2} ms for old views to go before either (at most {:.2}); \
-             an unmapping beside them takes {:.0} us; pages DirectStorage wrote straight into, not mapped (VICTORY_SOFT_WRITE_PAGES) {:.1}",
+             an unmapping beside them takes {:.0} us; pages DirectStorage wrote straight into, not mapped (VICTORY_SOFT_WRITE_PAGES) {:.1}; pages touched and mapped per second by thread (VICTORY_SOFT_AHEAD={}): {}",
             aside(),
             per(calls),
             per(scattered),
@@ -1414,6 +1517,8 @@ pub(super) fn line(secs: f64) -> Option<String> {
             LONGEST[2].swap(0, Ordering::Relaxed) as f64 / 1e6,
             n[24] as f64 / n[25].max(1) as f64,
             per(n[27]),
+            ahead(),
+            by_thread(secs),
         )
     })
 }
@@ -1828,6 +1933,43 @@ mod tests {
         scatter(cpu, &[0; 4]);
         assert!(within(|| (0..4).all(|k| state(cpu + k * PAGE) == MEM_RESERVE)));
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// A thread that touches pages one after the other finds the next ones
+    /// mapped beside it, once it has touched two, and none before.
+    #[test]
+    fn the_pages_after_those_touched_are_mapped_ahead() {
+        if off() {
+            return;
+        }
+        let _alone = alone();
+        let _aside = Aside::of(2);
+        let pages = allocate(8);
+        let cpu = reserve(8);
+        scatter(cpu, &pages);
+        let mapped = || (0..8).filter(|&k| mapped_at(cpu + k * PAGE) == Some(true)).collect::<Vec<_>>();
+        AHEAD_IN_TEST.set(Some(3));
+        // SAFETY: the table shows it; the fault maps it.
+        let touch = |k: usize| unsafe { word(cpu + k * PAGE).read_volatile() };
+        touch(6);
+        touch(2);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(mapped(), [2, 6]);
+        touch(3);
+        assert!(within(|| mapped() == [2, 3, 4, 5, 6]), "{:?}", mapped());
+        AHEAD_IN_TEST.set(Some(0));
+        touch(0);
+        touch(1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(mapped(), [0, 1, 2, 3, 4, 5, 6]);
+        AHEAD_IN_TEST.set(None);
+        // SAFETY: a plain query.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let mine = BY_THREAD.lock().unwrap_or_else(|e| e.into_inner()).get(&me).copied().unwrap_or_default();
+        assert_eq!((mine[0], mine[3]), (5, 2));
+        scatter(cpu, &[0; 8]);
+        settled();
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
     }
 
     /// What is written into the pages behind an address is there for who reads

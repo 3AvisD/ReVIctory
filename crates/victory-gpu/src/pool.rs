@@ -1228,6 +1228,9 @@ pub(crate) unsafe fn texture(
 }
 
 #[cfg(test)]
+mod small;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
