@@ -1740,6 +1740,11 @@ pub(crate) fn skipped_by_kernel(start: usize, end: usize) -> bool {
 /// number so no write is ever lost for any earlier or later submission.
 /// Checks `stop` between kernel runs so it yields promptly if the lane reaches
 /// this submission.
+///
+/// Each run's answer is noted while its pages are still held ([`ASKING`]): the
+/// asking forgets what it answers, and who asks about one of them before the
+/// answer is in (the lane for a submission ahead of this one, a worker for
+/// another) would be told that nothing was written, and copy nothing.
 pub(crate) fn ask_early_ranges(ranges: &[(usize, usize)], stop: &std::sync::atomic::AtomicBool) -> EarlyAsk {
     let gen_before = our_write_gen();
     let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
@@ -1773,11 +1778,12 @@ pub(crate) fn ask_early_ranges(ranges: &[(usize, usize)], stop: &std::sync::atom
         i = k;
     }
     let mut asked: Vec<(usize, usize)> = Vec::new();
-    let mut written: Vec<(usize, u16)> = Vec::new();
+    let (mut asked_at, mut written_pages) = (0, 0);
     for run in runs {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        let mut written: Vec<(usize, u16)> = Vec::new();
         let slice = &pieces[run];
         let run_first = slice[0].0;
         let run_last = slice.iter().map(|p| p.1).max().unwrap_or(run_first);
@@ -1808,19 +1814,19 @@ pub(crate) fn ask_early_ranges(ranges: &[(usize, usize)], stop: &std::sync::atom
                 asked.push((f, l));
             }
         }
-    }
-    note_hot(&written);
-    let written_pages = written.len() as u64;
-    let asked_at = if port_journal() {
-        note_shared(&written)
-    } else {
-        let mut j = journal_mut();
-        let now = next_asking();
-        for (page, parts) in written {
-            j.notes.note(page, parts, now);
+        note_hot(&written);
+        written_pages += written.len() as u64;
+        // (With nothing to note the journal's lock is not taken alone.)
+        if port_journal() || written.is_empty() {
+            asked_at = note_shared(&written);
+        } else {
+            let mut j = journal_mut();
+            asked_at = next_asking();
+            for (page, parts) in written {
+                j.notes.note(page, parts, asked_at);
+            }
         }
-        now
-    };
+    }
     let covered = merge_page_ranges(asked);
     let asked_ranges = covered.len() as u64;
     EarlyAsk { asked_at, our_write_gen: gen_before, covered, asked_ranges, written_pages }
@@ -1858,9 +1864,11 @@ pub(crate) fn install_early_and_ask(
     ask_once_end();
     let mut all_covered: Vec<(usize, usize)> = valid_covered.to_vec();
     let mut extra_written: Vec<(usize, u16)> = Vec::new();
-    if check && !valid_covered.is_empty() {
+    // Held until what is found is noted, as by `ask_once`.
+    let checks = check && !valid_covered.is_empty();
+    let _all = (checks || !missing_ranges.is_empty()).then(Asking::hold_all);
+    if checks {
         for &(first, last) in valid_covered {
-            let _hold = Asking::hold(first, last);
             if let Some(pages) = kernel_written(first, last)
                 && !pages.is_empty()
             {
@@ -1880,7 +1888,6 @@ pub(crate) fn install_early_and_ask(
         }
     }
     if !missing_ranges.is_empty() {
-        let _all = Asking::hold_all();
         ask_ahead_held(missing_ranges, true);
         ask_rest(missing_ranges, true);
         let mut j = journal_mut();
@@ -8508,6 +8515,47 @@ mod kernel_write_tests {
         });
 
         // SAFETY: frees our own test allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// What an early asking found is noted before its pages are let go of: an
+    /// asking of two pieces that stands at its second (somebody holds it) has
+    /// the first one's answer in the journal. Noted at the end of all pieces,
+    /// another asking about the first piece was told that nothing was written
+    /// there, the kernel having said so once, and a submission prepared in
+    /// between read what its copy held before.
+    #[test]
+    fn r2_an_early_asking_notes_a_piece_before_it_lets_go_of_it() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_test_at_a_time();
+        // (Further apart than what is asked about together.)
+        let apart = 2 * WIDE_GAP;
+        let len = (apart + 1) * PAGE;
+        // SAFETY: private write-watched allocation for this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let first = base / PAGE;
+        // SAFETY: the test's own memory.
+        unsafe { ((base + 32) as *mut u64).write_volatile(1) };
+        let second = Asking::hold(first + apart, first + apart + 1);
+        let asking = std::thread::spawn(move || {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            ask_early_ranges(&[(base, base + PAGE), (base + apart * PAGE, base + (apart + 1) * PAGE)], &stop)
+        });
+        let began = std::time::Instant::now();
+        let noted = || !journal().notes.range(first, first + 1).is_empty();
+        while !noted() && began.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        let there = noted();
+        drop(second);
+        let early = asking.join().unwrap();
+        assert!(there, "the first piece is not noted, and nobody is kept from asking about it");
+        assert!(early.holds(first, first + 1) && early.holds(first + apart, first + apart + 1));
+        // SAFETY: frees our test allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
